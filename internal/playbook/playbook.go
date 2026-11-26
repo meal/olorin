@@ -11,6 +11,7 @@ import (
 
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/yamlfile"
+	"go.yaml.in/yaml/v4"
 )
 
 // Playbook is a versioned procedure: what it applies to, which evidence it
@@ -87,6 +88,19 @@ func Load(path string, cat *evidence.Catalog) (*Playbook, error) {
 	if err := yamlfile.Load(path, &pb); err != nil {
 		return nil, err
 	}
+	// An omitted replica count must not silently mean zero.
+	var present struct {
+		Action struct {
+			From *int `yaml:"from"`
+			To   *int `yaml:"to"`
+		} `yaml:"action"`
+	}
+	if err := yaml.Unmarshal(mustRead(path), &present); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if present.Action.From == nil || present.Action.To == nil {
+		return nil, fmt.Errorf("%s: action needs explicit from and to", path)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
@@ -97,6 +111,13 @@ func Load(path string, cat *evidence.Catalog) (*Playbook, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &pb, nil
+}
+
+// mustRead returns the file's bytes, or nil if it cannot be read; Load has
+// already read the file once and reports read errors itself.
+func mustRead(path string) []byte {
+	data, _ := os.ReadFile(path)
+	return data
 }
 
 func (pb *Playbook) validate(cat *evidence.Catalog) error {

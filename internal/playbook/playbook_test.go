@@ -235,3 +235,11 @@ func TestLoadDirRejectsDuplicateIDs(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestLoadRejectsActionWithOmittedFrom(t *testing.T) {
+	// "to: 3" alone must not load as a change from 0 replicas.
+	_, err := Load("testdata/no-from.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "from") {
+		t.Fatalf("err = %v", err)
+	}
+}

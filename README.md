@@ -15,7 +15,8 @@ the supervised staging action come in later stages.
 
 ## Try it
 
-Requires Go 1.27 or newer. No cluster, GPU, Slack account or API key.
+Requires Go 1.27.4 or newer. No cluster, GPU, Slack account or API key. The
+first build downloads one Go module; the replay itself uses no network.
 
 ```sh
 make replay   # print the briefs for both scenarios

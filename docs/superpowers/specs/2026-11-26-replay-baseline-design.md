@@ -14,8 +14,9 @@ alert rule leads to two different, evidence-backed next steps.
 
 ## Goals
 
-- `make replay` on a clean checkout, offline, prints two briefs for the same
-  alert `OldestMessageAgeHigh`:
+- `make replay` on a clean checkout prints two briefs for the same alert
+  `OldestMessageAgeHigh`. It uses no network at run time; the first build
+  downloads one Go module (`go.yaml.in/yaml/v4`):
   - **A, worker-capacity:** workers busy, database has headroom → recommend
     action `SetDeploymentReplicas` 2 → 3 on `staging-demo/demo-worker`.
   - **B, db-saturation:** workers wait for database connections → recommend a
