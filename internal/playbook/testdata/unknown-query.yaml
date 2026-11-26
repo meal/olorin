@@ -1,0 +1,9 @@
+id: t.bad
+version: 1
+match: {alert: A, service: s}
+evidence: [worker.busy_ratio]
+impact: {statement: x, symptom: worker.busy_ratio, baseline: worker.busy_ratio}
+hypothesis: h
+action: {id: a.b, type: SetDeploymentReplicas, target: n/d, from: 2, to: 3, requiresApproval: true}
+conditions:
+  - {evidence: worker.busy_ratio, op: ">=", threshold: 1, otherwise: {query: nope.query, hypothesis: h}}

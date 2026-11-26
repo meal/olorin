@@ -1,0 +1,189 @@
+package playbook
+
+import (
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/meal/olorin/internal/evidence"
+)
+
+const (
+	catalogPath  = "../../examples/demo/knowledge/queries.yaml"
+	playbookDir  = "../../examples/demo/knowledge/playbooks"
+	playbookPath = playbookDir + "/demo.worker-capacity.yaml"
+)
+
+func catalog(t *testing.T) *evidence.Catalog {
+	t.Helper()
+	c, err := evidence.LoadCatalog(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func demo(t *testing.T) *Playbook {
+	t.Helper()
+	pb, err := Load(playbookPath, catalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pb
+}
+
+// collect gathers the playbook's evidence from a real scenario fixture.
+func collect(t *testing.T, pb *Playbook, scenario string) []evidence.Evidence {
+	t.Helper()
+	src, err := evidence.NewFixtureSource("../../testdata/incidents/"+scenario+"/measurements.yaml", "m.yaml", catalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := time.Date(2026, 1, 15, 10, 5, 30, 0, time.UTC)
+	ev, err := src.Collect(pb.Evidence, evidence.Window{Start: end.Add(-15*time.Minute - 30*time.Second), End: end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ev
+}
+
+func byQuery(t *testing.T, ev []evidence.Evidence, id string) *evidence.Evidence {
+	t.Helper()
+	for i := range ev {
+		if ev[i].QueryID == id {
+			return &ev[i]
+		}
+	}
+	t.Fatalf("no evidence for %s", id)
+	return nil
+}
+
+func TestLoadDemoPlaybook(t *testing.T) {
+	pb := demo(t)
+	if pb.ID != "demo.worker-capacity" || pb.Version != 1 {
+		t.Errorf("id %q version %d", pb.ID, pb.Version)
+	}
+	if !regexp.MustCompile(`^sha256:[0-9a-f]{12}$`).MatchString(pb.Revision) {
+		t.Errorf("revision %q", pb.Revision)
+	}
+	if pb.Path != playbookPath {
+		t.Errorf("path %q", pb.Path)
+	}
+	want := Action{ID: "demo.scale-worker", Type: "SetDeploymentReplicas", Target: "staging-demo/demo-worker", From: 2, To: 3, RequiresApproval: true}
+	if pb.Action != want {
+		t.Errorf("action %+v", pb.Action)
+	}
+	if len(pb.Evidence) != 8 || len(pb.Conditions) != 4 {
+		t.Errorf("%d evidence, %d conditions", len(pb.Evidence), len(pb.Conditions))
+	}
+}
+
+func TestMatchByAlertAndService(t *testing.T) {
+	pbs, err := LoadDir(playbookDir, catalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Match(pbs, "OldestMessageAgeHigh", "demo-worker"); got == nil || got.ID != "demo.worker-capacity" {
+		t.Errorf("expected demo.worker-capacity, got %v", got)
+	}
+	if got := Match(pbs, "OldestMessageAgeHigh", "other-service"); got != nil {
+		t.Errorf("other service matched %s", got.ID)
+	}
+	if got := Match(pbs, "SomethingElse", "demo-worker"); got != nil {
+		t.Errorf("other alert matched %s", got.ID)
+	}
+}
+
+func TestEvaluateWorkerCapacityRecommendsAction(t *testing.T) {
+	pb := demo(t)
+	d := Evaluate(pb, collect(t, pb, "worker-capacity"))
+	if d.Kind != StepAction || d.ActionID != "demo.scale-worker" || d.QueryID != "" {
+		t.Errorf("decision %+v", d)
+	}
+	if len(d.Missing) != 0 {
+		t.Errorf("missing %v", d.Missing)
+	}
+	if d.Hypothesis != pb.Hypothesis {
+		t.Errorf("hypothesis %q", d.Hypothesis)
+	}
+}
+
+func TestEvaluateDBSaturationRecommendsPoolRead(t *testing.T) {
+	pb := demo(t)
+	d := Evaluate(pb, collect(t, pb, "db-saturation"))
+	if d.Kind != StepQuery || d.QueryID != "database.pool_connections_by_client" || d.ActionID != "" {
+		t.Errorf("decision %+v", d)
+	}
+	if d.FailedCondition == nil || d.FailedCondition.Evidence != "worker.busy_ratio" {
+		t.Errorf("failed condition %+v", d.FailedCondition)
+	}
+	if !strings.Contains(d.Hypothesis, "waiting on a dependency") {
+		t.Errorf("hypothesis %q", d.Hypothesis)
+	}
+}
+
+func TestEvaluateMissingHeadroomFailsClosed(t *testing.T) {
+	for _, state := range []evidence.State{evidence.StateMissing, evidence.StateError} {
+		pb := demo(t)
+		ev := collect(t, pb, "worker-capacity")
+		byQuery(t, ev, "database.connection_headroom").State = state
+		d := Evaluate(pb, ev)
+		if d.Kind != StepQuery || d.QueryID != "database.connection_headroom" || d.ActionID != "" {
+			t.Errorf("%s: decision %+v", state, d)
+		}
+		if !reflect.DeepEqual(d.Missing, []string{"E8"}) {
+			t.Errorf("%s: missing %v", state, d.Missing)
+		}
+	}
+}
+
+func TestEvaluateMissingNonConditionEvidenceFailsClosed(t *testing.T) {
+	pb := demo(t)
+	ev := collect(t, pb, "worker-capacity")
+	byQuery(t, ev, "queue.enqueue_rate").State = evidence.StateMissing
+	d := Evaluate(pb, ev)
+	if d.Kind != StepQuery || d.QueryID != "queue.enqueue_rate" || d.ActionID != "" {
+		t.Errorf("decision %+v", d)
+	}
+}
+
+func TestEvaluateReplicaMismatchBlocksAction(t *testing.T) {
+	pb := demo(t)
+	ev := collect(t, pb, "worker-capacity")
+	byQuery(t, ev, "worker.ready_replicas").Value = 3
+	d := Evaluate(pb, ev)
+	if d.Kind != StepQuery || d.QueryID != "worker.ready_replicas" || d.ActionID != "" {
+		t.Errorf("decision %+v", d)
+	}
+}
+
+func TestEvaluateWithoutEvidenceFailsClosed(t *testing.T) {
+	pb := demo(t)
+	d := Evaluate(pb, nil)
+	if d.Kind != StepQuery || d.ActionID != "" || d.QueryID != "queue.oldest_message_age" {
+		t.Errorf("decision %+v", d)
+	}
+}
+
+func TestLoadRejectsUnknownQueryID(t *testing.T) {
+	_, err := Load("testdata/unknown-query.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "nope.query") || !strings.Contains(err.Error(), "testdata/unknown-query.yaml") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsUnknownOp(t *testing.T) {
+	_, err := Load("testdata/unknown-op.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "~=") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsConditionOnUnlistedEvidence(t *testing.T) {
+	_, err := Load("testdata/unlisted-evidence.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "worker.ready_replicas") {
+		t.Fatalf("err = %v", err)
+	}
+}
