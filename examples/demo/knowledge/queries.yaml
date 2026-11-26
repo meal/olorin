@@ -1,0 +1,40 @@
+# Query catalogue for the public demo. Every measurement in a brief comes from
+# one of these queries: fixed ID, unit and aggregate over the evidence window.
+queries:
+  - id: queue.oldest_message_age
+    unit: s
+    aggregate: last
+    description: Oldest message age
+  - id: queue.oldest_message_age_window_start
+    series: queue.oldest_message_age
+    unit: s
+    aggregate: first
+    description: Oldest message age at the start of the window
+  - id: queue.enqueue_rate
+    unit: msg/s
+    aggregate: avg
+    description: Average enqueue rate
+  - id: queue.dequeue_rate
+    unit: msg/s
+    aggregate: avg
+    description: Average dequeue rate
+  - id: worker.ready_replicas
+    unit: replicas
+    aggregate: last
+    description: Ready worker replicas
+  - id: worker.busy_ratio
+    unit: ratio
+    aggregate: last
+    description: Share of workers busy
+  - id: database.connection_wait_p95
+    unit: ms
+    aggregate: last
+    description: Database connection wait p95
+  - id: database.connection_headroom
+    unit: connections
+    aggregate: last
+    description: Free database connections
+  - id: database.pool_connections_by_client
+    unit: connections
+    aggregate: last
+    description: Database pool connections by client
