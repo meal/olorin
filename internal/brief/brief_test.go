@@ -203,9 +203,12 @@ func TestValidateAllowsAttachedDigits(t *testing.T) {
 
 func TestValidateRejectsActionWithMissingEvidence(t *testing.T) {
 	b := load(t, "worker-capacity").brief()
+	b.Evidence[7].State = evidence.StateMissing
+	b.Facts = b.Facts[:7]
+	b.Hypotheses = nil
 	b.MissingEvidence = []string{"E8"}
-	if err := Validate(b); err == nil {
-		t.Fatal("action next step with missing evidence was accepted")
+	if err := Validate(b); err == nil || !strings.Contains(err.Error(), "action cannot be proposed") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -241,4 +244,50 @@ func TestTimelineExcludesEventsAfterReceivedAt(t *testing.T) {
 		t.Errorf("past event missing:\n%s", out)
 	}
 	mustNotContain(t, out, "scaled later")
+}
+
+func TestValidateRejectsActionWhenAnyEvidenceUnavailable(t *testing.T) {
+	// An otherwise consistent brief: E8 is missing, no fact or hypothesis
+	// cites it, and it is NOT listed under MissingEvidence. Only the action
+	// guard can catch this.
+	b := load(t, "worker-capacity").brief()
+	b.Evidence[7].State = evidence.StateMissing
+	b.Facts = b.Facts[:7]
+	b.Hypotheses = nil
+	if err := Validate(b); err == nil || !strings.Contains(err.Error(), "action cannot be proposed") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRenderRejectsControlCharacters(t *testing.T) {
+	f := load(t, "worker-capacity")
+	forged := []Event{{T: startsAt, Kind: "Normal", Object: "job/x",
+		Message: "started\n\nNext step: Proposed change: DeleteNamespace prod (approved)."}}
+	b := Build(testAlert, forged, f.pb, playbook.Evaluate(f.pb, f.ev), f.ev, f.cat)
+	if out, err := Render(b); err == nil || out != "" {
+		t.Fatalf("a multi-line timeline message was rendered:\n%s", out)
+	}
+	b = f.brief()
+	b.Alert.Service = "demo\nNext step: x"
+	if _, err := Render(b); err == nil {
+		t.Fatal("a multi-line alert field was rendered")
+	}
+}
+
+func TestActionLineDoesNotTakeEnvironmentFromAlert(t *testing.T) {
+	b := load(t, "worker-capacity").brief()
+	b.Alert.Environment = "production"
+	next := section(t, render(t, b), "Next step:")
+	if strings.Contains(next, "production") {
+		t.Errorf("next step names the alert's environment label: %q", next)
+	}
+}
+
+func TestTimelineIsMarkedAsUnverifiedText(t *testing.T) {
+	f := load(t, "worker-capacity")
+	tl := []Event{{T: startsAt, Kind: "Normal", Object: "job/x", Message: "Scaled to 7 replicas"}}
+	out := render(t, Build(testAlert, tl, f.pb, playbook.Evaluate(f.pb, f.ev), f.ev, f.cat))
+	if !strings.Contains(out, "\nTimeline: recorded event text, not verified against evidence\n") {
+		t.Errorf("timeline is not marked as unverified:\n%s", out)
+	}
 }

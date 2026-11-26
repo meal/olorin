@@ -1,0 +1,7 @@
+series:
+  - queryID: queue.oldest_message_age
+    samples:
+      - {t: "2026-01-15T09:50:00Z", v: 20}
+  - queryID: worker.busy_ratio
+    samples:
+      - {t: "2026-01-15T10:03:30Z", v: 0.97}

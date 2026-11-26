@@ -1,0 +1,4 @@
+series:
+  - queryID: database.connection_wait_p95
+    samples:
+      - {t: "2026-01-15T10:05:00Z"}

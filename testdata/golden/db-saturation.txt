@@ -17,7 +17,7 @@ Hypothesis: Workers are waiting for database connections; adding workers would a
 
 Missing evidence: none
 
-Timeline:
+Timeline: recorded event text, not verified against evidence
 - 10:02 UTC Normal job/demo-db-maintenance: Database maintenance job started
 
 Procedure: demo.worker-capacity v1 (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml @ sha256:728a932f86f5)

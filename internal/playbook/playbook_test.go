@@ -1,6 +1,8 @@
 package playbook
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -85,13 +87,13 @@ func TestMatchByAlertAndService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := Match(pbs, "OldestMessageAgeHigh", "demo-worker"); got == nil || got.ID != "demo.worker-capacity" {
+	if got, err := Match(pbs, "OldestMessageAgeHigh", "demo-worker"); err != nil || got == nil || got.ID != "demo.worker-capacity" {
 		t.Errorf("expected demo.worker-capacity, got %v", got)
 	}
-	if got := Match(pbs, "OldestMessageAgeHigh", "other-service"); got != nil {
+	if got, _ := Match(pbs, "OldestMessageAgeHigh", "other-service"); got != nil {
 		t.Errorf("other service matched %s", got.ID)
 	}
-	if got := Match(pbs, "SomethingElse", "demo-worker"); got != nil {
+	if got, _ := Match(pbs, "SomethingElse", "demo-worker"); got != nil {
 		t.Errorf("other alert matched %s", got.ID)
 	}
 }
@@ -184,6 +186,52 @@ func TestLoadRejectsUnknownOp(t *testing.T) {
 func TestLoadRejectsConditionOnUnlistedEvidence(t *testing.T) {
 	_, err := Load("testdata/unlisted-evidence.yaml", catalog(t))
 	if err == nil || !strings.Contains(err.Error(), "worker.ready_replicas") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsActionWithoutConditions(t *testing.T) {
+	_, err := Load("testdata/no-conditions.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "condition") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsConditionWithoutThreshold(t *testing.T) {
+	_, err := Load("testdata/no-threshold.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "threshold") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsActionWithoutReplicaChange(t *testing.T) {
+	_, err := Load("testdata/no-replicas.yaml", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "from") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestMatchAmbiguousIsError(t *testing.T) {
+	a, b := demo(t), demo(t)
+	b.ID = "demo.other"
+	got, err := Match([]*Playbook{a, b}, "OldestMessageAgeHigh", "demo-worker")
+	if err == nil || got != nil || !strings.Contains(err.Error(), "demo.other") {
+		t.Fatalf("got %v, err = %v", got, err)
+	}
+}
+
+func TestLoadDirRejectsDuplicateIDs(t *testing.T) {
+	data, err := os.ReadFile(playbookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"a.yaml", "b.yaml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := LoadDir(dir, catalog(t)); err == nil || !strings.Contains(err.Error(), "demo.worker-capacity") {
 		t.Fatalf("err = %v", err)
 	}
 }

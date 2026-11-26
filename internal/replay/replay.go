@@ -86,7 +86,10 @@ func Run(cfg Config, scenario string) (string, error) {
 		return "", err
 	}
 
-	pb := playbook.Match(playbooks, alert.Alertname, alert.Service)
+	pb, err := playbook.Match(playbooks, alert.Alertname, alert.Service)
+	if err != nil {
+		return "", err
+	}
 	if pb == nil {
 		return brief.Render(brief.Build(alert, timeline, nil, playbook.Decision{}, nil, cat))
 	}

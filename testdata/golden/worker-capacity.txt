@@ -17,13 +17,13 @@ Hypothesis: Producers add messages faster than the workers consume them and the 
 
 Missing evidence: none
 
-Timeline:
+Timeline: recorded event text, not verified against evidence
 - 10:01 UTC Normal job/demo-producer: Producer burst job started
 
 Procedure: demo.worker-capacity v1 (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml @ sha256:728a932f86f5)
 History: No verified precedent.
 
-Next step: Proposed change in staging-demo: SetDeploymentReplicas staging-demo/demo-worker 2 → 3 (action demo.scale-worker; requires approval; replay does not execute it).
+Next step: Proposed change: SetDeploymentReplicas staging-demo/demo-worker 2 → 3 (action demo.scale-worker; requires approval; replay does not execute it).
 Verify within 5m: worker.three_replicas_ready, queue.oldest_message_age_falling, database.connections_within_limit.
 
 Evidence:

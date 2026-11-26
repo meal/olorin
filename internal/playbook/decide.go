@@ -61,7 +61,8 @@ func Evaluate(pb *Playbook, ev []evidence.Evidence) Decision {
 
 	for i := range pb.Conditions {
 		c := &pb.Conditions[i]
-		if ops[c.Op](byQuery[c.Evidence].Value, c.Threshold) {
+		// A condition Load would have rejected never holds.
+		if op, ok := ops[c.Op]; ok && c.Threshold != nil && op(byQuery[c.Evidence].Value, *c.Threshold) {
 			continue
 		}
 		d.Kind, d.FailedCondition = StepQuery, c

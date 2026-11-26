@@ -48,6 +48,13 @@ func Validate(b Brief) error {
 		return nil
 	}
 
+	for _, s := range b.renderedText() {
+		for _, r := range s {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("text contains a control character and could forge brief lines: %q", s)
+			}
+		}
+	}
 	if err := checkText("impact", b.Impact.Label, b.Impact.EvidenceRefs, true); err != nil {
 		return err
 	}
@@ -81,7 +88,14 @@ func Validate(b Brief) error {
 	}
 	switch b.NextStep.Kind {
 	case playbook.StepAction:
+		for _, e := range b.Evidence {
+			if e.State != evidence.StateAvailable {
+				return fmt.Errorf("an action cannot be proposed while evidence %s is %s", e.ID, e.State)
+			}
+		}
 		switch {
+		case len(b.Evidence) == 0:
+			return fmt.Errorf("an action cannot be proposed without evidence")
 		case len(b.MissingEvidence) > 0:
 			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
 		case b.NextStep.Action == nil || b.NextStep.Action.ID != b.NextStep.ID:
@@ -173,9 +187,12 @@ func Render(b Brief) (string, error) {
 		fmt.Fprintf(&w, "- %s %s: %s\n", id, byID[id].QueryID, byID[id].State)
 	}
 
+	// Event text comes from the cluster as written; it is not measured data.
 	w.WriteString("\nTimeline:")
 	if len(b.Timeline) == 0 {
 		w.WriteString(" none")
+	} else {
+		w.WriteString(" recorded event text, not verified against evidence")
 	}
 	w.WriteString("\n")
 	for _, e := range b.Timeline {
@@ -193,7 +210,8 @@ func Render(b Brief) (string, error) {
 	switch b.NextStep.Kind {
 	case playbook.StepAction:
 		act := b.NextStep.Action
-		fmt.Fprintf(&w, "Proposed change in %s: %s %s %d → %d (action %s", a.Environment, act.Type, act.Target, act.From, act.To, act.ID)
+		// The target comes from the playbook; the alert's labels do not name it.
+		fmt.Fprintf(&w, "Proposed change: %s %s %d → %d (action %s", act.Type, act.Target, act.From, act.To, act.ID)
 		if act.RequiresApproval {
 			w.WriteString("; requires approval")
 		}
@@ -220,6 +238,35 @@ func Render(b Brief) (string, error) {
 		fmt.Fprintf(&w, " window %s/%s %s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link)
 	}
 	return w.String(), nil
+}
+
+// renderedText lists every string Render prints as given.
+func (b Brief) renderedText() []string {
+	a := b.Alert
+	out := []string{a.Alertname, a.Service, a.Environment, a.Status, b.Impact.Label, b.NextStep.ID, b.NextStep.Summary}
+	for _, f := range b.Facts {
+		out = append(out, f.Label)
+	}
+	for _, h := range b.Hypotheses {
+		out = append(out, h.Text)
+	}
+	for _, e := range b.Timeline {
+		out = append(out, e.Kind, e.Object, e.Message)
+	}
+	for _, e := range b.Evidence {
+		out = append(out, e.ID, e.QueryID, e.Unit, e.Link)
+	}
+	if r := b.RunbookRef; r != nil {
+		out = append(out, r.ID, r.Path, r.Revision)
+	}
+	if act := b.NextStep.Action; act != nil {
+		out = append(out, act.ID, act.Type, act.Target)
+	}
+	if v := b.NextStep.Verify; v != nil {
+		out = append(out, v.Within)
+		out = append(out, v.Checks...)
+	}
+	return out
 }
 
 func lowerFirst(s string) string {

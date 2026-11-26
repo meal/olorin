@@ -1,0 +1,11 @@
+series:
+  - queryID: worker.busy_ratio
+    samples:
+      - {t: "2026-01-15T10:05:00Z", v: .nan}
+  - queryID: database.connection_headroom
+    samples:
+      - {t: "2026-01-15T10:04:00Z", v: 3}
+      - {t: "2026-01-15T10:05:00Z", v: .inf}
+  - queryID: database.connection_wait_p95
+    samples:
+      - {t: "2026-01-15T10:05:00Z", v: -.inf}

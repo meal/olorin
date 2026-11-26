@@ -1,7 +1,7 @@
 series:
   - queryID: worker.busy_ratio
     samples:
-      - {t: "2026-01-15T10:00:00Z", v: 0}
+      - {t: "2026-01-15T10:05:00Z", v: 0}
   - queryID: worker.ready_replicas
     samples:
       - {t: "2026-01-15T08:00:00Z", v: 2}

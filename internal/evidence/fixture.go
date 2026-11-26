@@ -2,6 +2,7 @@ package evidence
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -18,6 +19,11 @@ type series struct {
 	samples []sample // sorted by time
 }
 
+// MaxSampleAge is how old the newest sample may be, relative to the end of
+// the window, for a measurement to count as the current state. An older
+// series is reported as missing rather than passed off as current.
+const MaxSampleAge = 2 * time.Minute
+
 // FixtureSource answers catalogue queries from a recorded measurements file.
 type FixtureSource struct {
 	linkBase string
@@ -33,8 +39,8 @@ func NewFixtureSource(measurementsPath, linkBase string, cat *Catalog) (*Fixture
 			QueryID string `yaml:"queryID"`
 			Error   string `yaml:"error"`
 			Samples []struct {
-				T string  `yaml:"t"`
-				V float64 `yaml:"v"`
+				T string   `yaml:"t"`
+				V *float64 `yaml:"v"`
 			} `yaml:"samples"`
 		} `yaml:"series"`
 	}
@@ -55,7 +61,11 @@ func NewFixtureSource(measurementsPath, linkBase string, cat *Catalog) (*Fixture
 			if err != nil {
 				return nil, fmt.Errorf("%s: series %q: %w", measurementsPath, raw.QueryID, err)
 			}
-			sr.samples = append(sr.samples, sample{t: t, v: rs.V})
+			if rs.V == nil {
+				// A sample without a value must never be read as zero.
+				return nil, fmt.Errorf("%s: series %q: sample at %s has no value", measurementsPath, raw.QueryID, rs.T)
+			}
+			sr.samples = append(sr.samples, sample{t: t, v: *rs.V})
 		}
 		sort.SliceStable(sr.samples, func(i, j int) bool { return sr.samples[i].t.Before(sr.samples[j].t) })
 		s.series[raw.QueryID] = sr
@@ -94,13 +104,30 @@ func (s *FixtureSource) Collect(queryIDs []string, w Window) ([]Evidence, error)
 		case sr.err != "":
 			e.State = StateError
 			e.Detail = sr.err
-		case len(in) > 0:
+		case !finite(in):
+			// NaN and ±Inf are not measurements a condition may be checked against.
+			e.State = StateError
+			e.Detail = "non-finite sample value"
+		case len(in) == 0:
+			// stays missing
+		case q.Aggregate != "first" && w.End.Sub(in[len(in)-1].t) > MaxSampleAge:
+			// The series stopped reporting; its last value is not the current state.
+		default:
 			e.State = StateAvailable
 			e.Value, e.ObservedAt = aggregate(q.Aggregate, in)
 		}
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+func finite(in []sample) bool {
+	for _, sm := range in {
+		if math.IsNaN(sm.v) || math.IsInf(sm.v, 0) {
+			return false
+		}
+	}
+	return true
 }
 
 // aggregate reduces time-ordered samples to one value and the timestamp of

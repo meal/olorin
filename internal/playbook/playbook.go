@@ -47,7 +47,7 @@ type Impact struct {
 type Condition struct {
 	Evidence  string     `yaml:"evidence"`
 	Op        string     `yaml:"op"`
-	Threshold float64    `yaml:"threshold"`
+	Threshold *float64   `yaml:"threshold"` // required; nil is rejected by Load
 	Otherwise *Otherwise `yaml:"otherwise"`
 }
 
@@ -103,11 +103,29 @@ func (pb *Playbook) validate(cat *evidence.Catalog) error {
 	if pb.ID == "" {
 		return fmt.Errorf("playbook has no id")
 	}
-	if pb.Action.ID == "" {
+	if pb.Version < 1 {
+		return fmt.Errorf("playbook %q has no version", pb.ID)
+	}
+	if pb.Match.Alert == "" || pb.Match.Service == "" {
+		return fmt.Errorf("playbook %q must match on both alert and service", pb.ID)
+	}
+	act := pb.Action
+	switch {
+	case act.ID == "":
 		return fmt.Errorf("playbook %q has no action id", pb.ID)
+	case act.Type == "" || act.Target == "":
+		return fmt.Errorf("action %q needs a type and a target", act.ID)
+	case act.From == act.To || act.From < 0 || act.To < 0:
+		return fmt.Errorf("action %q needs distinct, non-negative from and to", act.ID)
+	case len(pb.Conditions) == 0:
+		// Without conditions the action would be proposed on any evidence.
+		return fmt.Errorf("action %q needs at least one condition", act.ID)
 	}
 	listed := make(map[string]bool, len(pb.Evidence))
 	for _, id := range pb.Evidence {
+		if listed[id] {
+			return fmt.Errorf("evidence query %q is listed twice", id)
+		}
 		if _, ok := cat.Query(id); !ok {
 			return fmt.Errorf("evidence query %q is not in the catalogue", id)
 		}
@@ -124,6 +142,10 @@ func (pb *Playbook) validate(cat *evidence.Catalog) error {
 		}
 		if _, ok := ops[c.Op]; !ok {
 			return fmt.Errorf("condition on %q has unknown op %q", c.Evidence, c.Op)
+		}
+		if c.Threshold == nil {
+			// An omitted threshold must not silently mean zero.
+			return fmt.Errorf("condition on %q has no threshold", c.Evidence)
 		}
 		if c.Otherwise != nil {
 			if _, ok := cat.Query(c.Otherwise.Query); !ok {
@@ -142,23 +164,35 @@ func LoadDir(dir string, cat *evidence.Catalog) ([]*Playbook, error) {
 	}
 	sort.Strings(paths)
 	var out []*Playbook
+	seen := map[string]string{}
 	for _, p := range paths {
 		pb, err := Load(p, cat)
 		if err != nil {
 			return nil, err
 		}
+		if first, dup := seen[pb.ID]; dup {
+			return nil, fmt.Errorf("playbook id %q is defined in both %s and %s", pb.ID, first, p)
+		}
+		seen[pb.ID] = p
 		out = append(out, pb)
 	}
 	return out, nil
 }
 
-// Match returns the first playbook whose explicit keys equal the alert's,
-// or nil. No match is a valid result.
-func Match(pbs []*Playbook, alertname, service string) *Playbook {
+// Match returns the playbook whose explicit keys equal the alert's, or nil
+// when none does; no match is a valid result. More than one match is an
+// error: which procedure applies must never depend on file order.
+func Match(pbs []*Playbook, alertname, service string) (*Playbook, error) {
+	var found *Playbook
 	for _, pb := range pbs {
-		if pb.Match.Alert == alertname && pb.Match.Service == service {
-			return pb
+		if pb.Match.Alert != alertname || pb.Match.Service != service {
+			continue
 		}
+		if found != nil {
+			return nil, fmt.Errorf("alert %q for service %q matches both playbook %q and %q",
+				alertname, service, found.ID, pb.ID)
+		}
+		found = pb
 	}
-	return nil
+	return found, nil
 }

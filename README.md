@@ -37,7 +37,9 @@ and differ only in the measurements:
 The action is proposed only when all of the playbook's evidence is available
 and every condition holds. A missing or failed measurement is reported as
 such and leads to a read, never to a change. A measured value of zero, a
-missing sample and a failed read are three different results.
+missing sample and a failed read are three different results. A series whose
+newest sample is more than two minutes older than the evaluation time counts
+as missing, and a NaN or infinite value counts as a failed read.
 
 ## Layout
 

@@ -178,3 +178,40 @@ func TestLoadErrorsNameTheFile(t *testing.T) {
 		t.Errorf("catalog: err = %v, want one naming the file", err)
 	}
 }
+
+func TestSampleWithoutValueIsRejected(t *testing.T) {
+	_, err := NewFixtureSource("testdata/no-value.yaml", "x", catalog(t))
+	if err == nil || !strings.Contains(err.Error(), "testdata/no-value.yaml") || !strings.Contains(err.Error(), "database.connection_wait_p95") {
+		t.Fatalf("err = %v, want one naming the file and the series", err)
+	}
+}
+
+func TestNonFiniteValueIsErrorNotAvailable(t *testing.T) {
+	s := source(t, "testdata/nonfinite.yaml", "x")
+	ev, err := s.Collect([]string{"worker.busy_ratio", "database.connection_headroom", "database.connection_wait_p95"}, window(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ev {
+		if e.State != StateError || e.Value != 0 || !e.ObservedAt.IsZero() {
+			t.Errorf("%s: state %q value %v observedAt %v, want error with no value", e.QueryID, e.State, e.Value, e.ObservedAt)
+		}
+	}
+}
+
+func TestStaleSampleIsMissingForCurrentStateQueries(t *testing.T) {
+	s := source(t, "testdata/stale.yaml", "x")
+	ev, err := s.Collect([]string{"queue.oldest_message_age", "queue.oldest_message_age_window_start", "worker.busy_ratio"}, window(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev[0].State != StateMissing {
+		t.Errorf("last over a series whose newest sample is 15 min old: state %q, want missing", ev[0].State)
+	}
+	if ev[1].State != StateAvailable || ev[1].Value != 20 {
+		t.Errorf("first (window-start baseline) must stay available: %q %v", ev[1].State, ev[1].Value)
+	}
+	if ev[2].State != StateAvailable {
+		t.Errorf("sample 2 min before the window end is fresh: state %q", ev[2].State)
+	}
+}
