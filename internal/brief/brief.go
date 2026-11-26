@@ -1,0 +1,137 @@
+// Package brief builds the structured incident brief and renders it as text.
+// Free text never carries its own numbers: the renderer prints measurements
+// straight from evidence and rejects anything it cannot trace back.
+package brief
+
+import (
+	"time"
+
+	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/playbook"
+)
+
+// Alert is the normalized alert an investigation starts from.
+type Alert struct {
+	Alertname, Service, Environment, Namespace, Fingerprint, Status string
+	StartsAt, ReceivedAt                                            time.Time
+}
+
+// Event is one entry of the bounded incident timeline.
+type Event struct {
+	T                     time.Time
+	Kind, Object, Message string
+}
+
+// Fact is a statement backed by evidence. The label holds no measurements.
+type Fact struct {
+	Label        string
+	EvidenceRefs []string
+}
+
+// Hypothesis is an explanation with the evidence it rests on.
+type Hypothesis struct {
+	Text         string
+	EvidenceRefs []string
+}
+
+// RunbookRef pins the procedure a recommendation comes from.
+type RunbookRef struct {
+	ID       string
+	Version  int
+	Path     string
+	Revision string
+}
+
+// NextStep is the single recommended step: a catalogue read or an allowed
+// action. Action and Verify are the typed structures an executor would use;
+// they are set only for an action step and are never executed by a brief.
+type NextStep struct {
+	Kind    playbook.StepKind
+	ID      string
+	Summary string
+	Action  *playbook.Action
+	Verify  *playbook.Verify
+}
+
+// Brief is everything an on-call engineer is shown for one incident.
+type Brief struct {
+	Alert           Alert
+	Impact          Fact // statement; refs are [baseline, symptom] when both are available
+	Facts           []Fact
+	Hypotheses      []Hypothesis
+	MissingEvidence []string // evidence IDs
+	RunbookRef      *RunbookRef
+	HistoryRefs     []string // verified outcome records; none exist yet
+	NextStep        NextStep
+	Timeline        []Event
+	Evidence        []evidence.Evidence
+}
+
+// ImpactNotAssessed is the impact statement used when no procedure matches.
+const ImpactNotAssessed = "No procedure matches this alert, so its impact has not been assessed."
+
+// Build assembles a brief from a decision and the evidence behind it.
+// pb may be nil when no procedure matches; the brief then recommends nothing.
+// Timeline events after the alert was received are dropped.
+func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
+	ev []evidence.Evidence, cat *evidence.Catalog) Brief {
+	b := Brief{Alert: a, Evidence: ev, NextStep: NextStep{Kind: playbook.StepNone}}
+	for _, e := range tl {
+		if !e.T.After(a.ReceivedAt) {
+			b.Timeline = append(b.Timeline, e)
+		}
+	}
+
+	available := make(map[string]string, len(ev)) // query ID -> evidence ID
+	for _, e := range ev {
+		if e.State != evidence.StateAvailable {
+			continue
+		}
+		available[e.QueryID] = e.ID
+		b.Facts = append(b.Facts, Fact{Label: describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
+	}
+
+	if pb == nil {
+		b.Impact = Fact{Label: ImpactNotAssessed}
+		return b
+	}
+
+	b.Impact = Fact{Label: pb.Impact.Statement}
+	if base, sym := available[pb.Impact.Baseline], available[pb.Impact.Symptom]; base != "" && sym != "" {
+		b.Impact.EvidenceRefs = []string{base, sym}
+	}
+	b.RunbookRef = &RunbookRef{ID: pb.ID, Version: pb.Version, Path: pb.Path, Revision: pb.Revision}
+	b.MissingEvidence = d.Missing
+
+	h := Hypothesis{Text: d.Hypothesis}
+	switch d.Kind {
+	case playbook.StepAction:
+		for _, c := range pb.Conditions {
+			h.EvidenceRefs = appendRef(h.EvidenceRefs, available[c.Evidence])
+		}
+		b.NextStep = NextStep{Kind: d.Kind, ID: d.ActionID, Action: &pb.Action, Verify: &pb.Verify}
+	case playbook.StepQuery:
+		if d.FailedCondition != nil {
+			h.EvidenceRefs = appendRef(h.EvidenceRefs, available[d.FailedCondition.Evidence])
+		}
+		b.NextStep = NextStep{Kind: d.Kind, ID: d.QueryID, Summary: "Read: " + describe(cat, d.QueryID)}
+	}
+	if h.Text != "" {
+		b.Hypotheses = []Hypothesis{h}
+	}
+	return b
+}
+
+func appendRef(refs []string, id string) []string {
+	if id == "" {
+		return refs
+	}
+	return append(refs, id)
+}
+
+func describe(cat *evidence.Catalog, queryID string) string {
+	if q, ok := cat.Query(queryID); ok && q.Description != "" {
+		return q.Description
+	}
+	return queryID
+}

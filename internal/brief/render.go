@@ -1,0 +1,231 @@
+package brief
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/playbook"
+)
+
+// number matches a standalone numeric token. Digits attached to letters
+// ("p95") are part of a name and do not match.
+var number = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
+
+func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// Validate checks that the brief says nothing it cannot back: every reference
+// resolves, facts rest on available evidence, free text holds no number that
+// is not a referenced measurement, and no action or precedent is offered
+// without its preconditions.
+func Validate(b Brief) error {
+	byID := make(map[string]evidence.Evidence, len(b.Evidence))
+	for _, e := range b.Evidence {
+		byID[e.ID] = e
+	}
+	checkText := func(what, text string, refs []string, needAvailable bool) error {
+		allowed := map[string]bool{}
+		for _, ref := range refs {
+			e, ok := byID[ref]
+			if !ok {
+				return fmt.Errorf("%s references unknown evidence %s", what, ref)
+			}
+			if needAvailable && e.State != evidence.StateAvailable {
+				return fmt.Errorf("%s rests on evidence %s, which is %s", what, ref, e.State)
+			}
+			if e.State == evidence.StateAvailable {
+				allowed[formatValue(e.Value)] = true
+			}
+		}
+		for _, tok := range number.FindAllString(text, -1) {
+			if !allowed[tok] {
+				return fmt.Errorf("%s contains the number %s, which is not a referenced measurement: %q", what, tok, text)
+			}
+		}
+		return nil
+	}
+
+	if err := checkText("impact", b.Impact.Label, b.Impact.EvidenceRefs, true); err != nil {
+		return err
+	}
+	if n := len(b.Impact.EvidenceRefs); n != 0 && n != 2 {
+		return fmt.Errorf("impact must reference baseline and symptom evidence, or none; got %d", n)
+	}
+	for _, f := range b.Facts {
+		if len(f.EvidenceRefs) == 0 {
+			return fmt.Errorf("fact %q has no evidence", f.Label)
+		}
+		if err := checkText("fact", f.Label, f.EvidenceRefs, true); err != nil {
+			return err
+		}
+	}
+	for _, h := range b.Hypotheses {
+		if err := checkText("hypothesis", h.Text, h.EvidenceRefs, false); err != nil {
+			return err
+		}
+	}
+	for _, id := range b.MissingEvidence {
+		e, ok := byID[id]
+		if !ok {
+			return fmt.Errorf("missing-evidence list references unknown evidence %s", id)
+		}
+		if e.State == evidence.StateAvailable {
+			return fmt.Errorf("evidence %s is listed as missing but is available", id)
+		}
+	}
+	if err := checkText("next step", b.NextStep.Summary, nil, false); err != nil {
+		return err
+	}
+	switch b.NextStep.Kind {
+	case playbook.StepAction:
+		switch {
+		case len(b.MissingEvidence) > 0:
+			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
+		case b.NextStep.Action == nil || b.NextStep.Action.ID != b.NextStep.ID:
+			return fmt.Errorf("action step %q has no matching typed action", b.NextStep.ID)
+		case b.RunbookRef == nil:
+			return fmt.Errorf("action step %q has no procedure reference", b.NextStep.ID)
+		}
+	case playbook.StepQuery:
+		if b.NextStep.ID == "" || b.NextStep.Action != nil {
+			return fmt.Errorf("query step must name a query and carry no action")
+		}
+	case playbook.StepNone:
+		if b.NextStep.Action != nil {
+			return fmt.Errorf("a brief without a next step must carry no action")
+		}
+	default:
+		return fmt.Errorf("unknown next step kind %q", b.NextStep.Kind)
+	}
+	if len(b.HistoryRefs) > 0 {
+		return fmt.Errorf("history references need a verified outcome record; none are supported yet")
+	}
+	return nil
+}
+
+// Render validates the brief and renders it as plain text. All times are UTC.
+func Render(b Brief) (string, error) {
+	if err := Validate(b); err != nil {
+		return "", fmt.Errorf("brief rejected: %w", err)
+	}
+	byID := make(map[string]evidence.Evidence, len(b.Evidence))
+	for _, e := range b.Evidence {
+		byID[e.ID] = e
+	}
+	const clock, stamp = "15:04", "2006-01-02T15:04:05Z"
+	refs := func(ids []string) string {
+		if len(ids) == 0 {
+			return ""
+		}
+		return " [" + strings.Join(ids, ", ") + "]"
+	}
+	measured := func(e evidence.Evidence) string { return formatValue(e.Value) + " " + e.Unit }
+
+	var w strings.Builder
+	a := b.Alert
+	fmt.Fprintf(&w, "Incident: %s · %s · %s\n", a.Alertname, a.Service, a.Environment)
+	fmt.Fprintf(&w, "Alert: %s since %s, evaluated at %s\n\n", a.Status,
+		a.StartsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
+
+	fmt.Fprintf(&w, "Impact: %s", b.Impact.Label)
+	if len(b.Impact.EvidenceRefs) == 2 {
+		base, sym := byID[b.Impact.EvidenceRefs[0]], byID[b.Impact.EvidenceRefs[1]]
+		name := sym.QueryID
+		for _, f := range b.Facts {
+			if len(f.EvidenceRefs) == 1 && f.EvidenceRefs[0] == sym.ID {
+				name = lowerFirst(f.Label)
+			}
+		}
+		fmt.Fprintf(&w, " Between %s and %s UTC %s changed from %s to %s%s.",
+			base.ObservedAt.UTC().Format(clock), sym.ObservedAt.UTC().Format(clock),
+			name, measured(base), measured(sym), refs(b.Impact.EvidenceRefs))
+	} else if b.RunbookRef != nil {
+		w.WriteString(" The size of the impact is not established.")
+	}
+	w.WriteString("\n\nFacts:")
+	if len(b.Facts) == 0 {
+		w.WriteString(" none")
+	}
+	w.WriteString("\n")
+	for _, f := range b.Facts {
+		e := byID[f.EvidenceRefs[0]]
+		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s\n", f.Label, measured(e),
+			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs))
+	}
+
+	w.WriteString("\nHypothesis:")
+	if len(b.Hypotheses) == 0 {
+		w.WriteString(" none")
+	}
+	for _, h := range b.Hypotheses {
+		fmt.Fprintf(&w, " %s%s", h.Text, refs(h.EvidenceRefs))
+	}
+	w.WriteString("\n\nMissing evidence:")
+	if len(b.MissingEvidence) == 0 {
+		w.WriteString(" none")
+	}
+	w.WriteString("\n")
+	for _, id := range b.MissingEvidence {
+		// The source's raw error text is deliberately not shown.
+		fmt.Fprintf(&w, "- %s %s: %s\n", id, byID[id].QueryID, byID[id].State)
+	}
+
+	w.WriteString("\nTimeline:")
+	if len(b.Timeline) == 0 {
+		w.WriteString(" none")
+	}
+	w.WriteString("\n")
+	for _, e := range b.Timeline {
+		fmt.Fprintf(&w, "- %s UTC %s %s: %s\n", e.T.UTC().Format(clock), e.Kind, e.Object, e.Message)
+	}
+
+	if r := b.RunbookRef; r != nil {
+		fmt.Fprintf(&w, "\nProcedure: %s v%d (%s @ %s)\n", r.ID, r.Version, r.Path, r.Revision)
+	} else {
+		w.WriteString("\nProcedure: no matching procedure.\n")
+	}
+	w.WriteString("History: No verified precedent.\n")
+
+	w.WriteString("\nNext step: ")
+	switch b.NextStep.Kind {
+	case playbook.StepAction:
+		act := b.NextStep.Action
+		fmt.Fprintf(&w, "Proposed change in %s: %s %s %d → %d (action %s", a.Environment, act.Type, act.Target, act.From, act.To, act.ID)
+		if act.RequiresApproval {
+			w.WriteString("; requires approval")
+		}
+		w.WriteString("; replay does not execute it).")
+		if v := b.NextStep.Verify; v != nil && len(v.Checks) > 0 {
+			fmt.Fprintf(&w, "\nVerify within %s: %s.", v.Within, strings.Join(v.Checks, ", "))
+		}
+	case playbook.StepQuery:
+		fmt.Fprintf(&w, "%s (query %s).", b.NextStep.Summary, b.NextStep.ID)
+	default:
+		w.WriteString("none.")
+	}
+
+	w.WriteString("\n\nEvidence:")
+	if len(b.Evidence) == 0 {
+		w.WriteString(" none")
+	}
+	w.WriteString("\n")
+	for _, e := range b.Evidence {
+		fmt.Fprintf(&w, "%s %s %s", e.ID, e.QueryID, e.State)
+		if e.State == evidence.StateAvailable {
+			fmt.Fprintf(&w, " %s observed %s", measured(e), e.ObservedAt.UTC().Format(stamp))
+		}
+		fmt.Fprintf(&w, " window %s/%s %s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link)
+	}
+	return w.String(), nil
+}
+
+func lowerFirst(s string) string {
+	r := []rune(s)
+	if len(r) > 0 {
+		r[0] = unicode.ToLower(r[0])
+	}
+	return string(r)
+}
