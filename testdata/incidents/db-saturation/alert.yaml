@@ -1,0 +1,9 @@
+# Synthetic alert. Both public scenarios fire the same rule for the same service.
+alertname: OldestMessageAgeHigh
+service: demo-worker
+environment: staging-demo
+namespace: staging-demo
+fingerprint: 5f1c0de2a9b4d3e7
+status: firing
+startsAt: "2026-01-15T10:05:00Z"
+receivedAt: "2026-01-15T10:05:30Z"

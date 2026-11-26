@@ -116,10 +116,10 @@ func TestEvaluateDBSaturationRecommendsPoolRead(t *testing.T) {
 	if d.Kind != StepQuery || d.QueryID != "database.pool_connections_by_client" || d.ActionID != "" {
 		t.Errorf("decision %+v", d)
 	}
-	if d.FailedCondition == nil || d.FailedCondition.Evidence != "worker.busy_ratio" {
+	if d.FailedCondition == nil || d.FailedCondition.Evidence != "database.connection_wait_p95" {
 		t.Errorf("failed condition %+v", d.FailedCondition)
 	}
-	if !strings.Contains(d.Hypothesis, "waiting on a dependency") {
+	if !strings.Contains(d.Hypothesis, "waiting for database connections") {
 		t.Errorf("hypothesis %q", d.Hypothesis)
 	}
 }

@@ -1,0 +1,10 @@
+# Synthetic timeline. The last event lies after the alert and must not be used.
+events:
+  - t: "2026-01-15T10:02:00Z"
+    kind: Normal
+    object: job/demo-db-maintenance
+    message: Database maintenance job started
+  - t: "2026-01-15T10:10:00Z"
+    kind: Normal
+    object: job/demo-db-maintenance
+    message: Database maintenance job finished

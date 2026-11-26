@@ -1,0 +1,37 @@
+Incident: OldestMessageAgeHigh · demo-worker · staging-demo
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:05:30Z
+
+Impact: Messages are waiting to be processed. Between 09:50 and 10:05 UTC oldest message age changed from 20 s to 240 s [E2, E1].
+
+Facts:
+- Oldest message age: 240 s (09:50:00–10:05:30 UTC) [E1]
+- Oldest message age at the start of the window: 20 s (09:50:00–10:05:30 UTC) [E2]
+- Average enqueue rate: 12 msg/s (09:50:00–10:05:30 UTC) [E3]
+- Average dequeue rate: 8 msg/s (09:50:00–10:05:30 UTC) [E4]
+- Ready worker replicas: 2 replicas (09:50:00–10:05:30 UTC) [E5]
+- Share of workers busy: 0.97 ratio (09:50:00–10:05:30 UTC) [E6]
+- Database connection wait p95: 12 ms (09:50:00–10:05:30 UTC) [E7]
+- Free database connections: 14 connections (09:50:00–10:05:30 UTC) [E8]
+
+Hypothesis: Producers add messages faster than the workers consume them and the database has headroom. [E5, E7, E8, E6]
+
+Missing evidence: none
+
+Timeline:
+- 10:01 UTC Normal job/demo-producer: Producer burst job started
+
+Procedure: demo.worker-capacity v1 (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml @ sha256:728a932f86f5)
+History: No verified precedent.
+
+Next step: Proposed change in staging-demo: SetDeploymentReplicas staging-demo/demo-worker 2 → 3 (action demo.scale-worker; requires approval; replay does not execute it).
+Verify within 5m: worker.three_replicas_ready, queue.oldest_message_age_falling, database.connections_within_limit.
+
+Evidence:
+E1 queue.oldest_message_age available 240 s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.oldest_message_age
+E2 queue.oldest_message_age_window_start available 20 s observed 2026-01-15T09:50:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.oldest_message_age
+E3 queue.enqueue_rate available 12 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.enqueue_rate
+E4 queue.dequeue_rate available 8 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.dequeue_rate
+E5 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#worker.ready_replicas
+E6 worker.busy_ratio available 0.97 ratio observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#worker.busy_ratio
+E7 database.connection_wait_p95 available 12 ms observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#database.connection_wait_p95
+E8 database.connection_headroom available 14 connections observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#database.connection_headroom

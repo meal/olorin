@@ -1,0 +1,36 @@
+Incident: OldestMessageAgeHigh · demo-worker · staging-demo
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:05:30Z
+
+Impact: Messages are waiting to be processed. Between 09:50 and 10:05 UTC oldest message age changed from 20 s to 240 s [E2, E1].
+
+Facts:
+- Oldest message age: 240 s (09:50:00–10:05:30 UTC) [E1]
+- Oldest message age at the start of the window: 20 s (09:50:00–10:05:30 UTC) [E2]
+- Average enqueue rate: 12 msg/s (09:50:00–10:05:30 UTC) [E3]
+- Average dequeue rate: 3 msg/s (09:50:00–10:05:30 UTC) [E4]
+- Ready worker replicas: 2 replicas (09:50:00–10:05:30 UTC) [E5]
+- Share of workers busy: 0.35 ratio (09:50:00–10:05:30 UTC) [E6]
+- Database connection wait p95: 850 ms (09:50:00–10:05:30 UTC) [E7]
+- Free database connections: 0 connections (09:50:00–10:05:30 UTC) [E8]
+
+Hypothesis: Workers are waiting for database connections; adding workers would add contention. [E7]
+
+Missing evidence: none
+
+Timeline:
+- 10:02 UTC Normal job/demo-db-maintenance: Database maintenance job started
+
+Procedure: demo.worker-capacity v1 (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml @ sha256:728a932f86f5)
+History: No verified precedent.
+
+Next step: Read: Database pool connections by client (query database.pool_connections_by_client).
+
+Evidence:
+E1 queue.oldest_message_age available 240 s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#queue.oldest_message_age
+E2 queue.oldest_message_age_window_start available 20 s observed 2026-01-15T09:50:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#queue.oldest_message_age
+E3 queue.enqueue_rate available 12 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#queue.enqueue_rate
+E4 queue.dequeue_rate available 3 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#queue.dequeue_rate
+E5 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#worker.ready_replicas
+E6 worker.busy_ratio available 0.35 ratio observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#worker.busy_ratio
+E7 database.connection_wait_p95 available 850 ms observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#database.connection_wait_p95
+E8 database.connection_headroom available 0 connections observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/db-saturation/measurements.yaml#database.connection_headroom

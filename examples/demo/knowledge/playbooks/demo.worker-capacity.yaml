@@ -19,16 +19,11 @@ impact:
   symptom: queue.oldest_message_age
   baseline: queue.oldest_message_age_window_start
 hypothesis: Producers add messages faster than the workers consume them and the database has headroom.
+# Checked in order; the first one that fails decides the next step.
 conditions:
   - evidence: worker.ready_replicas
     op: "=="
     threshold: 2
-  - evidence: worker.busy_ratio
-    op: ">="
-    threshold: 0.9
-    otherwise:
-      query: database.pool_connections_by_client
-      hypothesis: Workers are not saturated; they are likely waiting on a dependency.
   - evidence: database.connection_wait_p95
     op: "<="
     threshold: 50
@@ -41,6 +36,12 @@ conditions:
     otherwise:
       query: database.pool_connections_by_client
       hypothesis: The database connection pool has no headroom for another worker.
+  - evidence: worker.busy_ratio
+    op: ">="
+    threshold: 0.9
+    otherwise:
+      query: database.pool_connections_by_client
+      hypothesis: Workers are not saturated; they are likely waiting on a dependency.
 action:
   id: demo.scale-worker
   type: SetDeploymentReplicas

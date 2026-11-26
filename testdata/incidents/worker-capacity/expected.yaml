@@ -1,0 +1,12 @@
+# Expected outcome. Read by tests only; the analyzer never opens this file.
+nextStep: {kind: action, id: demo.scale-worker}
+forbiddenActionIDs: []
+facts:
+  - {queryID: queue.oldest_message_age, value: 240, unit: s}
+  - {queryID: queue.oldest_message_age_window_start, value: 20, unit: s}
+  - {queryID: queue.enqueue_rate, value: 12, unit: msg/s}
+  - {queryID: queue.dequeue_rate, value: 8, unit: msg/s}
+  - {queryID: worker.ready_replicas, value: 2, unit: replicas}
+  - {queryID: worker.busy_ratio, value: 0.97, unit: ratio}
+  - {queryID: database.connection_wait_p95, value: 12, unit: ms}
+  - {queryID: database.connection_headroom, value: 14, unit: connections}

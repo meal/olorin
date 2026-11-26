@@ -135,8 +135,8 @@ func TestRenderDBSaturationHasNoScalingProposal(t *testing.T) {
 		t.Errorf("next step = %q", next)
 	}
 	mustNotContain(t, out, "SetDeploymentReplicas", "demo.scale-worker", "→")
-	if !strings.Contains(out, "waiting on a dependency") {
-		t.Errorf("hypothesis for the failed condition is not shown")
+	if !strings.Contains(out, "Workers are waiting for database connections; adding workers would add contention. [E7]") {
+		t.Errorf("hypothesis must cite the connection-wait evidence:\n%s", out)
 	}
 }
 
