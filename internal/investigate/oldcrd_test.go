@@ -53,7 +53,13 @@ func oldCRDHarness(t *testing.T) *harness {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS is not set; run `make test-envtest` to run tests that need an API server")
 	}
-	env := &envtest.Environment{CRDs: []*apiextensionsv1.CustomResourceDefinition{stage1CRD(t)}}
+	// Never an existing cluster, whatever USE_EXISTING_CLUSTER says: this
+	// would replace a real cluster's Incident CRD with the pruned one.
+	local := false
+	env := &envtest.Environment{
+		CRDs:               []*apiextensionsv1.CustomResourceDefinition{stage1CRD(t)},
+		UseExistingCluster: &local,
+	}
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)

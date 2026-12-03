@@ -214,7 +214,7 @@ query's `maxAge`, default two minutes. Replay output must not change.
   `unreachable`).
 - Timeline: lists core events in the target namespace, 200 per page and at
   most 10 pages (2,000 events; when more remain the events found so far are
-  used and the cut is counted, not stored), keeps
+  used, and the cut is counted and recorded as `timelineState: Truncated`), keeps
   those about the Deployment or about ReplicaSets and Pods named
   `<deployment>-…` that fall inside the window, newest 10. An event's time is
   the latest of `eventTime`, `lastTimestamp`, `series.lastObservedTime` and

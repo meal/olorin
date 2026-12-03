@@ -79,7 +79,7 @@ func TestRun(t *testing.T) {
 			t.Setenv("OLORIN_KNOWLEDGE", "")
 			// Should a case get as far as loading a client configuration, it
 			// finds none instead of the user's ~/.kube/config.
-			t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "no-kubeconfig"))
+			noClusterConfig(t)
 			var out bytes.Buffer
 			if code := run(tt.args, io.Discard, &out); code != tt.code {
 				t.Errorf("exit code = %d, want %d; output: %s", code, tt.code, out.String())
@@ -89,6 +89,16 @@ func TestRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// noClusterConfig makes every implicit way of finding a cluster fail, so a
+// test that gets as far as loading a client configuration without naming one
+// finds none instead of the user's ~/.kube/config or in-cluster credentials.
+func noClusterConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "no-kubeconfig"))
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
 }
 
 const knowledgeDir = "../../internal/investigate/testdata/knowledge"
@@ -189,6 +199,7 @@ func storedIncident(t *testing.T, c client.Client, ns, name string, withInvestig
 }
 
 func TestBriefCommand(t *testing.T) {
+	noClusterConfig(t)
 	_, restCfg, c := testenv.Start(t)
 	ns := testenv.Namespace(t, c)
 	storedIncident(t, c, ns, "inc-done", true)
@@ -251,6 +262,7 @@ func TestBriefCommand(t *testing.T) {
 
 // A record the renderer rejects yields an error and no partial output.
 func TestBriefCommandPrintsNothingForATamperedRecord(t *testing.T) {
+	noClusterConfig(t)
 	_, restCfg, c := testenv.Start(t)
 	ns := testenv.Namespace(t, c)
 	storedIncident(t, c, ns, "inc-tampered", true)
