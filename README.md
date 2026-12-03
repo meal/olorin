@@ -368,7 +368,10 @@ Incident (it needs `get` on `incidents`, which the operator's Role has) and the
 knowledge directory, and prints the same brief the replay prints, built from the
 stored evidence. The stored decision is used as recorded, not evaluated again.
 It exits non-zero, with one line, when the incident has no investigation yet or
-does not exist.
+does not exist. Text that came with the alert (alert name, service,
+environment) is printed with control, line-separator and bidi characters
+replaced by spaces, as event text is. A resolved incident's alert line says
+when it fired and when it resolved.
 
 - If the playbook or catalogue on disk is not the revision the investigation
   used, or the playbook is gone, the brief starts with a notice naming both

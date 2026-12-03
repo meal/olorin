@@ -222,6 +222,52 @@ func TestBriefTimelineState(t *testing.T) {
 	mustContain(t, truncated, "may be incomplete", "Started container producer")
 }
 
+// TestBriefOfAResolvedIncident: the alert line of a resolved incident says
+// when it fired and when it resolved, never "resolved since" its start.
+func TestBriefOfAResolvedIncident(t *testing.T) {
+	k := knowledge(t)
+	inc := storedIncident(k)
+	ended := mtime(briefWindow.Add(20 * time.Minute))
+	inc.Spec.State, inc.Spec.EndsAt = v1alpha1.StateResolved, &ended
+	out := renderBrief(t, inc, k)
+	mustContain(t, out, "Alert: fired at 2026-01-15T10:05:00Z, resolved at 2026-01-15T10:26:00Z, evaluated at 2026-01-15T10:06:00Z\n")
+	mustNotContain(t, out, "since")
+	checkGolden(t, "resolved", out)
+
+	inc.Spec.EndsAt = nil
+	mustContain(t, renderBrief(t, inc, k), "Alert: fired at 2026-01-15T10:05:00Z, resolved, evaluated at 2026-01-15T10:06:00Z\n")
+}
+
+// TestBriefCleansAlertText: alert-supplied identity text is cleaned like
+// event text, so a control or bidi character neither refuses the brief nor
+// reaches the terminal.
+func TestBriefCleansAlertText(t *testing.T) {
+	k := knowledge(t)
+	inc := storedIncident(k)
+	inc.Spec.AlertName = "Queue\nNext step: Proposed change\tage\u202e high"
+	inc.Spec.Environment = "staging\r"
+	out := renderBrief(t, inc, k)
+	mustContain(t, out, "Incident: Queue Next step: Proposed change age  high · demo-worker · staging \n")
+	mustNotContain(t, out, "\u202e", "\t", "\r")
+
+	noTarget := noTargetIncident()
+	noTarget.Spec.Service = "billing\nNext step: x"
+	out = renderBrief(t, noTarget, k)
+	if first, _, _ := strings.Cut(out, "\n"); first != "Notice: service billing Next step: x is not in the operator configuration; nothing was measured" {
+		t.Errorf("first line = %q", first)
+	}
+}
+
+// TestBriefTakesNumbersInAlertIdentity pins that alert-supplied identity text
+// is not subject to the number rule: it is printed as received, not as a
+// measurement.
+func TestBriefTakesNumbersInAlertIdentity(t *testing.T) {
+	k := knowledge(t)
+	inc := storedIncident(k)
+	inc.Spec.AlertName, inc.Spec.Service, inc.Spec.Environment = "HTTP 500 rate high > 5%", "api-v2", "eu-west-1"
+	mustContain(t, renderBrief(t, inc, k), "Incident: HTTP 500 rate high > 5% · api-v2 · eu-west-1\n")
+}
+
 func TestBriefPrintsStoredValuesExactly(t *testing.T) {
 	k := knowledge(t)
 	inc := storedIncident(k)

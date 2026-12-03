@@ -170,8 +170,17 @@ func Render(b Brief) (string, error) {
 	}
 	a := b.Alert
 	fmt.Fprintf(&w, "Incident: %s · %s · %s\n", a.Alertname, a.Service, a.Environment)
-	fmt.Fprintf(&w, "Alert: %s since %s, evaluated at %s\n\n", a.Status,
-		a.StartsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
+	switch {
+	case a.Status == StatusResolved && !a.EndsAt.IsZero():
+		fmt.Fprintf(&w, "Alert: fired at %s, resolved at %s, evaluated at %s\n\n",
+			a.StartsAt.UTC().Format(stamp), a.EndsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
+	case a.Status == StatusResolved:
+		fmt.Fprintf(&w, "Alert: fired at %s, resolved, evaluated at %s\n\n",
+			a.StartsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
+	default:
+		fmt.Fprintf(&w, "Alert: %s since %s, evaluated at %s\n\n", a.Status,
+			a.StartsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
+	}
 
 	fmt.Fprintf(&w, "Impact: %s", b.Impact.Label)
 	if len(b.Impact.EvidenceRefs) == 2 {

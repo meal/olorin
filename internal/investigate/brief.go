@@ -10,6 +10,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/brief"
+	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
 )
@@ -42,7 +43,7 @@ func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 	switch inv.Outcome {
 	case v1alpha1.OutcomeNoTarget:
 		b = brief.Build(alert, tl, nil, playbook.Decision{}, nil, cat)
-		b.Notice = fmt.Sprintf("service %s is not in the operator configuration; nothing was measured", inc.Spec.Service)
+		b.Notice = fmt.Sprintf("service %s is not in the operator configuration; nothing was measured", kube.Printable(inc.Spec.Service))
 		b.Impact = brief.Fact{Label: brief.ImpactNothingMeasured}
 	case v1alpha1.OutcomeNoProcedure:
 		b = brief.Build(alert, tl, nil, playbook.Decision{}, nil, cat)
@@ -73,11 +74,20 @@ func timelineStateOf(s v1alpha1.TimelineState) (string, error) {
 	return "", fmt.Errorf("stored investigation has unknown timeline state %q", s)
 }
 
+// alertOf is the brief's alert. Text that came with the alert is cleaned
+// like event text: a control or bidi character becomes a space.
 func alertOf(inc *v1alpha1.Incident, inv *v1alpha1.Investigation) brief.Alert {
 	a := brief.Alert{
-		Alertname: inc.Spec.AlertName, Service: inc.Spec.Service, Environment: inc.Spec.Environment,
-		Fingerprint: inc.Spec.Fingerprint, Status: string(inc.Spec.State),
+		Alertname: kube.Printable(inc.Spec.AlertName), Service: kube.Printable(inc.Spec.Service),
+		Environment: kube.Printable(inc.Spec.Environment), Fingerprint: kube.Printable(inc.Spec.Fingerprint),
+		Status:   string(inc.Spec.State),
 		StartsAt: inc.Spec.StartsAt.Time, ReceivedAt: inv.CompletedAt.Time,
+	}
+	if inc.Spec.State == v1alpha1.StateResolved {
+		a.Status = brief.StatusResolved
+		if inc.Spec.EndsAt != nil {
+			a.EndsAt = inc.Spec.EndsAt.Time
+		}
 	}
 	if inv.Target != nil {
 		a.Namespace = inv.Target.Namespace

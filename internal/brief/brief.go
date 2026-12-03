@@ -10,11 +10,15 @@ import (
 	"github.com/meal/olorin/internal/playbook"
 )
 
-// Alert is the normalized alert an investigation starts from.
+// Alert is the normalized alert an investigation starts from. EndsAt is set
+// only for a resolved alert whose end is known.
 type Alert struct {
 	Alertname, Service, Environment, Namespace, Fingerprint, Status string
-	StartsAt, ReceivedAt                                            time.Time
+	StartsAt, ReceivedAt, EndsAt                                    time.Time
 }
+
+// StatusResolved is the Status of an alert that has resolved.
+const StatusResolved = "resolved"
 
 // Event is one entry of the bounded incident timeline.
 type Event struct {

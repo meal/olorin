@@ -208,16 +208,22 @@ func eventTime(e *corev1.Event) time.Time {
 	return e.FirstTimestamp.Time
 }
 
-// clean removes invalid UTF-8, replaces every non-printable rune (control
-// characters, line separators, bidi overrides, zero-width format characters)
-// with a space and cuts the text to max bytes on a rune boundary.
-func clean(m string, max int) string {
-	m = strings.Map(func(r rune) rune {
+// Printable removes invalid UTF-8 and replaces every non-printable rune
+// (control characters, line separators, bidi overrides, zero-width format
+// characters) with a space. Text from outside (events, alerts) is printed
+// only through it.
+func Printable(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
 			return r
 		}
 		return ' '
-	}, strings.ToValidUTF8(m, ""))
+	}, strings.ToValidUTF8(s, ""))
+}
+
+// clean makes m Printable and cuts it to max bytes on a rune boundary.
+func clean(m string, max int) string {
+	m = Printable(m)
 	if len(m) <= max {
 		return m
 	}
