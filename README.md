@@ -277,9 +277,10 @@ An Incident is investigated once, when it is firing, not superseded and has no
 `status.investigation`. At most 4 investigations run at once and each has a 30 s
 deadline; the queries of one run go one after another. Each query has 5 s, taken
 from what is left of the run's deadline. After a source answers `unreachable` or
-`timeout` once, its remaining queries in that investigation are recorded with
-the same class without being sent, so one dead source cannot use up the time of
-the others. Queries not answered at the deadline are recorded as `timeout`.
+`timeout` once, its remaining queries in that investigation are not sent, so one
+dead source cannot use up the time of the others. A query that is answering when
+the deadline passes is recorded as `timeout`; queries not sent, for either
+reason, are recorded as `not_attempted`.
 Only `status.investigation` is written, once, at the end; the lifecycle
 controller keeps writing the rest of the status. A failed write is retried with
 backoff. An incident that resolves while it is investigated still gets the
@@ -296,8 +297,8 @@ result, which describes the system at alert time.
   with `queryID`, `source`, `state` (`available`, `missing` or `error`),
   `value` (a decimal string, exactly what was measured), `unit`, `observedAt`
   and, for an error, `errorClass`: `unreachable`, `timeout`, `bad_query`,
-  `multiple_series`, `bad_response`, `not_a_number`, `source_disabled` or
-  `forbidden`. Error text from a source is never stored.
+  `multiple_series`, `bad_response`, `not_a_number`, `source_disabled`,
+  `forbidden` or `not_attempted`. Error text from a source is never stored.
 - `decision`: `kind` (`action`, `query` or `none`), the action or query ID, the
   playbook's hypothesis (at most 512 characters), the IDs of evidence that was
   not available and the condition that blocked an action. An action is
@@ -350,6 +351,9 @@ when the Kubernetes event list fails. The classes:
 - `multiple_series`: the query returned more than one series; aggregate it.
 - `not_a_number`: the value is NaN or infinite.
 - `source_disabled`: no `evidence.prometheus` block is configured.
+- `not_attempted`: the query was not sent, because an earlier query to the
+  same source in this investigation was `unreachable` or timed out, or because
+  the run's deadline had passed. Look at the first record of that source.
 
 ### `olorin brief`
 

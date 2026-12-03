@@ -220,7 +220,10 @@ type EvidenceRecord struct {
 	// ObservedAt is the time of the point the value came from.
 	// +optional
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
-	// ErrorClass is set only when State is error.
+	// ErrorClass is set only when State is error: unreachable, timeout,
+	// bad_query, multiple_series, bad_response, not_a_number,
+	// source_disabled, forbidden, or not_attempted for a query that was not
+	// sent.
 	// +optional
 	ErrorClass string `json:"errorClass,omitempty"`
 }

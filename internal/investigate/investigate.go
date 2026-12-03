@@ -227,21 +227,21 @@ func (r *Reconciler) service(inc *v1alpha1.Incident) (config.Service, bool) {
 }
 
 // collect answers one query. A query not started before the deadline is not
-// sent and is recorded as a timeout. Once a source is unreachable or times
-// out, down holds its class and its remaining queries in this run are
-// recorded with that class without being sent.
+// sent. Once a source is unreachable or times out, down holds its class and
+// its remaining queries in this run are not sent either. A query not sent is
+// recorded as not_attempted.
 func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
-	unsent := func(class string) evidence.Evidence {
+	unsent := func(why string) evidence.Evidence {
 		return evidence.Evidence{
 			Source: q.Source, QueryID: q.ID, Unit: q.Unit, Start: w.Start, End: w.End,
-			State: evidence.StateError, ErrorClass: class,
+			State: evidence.StateError, ErrorClass: evidence.ClassNotAttempted, Detail: why,
 		}
 	}
 	if expired(ctx) {
-		return unsent(evidence.ClassTimeout)
+		return unsent("the investigation's deadline had passed")
 	}
 	if class, ok := down[q.Source]; ok {
-		return unsent(class)
+		return unsent("an earlier query to this source failed as " + class)
 	}
 	src, ok := r.Sources[q.Source]
 	if !ok || src == nil {

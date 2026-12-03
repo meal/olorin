@@ -218,7 +218,7 @@ func TestStaleSampleIsMissingForCurrentStateQueries(t *testing.T) {
 
 func TestIsClass(t *testing.T) {
 	for _, c := range []string{ClassUnreachable, ClassTimeout, ClassBadQuery, ClassMultipleSeries,
-		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden} {
+		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden, "not_attempted"} {
 		if !IsClass(c) {
 			t.Errorf("IsClass(%q) = false", c)
 		}

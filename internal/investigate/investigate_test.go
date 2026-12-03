@@ -563,9 +563,14 @@ func TestPartial(t *testing.T) {
 			}
 			continue
 		}
+		// The first Prometheus query fails; the others are not sent.
+		want := evidence.ClassNotAttempted
+		if len(failed) == 0 {
+			want = evidence.ClassUnreachable
+		}
 		failed = append(failed, r.ID)
-		if r.State != "error" || r.ErrorClass != evidence.ClassUnreachable || r.Value != "" || r.ObservedAt != nil {
-			t.Errorf("%s: %+v, want error unreachable without value", r.ID, r)
+		if r.State != "error" || r.ErrorClass != want || r.Value != "" || r.ObservedAt != nil {
+			t.Errorf("%s: %+v, want error %s without value", r.ID, r, want)
 		}
 	}
 	d := inv.Decision
@@ -766,8 +771,12 @@ func TestDeadline(t *testing.T) {
 			}
 			continue
 		}
-		if r.State != "error" || r.ErrorClass != evidence.ClassTimeout {
-			t.Errorf("%s: %+v, want error/timeout", r.ID, r)
+		want := evidence.ClassNotAttempted // not sent after the first timed out
+		if r.ID == "E1" {
+			want = evidence.ClassTimeout
+		}
+		if r.State != "error" || r.ErrorClass != want {
+			t.Errorf("%s: %+v, want error/%s", r.ID, r, want)
 		}
 	}
 	if inv.Outcome != v1alpha1.OutcomePartial || inv.Decision == nil || inv.Decision.Kind == "action" || inv.Decision.ActionID != "" {
@@ -810,9 +819,12 @@ func TestSourceShortCircuit(t *testing.T) {
 			t.Errorf("kubernetes calls = %d, want 1 (another source is unaffected)", n)
 		}
 		for _, r := range inv.Evidence {
-			want := evidence.ClassUnreachable
-			if r.Source == evidence.SourceKubernetes {
+			want := evidence.ClassNotAttempted
+			switch {
+			case r.Source == evidence.SourceKubernetes:
 				want = ""
+			case r.ID == "E1":
+				want = evidence.ClassUnreachable
 			}
 			if r.ErrorClass != want {
 				t.Errorf("%s: %+v, want class %q", r.ID, r, want)
@@ -864,8 +876,8 @@ func TestRunDeadline(t *testing.T) {
 		}
 	}
 	for _, r := range inv.Evidence[2:] {
-		if r.State != "error" || r.ErrorClass != evidence.ClassTimeout {
-			t.Errorf("%s: %+v, want error/timeout", r.ID, r)
+		if r.State != "error" || r.ErrorClass != evidence.ClassNotAttempted {
+			t.Errorf("%s: %+v, want error/not_attempted", r.ID, r)
 		}
 	}
 	if inv.Outcome != v1alpha1.OutcomePartial {
@@ -898,12 +910,18 @@ func TestConstructedPrometheusNeverAnswers(t *testing.T) {
 	inv := h.await("inc-hang").Status.Investigation
 
 	for _, r := range inv.Evidence {
-		if r.Source == evidence.SourceKubernetes {
+		want := evidence.ClassNotAttempted
+		switch {
+		case r.Source == evidence.SourceKubernetes:
 			if r.State != "available" {
 				t.Errorf("%s: %+v, want available", r.ID, r)
 			}
-		} else if r.State != "error" || r.ErrorClass != evidence.ClassTimeout {
-			t.Errorf("%s: %+v, want error/timeout", r.ID, r)
+			continue
+		case r.ID == "E1":
+			want = evidence.ClassTimeout
+		}
+		if r.State != "error" || r.ErrorClass != want {
+			t.Errorf("%s: %+v, want error/%s", r.ID, r, want)
 		}
 	}
 	if inv.Outcome != v1alpha1.OutcomePartial || inv.Decision == nil || inv.Decision.Kind == "action" {

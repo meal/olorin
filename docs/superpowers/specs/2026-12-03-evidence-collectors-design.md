@@ -189,7 +189,8 @@ query's `maxAge`, default two minutes. Replay output must not change.
 - Anything else → `error` with a class: `unreachable`, `timeout`,
   `bad_query`, `forbidden` (HTTP 401 or 403), `multiple_series`,
   `bad_response`, `not_a_number` (NaN or ±Inf), `source_disabled` (no
-  Prometheus configured).
+  Prometheus configured). The controller adds `not_attempted` for a query it
+  did not send (see below).
 - A source keeps the underlying error text in memory only; the controller
   logs one line per failed read (query ID, source, class, error text) and the
   error of a failed event list. Neither is stored nor rendered.
@@ -232,12 +233,13 @@ never delay lifecycle status.
 - It investigates when `spec.state` is `firing`, the `Superseded` condition is
   not true, and `status.investigation` is absent. Otherwise it does nothing.
 - At most 4 investigations run at once; each has a 30 s deadline. Queries of
-  one investigation run one after another. When the deadline passes, queries
-  not yet answered are recorded as `error` / `timeout`.
+  one investigation run one after another. A query still answering when the
+  deadline passes is `error` / `timeout`; queries not yet sent then are not
+  sent and are recorded as `error` / `not_attempted`.
   Each query gets at most 5 s, taken from what is left of the run's deadline.
   Once a source answers `unreachable` or `timeout`, its remaining queries in
-  that run are recorded with the same class without being sent, so one dead
-  source cannot use up the deadline of the others.
+  that run are not sent and are recorded as `error` / `not_attempted`, so one
+  dead source cannot use up the deadline of the others.
 - Result is written once, at the end, as a patch that touches only
   `status.investigation`. The lifecycle controller keeps writing the rest of
   the status with its existing conflict handling. Neither may erase the

@@ -24,13 +24,17 @@ const (
 	ClassNotANumber     = "not_a_number"
 	ClassSourceDisabled = "source_disabled"
 	ClassForbidden      = "forbidden"
+	// ClassNotAttempted marks a query that was never sent: its source had
+	// already failed as unreachable or timed out in this run, or the run's
+	// deadline had passed.
+	ClassNotAttempted = "not_attempted"
 )
 
 // IsClass reports whether c is one of the error classes above.
 func IsClass(c string) bool {
 	switch c {
 	case ClassUnreachable, ClassTimeout, ClassBadQuery, ClassMultipleSeries,
-		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden:
+		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden, ClassNotAttempted:
 		return true
 	}
 	return false

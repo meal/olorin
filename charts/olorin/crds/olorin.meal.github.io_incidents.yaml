@@ -258,7 +258,11 @@ spec:
                         source's error text.
                       properties:
                         errorClass:
-                          description: ErrorClass is set only when State is error.
+                          description: |-
+                            ErrorClass is set only when State is error: unreachable, timeout,
+                            bad_query, multiple_series, bad_response, not_a_number,
+                            source_disabled, forbidden, or not_attempted for a query that was not
+                            sent.
                           type: string
                         id:
                           type: string
