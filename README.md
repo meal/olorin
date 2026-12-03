@@ -285,6 +285,10 @@ result, which describes the system at alert time.
 
 A value is current only if its newest point is not older than `maxAge`; an
 older series is `missing`, except for `aggregate: first`, which may be old.
+A NaN or infinite value is an error of class `not_a_number`: for `first` and
+`last` only when the point the value comes from is not a number (a quiet
+minute earlier in the window, where a quantile over a rate is NaN, does not
+matter), for `min`, `max` and `avg` when any point in the window is not.
 
 Metrics, served with the others on the metrics address:
 `olorin_investigation_investigations_total{outcome}`,

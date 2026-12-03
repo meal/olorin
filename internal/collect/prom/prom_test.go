@@ -276,6 +276,27 @@ func TestConstructedFailures(t *testing.T) {
 	}
 }
 
+// TestConstructedNaNInsideTheWindow: histogram_quantile over a rate is NaN
+// for every quiet minute. Only the point a last or first value comes from
+// decides whether it is a number.
+func TestConstructedNaNInsideTheWindow(t *testing.T) {
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	mid := &Source{URL: serve(t, 200, matrix(`[1796318619,"3"],[1796318633,"NaN"],[1796318647,"5"]`)).URL}
+	if ev := mid.Collect(context.Background(), query("last"), target, w); ev.State != evidence.StateAvailable || ev.Value != 5 {
+		t.Errorf("last with NaN mid-window: %+v, want available 5", ev)
+	}
+	if ev := mid.Collect(context.Background(), query("first"), target, w); ev.State != evidence.StateAvailable || ev.Value != 3 {
+		t.Errorf("first with NaN mid-window: %+v, want available 3", ev)
+	}
+	if ev := mid.Collect(context.Background(), query("avg"), target, w); ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassNotANumber {
+		t.Errorf("avg with NaN mid-window: %+v, want error/not_a_number", ev)
+	}
+	last := &Source{URL: serve(t, 200, matrix(`[1796318633,"3"],[1796318647,"NaN"]`)).URL}
+	if ev := last.Collect(context.Background(), query("last"), target, w); ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassNotANumber {
+		t.Errorf("last with NaN last point: %+v, want error/not_a_number", ev)
+	}
+}
+
 func TestNoErrorTextStored(t *testing.T) {
 	classes := map[string]bool{
 		evidence.ClassUnreachable: true, evidence.ClassTimeout: true, evidence.ClassBadQuery: true,

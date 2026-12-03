@@ -161,7 +161,12 @@ one `Evidence` per query, never an error for a single query.
 source so the fixture and Prometheus sources share it, with today's rules
 unchanged: the freshness check applies to every aggregate except `first` (a
 baseline may be old); `ObservedAt` is the time of the point the value came
-from; a non-finite value is an `error`. The fixed two-minute limit becomes the
+from. Freshness is judged first, and a non-finite newest point still counts
+as a point for it. Then a non-finite value (NaN, ±Inf) is an `error`: for
+`first` and `last` only the point the value comes from decides, so a quiet
+minute earlier in the window (`histogram_quantile` over a `rate` is NaN
+then) does not hide a current value; for `min`, `max` and `avg` any
+non-finite point in the window does. The fixed two-minute limit becomes the
 query's `maxAge`, default two minutes. Replay output must not change.
 
 **Prometheus** (`query_range`):

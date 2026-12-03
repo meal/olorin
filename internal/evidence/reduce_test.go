@@ -35,6 +35,17 @@ func TestReduce(t *testing.T) {
 		{"NaN", Query{Aggregate: "last", MaxAge: DefaultMaxAge}, []Sample{at(20, 1), at(10, math.NaN())}, StateError, 0, time.Time{}, true},
 		{"+Inf", Query{Aggregate: "max", MaxAge: DefaultMaxAge}, []Sample{at(20, math.Inf(1))}, StateError, 0, time.Time{}, true},
 		{"-Inf", Query{Aggregate: "min", MaxAge: DefaultMaxAge}, []Sample{at(20, math.Inf(-1))}, StateError, 0, time.Time{}, true},
+		// A quiet minute makes a rate-based quantile NaN; for last and first
+		// only the sample the value comes from decides.
+		{"last: NaN earlier in the window", Query{Aggregate: "last", MaxAge: DefaultMaxAge}, []Sample{at(40, math.NaN()), at(20, 4)}, StateAvailable, 4, at(20, 4).T, false},
+		{"first: NaN later in the window", Query{Aggregate: "first", MaxAge: DefaultMaxAge}, []Sample{at(40, 6), at(20, math.NaN())}, StateAvailable, 6, at(40, 6).T, false},
+		{"first: NaN first sample", Query{Aggregate: "first", MaxAge: DefaultMaxAge}, []Sample{at(40, math.NaN()), at(20, 6)}, StateError, 0, time.Time{}, true},
+		{"avg: NaN earlier in the window", Query{Aggregate: "avg", MaxAge: DefaultMaxAge}, []Sample{at(40, math.NaN()), at(20, 4)}, StateError, 0, time.Time{}, true},
+		{"max: +Inf earlier in the window", Query{Aggregate: "max", MaxAge: DefaultMaxAge}, []Sample{at(40, math.Inf(1)), at(20, 4)}, StateError, 0, time.Time{}, true},
+		{"min: NaN earlier in the window", Query{Aggregate: "min", MaxAge: DefaultMaxAge}, []Sample{at(40, math.NaN()), at(20, 4)}, StateError, 0, time.Time{}, true},
+		// Freshness is judged first; a non-finite newest sample still counts.
+		{"stale series ending in NaN is missing", Query{Aggregate: "last", MaxAge: DefaultMaxAge}, []Sample{at(900, math.NaN())}, StateMissing, 0, time.Time{}, false},
+		{"fresh NaN newest sample is not missing", Query{Aggregate: "last", MaxAge: DefaultMaxAge}, []Sample{at(900, 1), at(10, math.NaN())}, StateError, 0, time.Time{}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
