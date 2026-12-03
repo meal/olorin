@@ -205,3 +205,7 @@ A scenario directory holds:
 
 Evidence links in a brief have the form `<measurements file>#<series>` and
 resolve inside this repository.
+
+## License
+
+MIT – see [LICENSE](LICENSE).
