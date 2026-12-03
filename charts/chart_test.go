@@ -4,8 +4,10 @@ package charts
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +28,7 @@ import (
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/incident"
 	"github.com/meal/olorin/internal/operator"
+	"github.com/meal/olorin/internal/receiver"
 	"github.com/meal/olorin/internal/testenv"
 )
 
@@ -135,7 +138,10 @@ func TestChartHasNoClusterScopedRBAC(t *testing.T) {
 	}
 }
 
-func TestRenderedConfigLoads(t *testing.T) {
+// renderedConfig loads the operator configuration the chart renders with its
+// default values.
+func renderedConfig(t *testing.T) *config.Config {
+	t.Helper()
 	requireHelm(t)
 	cm := ofKind(objects(t, renderOK(t, "any")), "ConfigMap")
 	if cm == nil {
@@ -153,6 +159,11 @@ func TestRenderedConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default values do not load as an operator configuration: %v", err)
 	}
+	return cfg
+}
+
+func TestRenderedConfigLoads(t *testing.T) {
+	cfg := renderedConfig(t)
 	for _, s := range cfg.Sources {
 		if !strings.HasPrefix(s.TokenFile, "/etc/olorin/tokens/") {
 			t.Errorf("source %s: tokenFile %q is not under the tokens mount", s.Name, s.TokenFile)
@@ -406,5 +417,53 @@ func TestRoleIsMinimal(t *testing.T) {
 	}
 	if err := uc.List(ctx, &v1alpha1.IncidentList{}, client.InNamespace(other)); !apierrors.IsForbidden(err) {
 		t.Errorf("list Incidents in another namespace: err = %v, want Forbidden", err)
+	}
+}
+
+// With the chart's default storedLabels (alertname, service), an alert rule
+// whose name is free text is stored.
+func TestDefaultConfigStoresFreeTextAlertName(t *testing.T) {
+	cfg := renderedConfig(t)
+	_, _, c := testenv.Start(t)
+	ns := testenv.Namespace(t, c)
+	src := &cfg.Sources[0]
+	if got := strings.Join(src.StoredLabels, ","); got != "alertname,service" {
+		t.Fatalf("default storedLabels = %s, want alertname,service", got)
+	}
+	src.TokenFile = filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(src.TokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := &receiver.Receiver{
+		Client: c, Namespace: ns, Config: cfg, Now: time.Now,
+		Metrics: receiver.NewMetrics(prometheus.NewRegistry()),
+	}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	var p map[string]any
+	if err := json.Unmarshal(fixture(t, "firing"), &p); err != nil {
+		t.Fatal(err)
+	}
+	a := p["alerts"].([]any)[0].(map[string]any)
+	labels := a["labels"].(map[string]any)
+	labels["alertname"], labels["service"] = "High queue age", src.Services[0]
+	body, err := json.Marshal(map[string]any{"alerts": []any{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(t, srv.URL+"/v1/webhooks/grafana/"+src.Name, body)
+
+	starts, err := time.Parse(time.RFC3339, a["startsAt"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inc v1alpha1.Incident
+	key := client.ObjectKey{Namespace: ns, Name: incident.Name(src.Name, a["fingerprint"].(string), starts)}
+	if err := c.Get(context.Background(), key, &inc); err != nil {
+		t.Fatalf("incident not stored: %v", err)
+	}
+	if inc.Spec.AlertName != "High queue age" || inc.Spec.Labels["alertname"] != "High queue age" {
+		t.Errorf("alertName = %q, labels = %v", inc.Spec.AlertName, inc.Spec.Labels)
 	}
 }

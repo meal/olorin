@@ -11,6 +11,14 @@ const (
 	LabelFingerprint = "olorin.meal.github.io/fingerprint"
 )
 
+// MaxTextLength is the longest alert name or stored label value, in
+// characters; the receiver cuts longer values to at most this many bytes.
+const MaxTextLength = 256
+
+// LabelValue is the value of a stored alert label: free text, bounded.
+// +kubebuilder:validation:MaxLength=256
+type LabelValue string
+
 // IncidentState is what the receiver last learned from the sender.
 // +kubebuilder:validation:Enum=firing;resolved
 type IncidentState string
@@ -49,8 +57,9 @@ type IncidentSpec struct {
 	// Environment comes from the source's configuration, never from the alert.
 	// +kubebuilder:validation:MinLength=1
 	Environment string `json:"environment"`
-	// AlertName is the alert rule name.
+	// AlertName is the alert rule name: free text, at most 256 characters.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
 	AlertName string `json:"alertName"`
 	// Service is the affected service; it must be on the source's allow-list.
 	// +kubebuilder:validation:MinLength=1
@@ -61,8 +70,10 @@ type IncidentSpec struct {
 	// StartsAt is when this episode of the alert started.
 	StartsAt metav1.Time `json:"startsAt"`
 	// Labels holds only the alert label keys the source's configuration lists.
+	// Values are free text.
 	// +optional
-	Labels map[string]string `json:"labels,omitempty"`
+	// +kubebuilder:validation:MaxProperties=16
+	Labels map[string]LabelValue `json:"labels,omitempty"`
 	// State is firing or resolved.
 	State IncidentState `json:"state"`
 	// EndsAt is set when the alert resolved.

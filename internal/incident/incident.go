@@ -17,7 +17,7 @@ import (
 type Identity struct {
 	Source, Cluster, Environment, AlertName, Service, Fingerprint string
 	StartsAt                                                      time.Time
-	Labels                                                        map[string]string
+	Labels                                                        map[string]v1alpha1.LabelValue
 }
 
 // Observation is what one delivery says about an episode.

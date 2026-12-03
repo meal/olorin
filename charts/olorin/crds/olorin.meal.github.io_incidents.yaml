@@ -54,7 +54,9 @@ spec:
               are immutable.
             properties:
               alertName:
-                description: AlertName is the alert rule name.
+                description: 'AlertName is the alert rule name: free text, at most
+                  256 characters.'
+                maxLength: 256
                 minLength: 1
                 type: string
               cluster:
@@ -81,9 +83,14 @@ spec:
                 type: string
               labels:
                 additionalProperties:
+                  description: 'LabelValue is the value of a stored alert label: free
+                    text, bounded.'
+                  maxLength: 256
                   type: string
-                description: Labels holds only the alert label keys the source's configuration
-                  lists.
+                description: |-
+                  Labels holds only the alert label keys the source's configuration lists.
+                  Values are free text.
+                maxProperties: 16
                 type: object
               lastReceivedAt:
                 description: LastReceivedAt is the receiver clock at the latest delivery.

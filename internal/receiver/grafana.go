@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"time"
+	"unicode/utf8"
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/config"
@@ -39,38 +40,59 @@ type episode struct {
 	obs incident.Observation
 }
 
+// bound cuts s to at most v1alpha1.MaxTextLength bytes without splitting a
+// UTF-8 sequence, and reports whether it cut anything.
+func bound(s string) (string, bool) {
+	if len(s) <= v1alpha1.MaxTextLength {
+		return s, false
+	}
+	cut := v1alpha1.MaxTextLength
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
 // parse validates one alert against its source. It returns a skip reason, or ""
 // with the episode when the alert is usable. receivedAt is the receiver clock.
-func (a *alert) parse(src *config.Source, receivedAt time.Time) (episode, string) {
+// The alert name and stored label values are free text: only the fingerprint
+// must be a valid label value, because it becomes a metadata label. Values
+// longer than v1alpha1.MaxTextLength bytes are cut, never rejected; cuts counts
+// them.
+func (a *alert) parse(src *config.Source, receivedAt time.Time) (ep episode, reason string, cuts int) {
 	alertName := a.Labels["alertname"]
 	service := a.Labels[src.ServiceLabel]
 	if a.Status == "" || a.Fingerprint == "" || alertName == "" || service == "" {
-		return episode{}, reasonMissingField
+		return episode{}, reasonMissingField, 0
 	}
 	state := v1alpha1.IncidentState(a.Status)
 	if state != v1alpha1.StateFiring && state != v1alpha1.StateResolved {
-		return episode{}, reasonBadStatus
+		return episode{}, reasonBadStatus, 0
 	}
 	startsAt, err := time.Parse(time.RFC3339Nano, a.StartsAt)
 	if err != nil || startsAt.IsZero() {
-		return episode{}, reasonBadStartsAt
+		return episode{}, reasonBadStartsAt, 0
 	}
 	if !src.AllowsService(service) {
-		return episode{}, reasonUnknownService
+		return episode{}, reasonUnknownService, 0
 	}
 	if len(validation.IsValidLabelValue(a.Fingerprint)) > 0 {
-		return episode{}, reasonBadLabelValue
+		return episode{}, reasonBadLabelValue, 0
 	}
-	stored := map[string]string{}
+	alertName, cut := bound(alertName)
+	if cut {
+		cuts++
+	}
+	stored := map[string]v1alpha1.LabelValue{}
 	for _, key := range src.StoredLabels {
 		value, ok := a.Labels[key]
 		if !ok {
 			continue
 		}
-		if len(validation.IsValidLabelValue(value)) > 0 {
-			return episode{}, reasonBadLabelValue
+		if value, cut = bound(value); cut {
+			cuts++
 		}
-		stored[key] = value
+		stored[key] = v1alpha1.LabelValue(value)
 	}
 
 	// Grafana sends a zero endsAt on firing alerts; a resolved alert whose
@@ -93,5 +115,5 @@ func (a *alert) parse(src *config.Source, receivedAt time.Time) (episode, string
 			Labels:      stored,
 		},
 		obs: incident.Observation{State: state, EndsAt: endsAt, ReceivedAt: receivedAt},
-	}, ""
+	}, "", cuts
 }

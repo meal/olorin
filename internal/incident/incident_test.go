@@ -16,7 +16,7 @@ func identity() Identity {
 	return Identity{
 		Source: "grafana-staging", Cluster: "demo", Environment: "staging",
 		AlertName: "HighLatency", Service: "demo-worker", Fingerprint: "abc123",
-		StartsAt: base, Labels: map[string]string{"alertname": "HighLatency", "shard": "a"},
+		StartsAt: base, Labels: map[string]v1alpha1.LabelValue{"alertname": "HighLatency", "shard": "a"},
 	}
 }
 

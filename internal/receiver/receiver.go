@@ -143,11 +143,19 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 	receivedAt := r.Now()
 	var failed error
 	for i := range alerts {
-		ep, reason := alerts[i].parse(src, receivedAt)
+		ep, reason, cuts := alerts[i].parse(src, receivedAt)
 		if reason != "" {
 			m.skipped.WithLabelValues(reason).Inc()
-			log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i)
+			alertName, _ := bound(alerts[i].Labels["alertname"])
+			fingerprint, _ := bound(alerts[i].Fingerprint)
+			log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i,
+				"alertname", alertName, "fingerprint", fingerprint)
 			continue
+		}
+		if cuts > 0 {
+			m.truncatedValues.Add(float64(cuts))
+			log.Info("cut long alert name or label values", "source", src.Name,
+				"alertname", ep.id.AlertName, "fingerprint", ep.id.Fingerprint, "values", cuts)
 		}
 		err := r.store(ctx, ep)
 		switch {

@@ -9,11 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/go-logr/logr/funcr"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -381,7 +385,7 @@ func TestConstructedInvalidEntries(t *testing.T) {
 		{"status pending", reasonBadStatus, func(a map[string]any) { a["status"] = "pending" }},
 		{"service other", reasonUnknownService, func(a map[string]any) { labelsOf(a)["service"] = "other" }},
 		{"fingerprint not a label value", reasonBadLabelValue, func(a map[string]any) { a["fingerprint"] = "not a label!" }},
-		{"stored label value too long", reasonBadLabelValue, func(a map[string]any) { labelsOf(a)["shard"] = strings.Repeat("a", 64) }},
+		{"fingerprint too long for a label value", reasonBadLabelValue, func(a map[string]any) { a["fingerprint"] = strings.Repeat("f", 64) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,6 +403,139 @@ func TestConstructedInvalidEntries(t *testing.T) {
 				t.Errorf("skipped{%s} = %v, want 1", tc.reason, got)
 			}
 		})
+	}
+}
+
+// Alert names and stored label values are free text: they go to spec, not to
+// metadata labels, so any rule name is stored.
+func TestConstructedFreeTextLabels(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(a map[string]any)
+		alert  string
+		labels map[string]v1alpha1.LabelValue
+	}{
+		{"alertname with spaces", func(a map[string]any) { labelsOf(a)["alertname"] = "High queue age" },
+			"High queue age", map[string]v1alpha1.LabelValue{"alertname": "High queue age", "service": "demo-worker", "shard": "s0"}},
+		{"alertname with symbols", func(a map[string]any) { labelsOf(a)["alertname"] = "CPU > 90%" },
+			"CPU > 90%", map[string]v1alpha1.LabelValue{"alertname": "CPU > 90%", "service": "demo-worker", "shard": "s0"}},
+		{"alertname with parentheses", func(a map[string]any) { labelsOf(a)["alertname"] = "Disk usage (root)" },
+			"Disk usage (root)", map[string]v1alpha1.LabelValue{"alertname": "Disk usage (root)", "service": "demo-worker", "shard": "s0"}},
+		{"instance address", func(a map[string]any) { labelsOf(a)["instance"] = "10.0.0.1:9100" },
+			"OldestMessageAgeHigh", map[string]v1alpha1.LabelValue{"alertname": "OldestMessageAgeHigh", "service": "demo-worker", "shard": "s0", "instance": "10.0.0.1:9100"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			h.cfg.Sources[0].StoredLabels = append(h.cfg.Sources[0].StoredLabels, "instance")
+			a := constructedAlert(t, "fp-free")
+			tc.mutate(a)
+			h.mustPost(body(t, a))
+
+			inc := h.get(nameOf("fp-free", startsDemo))
+			if inc.Spec.AlertName != tc.alert {
+				t.Errorf("alertName = %q, want %q", inc.Spec.AlertName, tc.alert)
+			}
+			if !reflect.DeepEqual(inc.Spec.Labels, tc.labels) {
+				t.Errorf("labels = %v, want %v", inc.Spec.Labels, tc.labels)
+			}
+			if inc.Spec.State != v1alpha1.StateFiring {
+				t.Errorf("state = %s, want firing", inc.Spec.State)
+			}
+			for _, reason := range []string{reasonBadLabelValue, reasonMissingField} {
+				if got := testutil.ToFloat64(h.metrics.skipped.WithLabelValues(reason)); got != 0 {
+					t.Errorf("skipped{%s} = %v, want 0", reason, got)
+				}
+			}
+		})
+	}
+}
+
+// Values longer than the bound are cut on a UTF-8 boundary and stored.
+func TestConstructedLongValuesAreTruncated(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutate    func(a map[string]any)
+		shard     string // the stored shard label
+		alertName string
+		count     float64
+	}{
+		{"ASCII label value", func(a map[string]any) { labelsOf(a)["shard"] = strings.Repeat("s", 300) },
+			strings.Repeat("s", 256), "OldestMessageAgeHigh", 1},
+		// 'x' then two-byte runes: byte 256 falls inside a rune, so the cut
+		// keeps 255 bytes.
+		{"cut inside a multi-byte rune", func(a map[string]any) { labelsOf(a)["shard"] = "x" + strings.Repeat("é", 150) },
+			"x" + strings.Repeat("é", 127), "OldestMessageAgeHigh", 1},
+		// The alert name is stored twice: spec.alertName and labels.alertname.
+		{"alert name", func(a map[string]any) { labelsOf(a)["alertname"] = strings.Repeat("N", 300) },
+			"s0", strings.Repeat("N", 256), 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			a := constructedAlert(t, "fp-long")
+			tc.mutate(a)
+			h.mustPost(body(t, a))
+
+			inc := h.get(nameOf("fp-long", startsDemo))
+			shard := string(inc.Spec.Labels["shard"])
+			if shard != tc.shard {
+				t.Errorf("shard = %q (%d bytes), want %q (%d bytes)", shard, len(shard), tc.shard, len(tc.shard))
+			}
+			if inc.Spec.AlertName != tc.alertName || string(inc.Spec.Labels["alertname"]) != tc.alertName {
+				t.Errorf("alertName = %q, labels.alertname = %q, want %q", inc.Spec.AlertName, inc.Spec.Labels["alertname"], tc.alertName)
+			}
+			for k, v := range inc.Spec.Labels {
+				if len(v) > v1alpha1.MaxTextLength || !utf8.ValidString(string(v)) {
+					t.Errorf("label %s: %d bytes, valid UTF-8 %v", k, len(v), utf8.ValidString(string(v)))
+				}
+			}
+			if got := testutil.ToFloat64(h.metrics.truncatedValues); got != tc.count {
+				t.Errorf("truncated-values counter = %v, want %v", got, tc.count)
+			}
+			if got := testutil.ToFloat64(h.metrics.stored); got != 1 {
+				t.Errorf("stored counter = %v, want 1", got)
+			}
+		})
+	}
+}
+
+// captureLog sends the receiver's log to a buffer for the rest of the test.
+func captureLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	var mu sync.Mutex
+	saved := log
+	log = funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		buf.WriteString(prefix + " " + args + "\n")
+	}, funcr.Options{})
+	t.Cleanup(func() { log = saved })
+	return &buf
+}
+
+func TestSkipLogNamesTheAlert(t *testing.T) {
+	h := newHarness(t, 10)
+	logged := captureLog(t)
+	bad := constructedAlert(t, "not a label!")
+	labelsOf(bad)["alertname"] = "High queue age"
+	long := constructedAlert(t, strings.Repeat("f", 1000))
+	labelsOf(long)["alertname"] = strings.Repeat("N", 1000)
+	h.mustPost(body(t, bad, long))
+
+	out := logged.String()
+	for _, want := range []string{`"alertname"="High queue age"`, `"fingerprint"="not a label!"`, `"reason"="bad_label_value"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %s:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(out, `"alertname"="`+strings.Repeat("N", 256)+`"`) ||
+		!strings.Contains(out, `"fingerprint"="`+strings.Repeat("f", 256)+`"`) {
+		t.Errorf("log lacks the bounded alertname and fingerprint:\n%s", out)
+	}
+	if strings.Contains(out, strings.Repeat("N", 257)) || strings.Contains(out, strings.Repeat("f", 257)) {
+		t.Errorf("log carries an unbounded value:\n%s", out)
 	}
 }
 

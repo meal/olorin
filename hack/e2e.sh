@@ -101,11 +101,14 @@ start_pf() {
     bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:$PORT/v1/webhooks/grafana/none)\" = 404 ]"
 }
 
-# post FILE TOKEN: prints the HTTP status code.
+# post FILE TOKEN: prints the HTTP status code. FILE is a name in
+# testdata/grafana/ or an absolute path.
 post() {
+  local file=$1
+  case "$file" in /*) ;; *) file="$ROOT/testdata/grafana/$file" ;; esac
   curl -s -o /dev/null -w '%{http_code}' -X POST \
     -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
-    --data-binary "@$ROOT/testdata/grafana/$1" \
+    --data-binary "@$file" \
     "http://127.0.0.1:$PORT/v1/webhooks/grafana/$SOURCE" || true
 }
 
@@ -177,12 +180,32 @@ wait_for "one Firing incident" 60 phases_are Firing ||
   fail "want one Firing incident, have: $(incident_phases)"
 ok "one Incident, phase Firing"
 
+# An alert rule whose name is free text (a space) is stored, not skipped.
+# Constructed from firing.json: another alert name and fingerprint.
+FREE_FP=e2e0000000000001
+sed -e 's/"alertname": "OldestMessageAgeHigh"/"alertname": "High queue age"/' \
+  -e "s/\"fingerprint\": \"4171c96da1dfa8ae\"/\"fingerprint\": \"$FREE_FP\"/" \
+  "$ROOT/testdata/grafana/firing.json" >"$WORK/constructed-free-text.json"
+grep -q "$FREE_FP" "$WORK/constructed-free-text.json" || fail "constructed payload lacks its fingerprint"
+expect_post "$WORK/constructed-free-text.json" "$TOKEN" 200
+free_text_firing() {
+  local got
+  got="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
+    -l "olorin.meal.github.io/fingerprint=$FREE_FP" \
+    -o jsonpath='{range .items[*]}{.spec.alertName}/{.status.phase}{"\n"}{end}')" || return 1
+  [ "$got" = "High queue age/Firing" ]
+}
+wait_for "the free-text alert to be stored and Firing" 60 free_text_firing
+wait_for "two Firing incidents" 60 phases_are Firing,Firing ||
+  fail "want Firing,Firing, have: $(incident_phases)"
+ok "alertname 'High queue age' is stored, phase Firing"
+
 # 3. Restart: the Incident survives, and resolves afterwards.
 OLD_POD="$(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/name=olorin -o jsonpath='{.items[0].metadata.name}')"
 kubectl -n "$NAMESPACE" delete pod "$OLD_POD" --wait=false >/dev/null
 stop_pf
-phases_are Firing || fail "the Incident is gone or changed while the pod restarts: $(incident_phases)"
-ok "Incident still exists while the pod restarts"
+phases_are Firing,Firing || fail "the Incidents are gone or changed while the pod restarts: $(incident_phases)"
+ok "Incidents still exist while the pod restarts"
 new_pod_ready() {
   local name
   name="$(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/name=olorin \
@@ -194,15 +217,15 @@ wait_for "the replacement pod to be Ready" 180 new_pod_ready
 ok "replacement pod is Ready"
 start_pf
 expect_post resolved.json "$TOKEN" 200
-wait_for "one Resolved incident" 60 phases_are Resolved ||
-  fail "want one Resolved incident, have: $(incident_phases)"
+wait_for "one Resolved incident beside the free-text one" 60 phases_are Firing,Resolved ||
+  fail "want Firing,Resolved, have: $(incident_phases)"
 ok "after the restart resolved.json gives phase Resolved"
 
 # 4. A re-fire is a new episode.
 expect_post refire.json "$TOKEN" 200
-wait_for "Firing and Resolved incidents" 60 phases_are Firing,Resolved ||
-  fail "want Firing,Resolved, have: $(incident_phases)"
-ok "refire.json gives two Incidents: Resolved and Firing"
+wait_for "the re-fire beside the earlier incidents" 60 phases_are Firing,Firing,Resolved ||
+  fail "want Firing,Firing,Resolved, have: $(incident_phases)"
+ok "refire.json gives a new Incident: the demo series is Resolved and Firing"
 
 # 5. The ServiceAccount cannot read Secrets.
 SA="system:serviceaccount:$NAMESPACE:$RELEASE"

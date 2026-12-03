@@ -2,7 +2,9 @@ package v1alpha1_test
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,7 +35,7 @@ func newIncident(ns, name string) *v1alpha1.Incident {
 			Service:         "demo-worker",
 			Fingerprint:     "abc123",
 			StartsAt:        at,
-			Labels:          map[string]string{"alertname": "WorkerQueueDepth", "service": "demo-worker"},
+			Labels:          map[string]v1alpha1.LabelValue{"alertname": "WorkerQueueDepth", "service": "demo-worker"},
 			State:           v1alpha1.StateFiring,
 			FirstReceivedAt: at,
 			LastReceivedAt:  at,
@@ -123,9 +125,9 @@ func TestIdentityIsImmutable(t *testing.T) {
 		{name: "service", mutate: func(s *v1alpha1.IncidentSpec) { s.Service = "other" }},
 		{name: "fingerprint", mutate: func(s *v1alpha1.IncidentSpec) { s.Fingerprint = "zzz" }},
 		{name: "startsAt", mutate: func(s *v1alpha1.IncidentSpec) { s.StartsAt = later }},
-		{name: "labels changed", mutate: func(s *v1alpha1.IncidentSpec) { s.Labels = map[string]string{"shard": "a"} }},
+		{name: "labels changed", mutate: func(s *v1alpha1.IncidentSpec) { s.Labels = map[string]v1alpha1.LabelValue{"shard": "a"} }},
 		{name: "labels removed", mutate: func(s *v1alpha1.IncidentSpec) { s.Labels = nil }},
-		{name: "labels added", withoutLabels: true, mutate: func(s *v1alpha1.IncidentSpec) { s.Labels = map[string]string{"shard": "a"} }},
+		{name: "labels added", withoutLabels: true, mutate: func(s *v1alpha1.IncidentSpec) { s.Labels = map[string]v1alpha1.LabelValue{"shard": "a"} }},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,4 +234,40 @@ func TestStatusIsASubresource(t *testing.T) {
 	if after.Status.Phase != v1alpha1.PhaseFiring {
 		t.Errorf("status.phase = %q after Status().Update, want %q", after.Status.Phase, v1alpha1.PhaseFiring)
 	}
+}
+
+// Alert names and stored label values are free text, bounded in length; the
+// number of stored labels is bounded too.
+func TestFreeTextFieldsAreBounded(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	long := strings.Repeat("é", 128) // 256 characters at most, 256 bytes
+	t.Run("free text within bounds is accepted", func(t *testing.T) {
+		inc := newIncident(ns, "inc-free-text")
+		inc.Spec.Labels = map[string]v1alpha1.LabelValue{"alertname": "CPU > 90% (root)", "instance": "10.0.0.1:9100", "shard": v1alpha1.LabelValue(long)}
+		for i := len(inc.Spec.Labels); i < 16; i++ {
+			inc.Spec.Labels[fmt.Sprintf("k%02d", i)] = "v"
+		}
+		inc.Spec.AlertName = strings.Repeat("a", 256)
+		mustNoError(t, c.Create(ctx, inc))
+	})
+	t.Run("alertName longer than 256", func(t *testing.T) {
+		inc := newIncident(ns, "inc-long-alertname")
+		inc.Spec.AlertName = strings.Repeat("a", 257)
+		requireInvalid(t, c.Create(ctx, inc))
+	})
+	t.Run("label value longer than 256", func(t *testing.T) {
+		inc := newIncident(ns, "inc-long-label")
+		inc.Spec.Labels["shard"] = v1alpha1.LabelValue(strings.Repeat("a", 257))
+		requireInvalid(t, c.Create(ctx, inc))
+	})
+	t.Run("more than 16 labels", func(t *testing.T) {
+		inc := newIncident(ns, "inc-many-labels")
+		for i := len(inc.Spec.Labels); i < 17; i++ {
+			inc.Spec.Labels[fmt.Sprintf("k%02d", i)] = "v"
+		}
+		requireInvalid(t, c.Create(ctx, inc))
+	})
 }
