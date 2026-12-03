@@ -64,7 +64,7 @@ func TestDisabledSource(t *testing.T) {
 	e := src.Collect(context.Background(), q, Target{}, w)
 	if e.State != StateError || e.ErrorClass != ClassSourceDisabled || e.ID != "" ||
 		e.Source != SourcePrometheus || e.QueryID != "queue.depth" || e.Unit != "messages" ||
-		!e.Start.Equal(w.Start) || !e.End.Equal(w.End) {
+		!e.Start.Equal(w.Start) || !e.End.Equal(w.End) || e.Detail == "" {
 		t.Errorf("DisabledSource.Collect = %+v", e)
 	}
 }

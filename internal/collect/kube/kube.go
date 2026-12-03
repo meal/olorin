@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -70,14 +71,14 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 		End:     w.End,
 		Link:    "kubernetes:deployments/" + t.Namespace + "/" + t.Deployment,
 	}
-	fail := func(class string) evidence.Evidence {
-		ev.State, ev.ErrorClass = evidence.StateError, class
+	fail := func(class, detail string) evidence.Evidence {
+		ev.State, ev.ErrorClass, ev.Detail = evidence.StateError, class, detail
 		return ev
 	}
 
 	read, ok := reads[q.Read]
 	if !ok {
-		return fail(evidence.ClassBadQuery)
+		return fail(evidence.ClassBadQuery, "unknown read "+strconv.Quote(q.Read))
 	}
 	var d appsv1.Deployment
 	err := s.Reader.Get(ctx, client.ObjectKey{Namespace: t.Namespace, Name: t.Deployment}, &d)
@@ -86,7 +87,7 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 		ev.State = evidence.StateMissing
 		return ev
 	case err != nil:
-		return fail(errorClass(ctx, err))
+		return fail(errorClass(ctx, err), err.Error())
 	}
 	ev.State, ev.Value, ev.ObservedAt = evidence.StateAvailable, float64(read(&d)), s.now()
 	return ev
@@ -105,7 +106,8 @@ var reads = map[string]func(*appsv1.Deployment) int32{
 	},
 }
 
-// errorClass maps a failed read to an error class; the error text is dropped.
+// errorClass maps a failed read to an error class; the error text goes only
+// to Evidence.Detail, for the log.
 func errorClass(ctx context.Context, err error) string {
 	var ne net.Error
 	switch {

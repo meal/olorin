@@ -226,6 +226,9 @@ func failures() []failure {
 	}
 	return []failure{
 		{"http 500", evidence.ClassBadResponse, respond(500, []byte(`{"status":"error"}`))},
+		{"http 401", evidence.ClassForbidden, respond(401, []byte(`unauthorized`))},
+		{"http 403", evidence.ClassForbidden, respond(403, []byte(`forbidden`))},
+		{"http 404", evidence.ClassBadResponse, respond(404, []byte(`404 page not found`))},
 		{"not json", evidence.ClassBadResponse, respond(200, []byte(`<html>nope</html>`))},
 		{"vector", evidence.ClassBadResponse, respond(200, []byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))},
 		{"status error with 200", evidence.ClassBadResponse, respond(200, []byte(`{"status":"error","errorType":"x","error":"y"}`))},
@@ -249,6 +252,18 @@ func failures() []failure {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			return &Source{URL: serve(t, 200, capture(t, "range-healthy.json")).URL}, ctx
+		}},
+		{"TLS certificate not trusted", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			srv := httptest.NewTLSServer(http.NotFoundHandler())
+			t.Cleanup(srv.Close)
+			return &Source{URL: srv.URL}, context.Background()
+		}},
+		{"empty token file", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			file := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(file, []byte(" \n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return &Source{URL: serve(t, 200, capture(t, "range-healthy.json")).URL, TokenFile: file}, context.Background()
 		}},
 		{"redirect to another host", evidence.ClassBadResponse, func(t *testing.T) (*Source, context.Context) {
 			other := serve(t, 200, capture(t, "range-healthy.json"))
@@ -297,11 +312,20 @@ func TestConstructedNaNInsideTheWindow(t *testing.T) {
 	}
 }
 
-func TestNoErrorTextStored(t *testing.T) {
+// TestFailureDetail: every failure carries a fixed class and, for the log
+// only, the underlying error text in Detail. The controller never stores or
+// renders Detail.
+func TestFailureDetail(t *testing.T) {
 	classes := map[string]bool{
 		evidence.ClassUnreachable: true, evidence.ClassTimeout: true, evidence.ClassBadQuery: true,
 		evidence.ClassMultipleSeries: true, evidence.ClassBadResponse: true, evidence.ClassNotANumber: true,
 		evidence.ClassSourceDisabled: true, evidence.ClassForbidden: true,
+	}
+	details := map[string]string{
+		"http 401": "401", "http 403": "403", "http 404": "404", "http 500": "500",
+		"TLS certificate not trusted": "certificate", "empty token file": "empty",
+		"unreadable token": "token", "connection refused": "refused", "bad query": "400",
+		"multiple": "series",
 	}
 	w := windowEndingAt(time.Unix(1796318647, 0))
 	all := failures()
@@ -323,8 +347,14 @@ func TestNoErrorTextStored(t *testing.T) {
 			if ev.State != evidence.StateError {
 				t.Fatalf("state = %v", ev.State)
 			}
-			if ev.Detail != "" || !classes[ev.ErrorClass] || ev.ErrorClass != f.class {
-				t.Errorf("Detail %q ErrorClass %q (want %s)", ev.Detail, ev.ErrorClass, f.class)
+			if !classes[ev.ErrorClass] || ev.ErrorClass != f.class {
+				t.Errorf("ErrorClass %q, want %s", ev.ErrorClass, f.class)
+			}
+			if ev.Detail == "" || !strings.Contains(ev.Detail, details[f.name]) {
+				t.Errorf("Detail = %q, want the underlying error (containing %q)", ev.Detail, details[f.name])
+			}
+			if len(ev.Detail) > 512 {
+				t.Errorf("Detail is %d bytes, want at most 512", len(ev.Detail))
 			}
 		})
 	}

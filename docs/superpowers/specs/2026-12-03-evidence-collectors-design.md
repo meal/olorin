@@ -183,8 +183,12 @@ query's `maxAge`, default two minutes. Replay output must not change.
 - No series, or a last point older than `maxAge` (for aggregates other than
   `first`) → `missing`.
 - Anything else → `error` with a class: `unreachable`, `timeout`,
-  `bad_query`, `multiple_series`, `bad_response`, `not_a_number` (NaN or
-  ±Inf), `source_disabled` (no Prometheus configured).
+  `bad_query`, `forbidden` (HTTP 401 or 403), `multiple_series`,
+  `bad_response`, `not_a_number` (NaN or ±Inf), `source_disabled` (no
+  Prometheus configured).
+- A source keeps the underlying error text in memory only; the controller
+  logs one line per failed read (query ID, source, class, error text) and the
+  error of a failed event list. Neither is stored nor rendered.
 - Catalogue queries must not turn absence into zero (no `or vector(0)`); a
   metric that has no value yet is `missing` or `not_a_number`.
 

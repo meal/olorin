@@ -125,9 +125,11 @@ type stub struct {
 	class  string
 	// classes fails the queries it names with their class.
 	classes map[string]string
-	gate    chan struct{}
-	delay   time.Duration
-	flight  *flight
+	// detail is the error text of every failure, as a real source sets it.
+	detail string
+	gate   chan struct{}
+	delay  time.Duration
+	flight *flight
 
 	mu      sync.Mutex
 	calls   int
@@ -156,11 +158,11 @@ func (s *stub) Collect(ctx context.Context, q evidence.Query, t evidence.Target,
 		}
 	}
 	if class := s.classes[q.ID]; class != "" {
-		ev.State, ev.ErrorClass = evidence.StateError, class
+		ev.State, ev.ErrorClass, ev.Detail = evidence.StateError, class, s.detail
 		return ev
 	}
 	if s.class != "" {
-		ev.State, ev.ErrorClass = evidence.StateError, s.class
+		ev.State, ev.ErrorClass, ev.Detail = evidence.StateError, s.class, s.detail
 		return ev
 	}
 	v, ok := s.values[q.ID]

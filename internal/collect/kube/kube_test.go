@@ -166,8 +166,8 @@ func TestForbidden(t *testing.T) {
 
 	q := evidence.Query{ID: "worker.ready", Source: evidence.SourceKubernetes, Read: "deployment.readyReplicas"}
 	got := source(restricted).Collect(ctx, q, target(ns), win)
-	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassForbidden || got.Detail != "" {
-		t.Fatalf("got %+v, want error/forbidden with no detail", got)
+	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassForbidden || !strings.Contains(got.Detail, "forbidden") {
+		t.Fatalf("got %+v, want error/forbidden with the API server's message as detail", got)
 	}
 }
 
@@ -180,8 +180,8 @@ func TestUnreachable(t *testing.T) {
 	})
 	q := evidence.Query{ID: "worker.ready", Source: evidence.SourceKubernetes, Read: "deployment.readyReplicas"}
 	got := source(r).Collect(t.Context(), q, target(ns), win)
-	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassUnreachable || got.Detail != "" {
-		t.Fatalf("got %+v, want error/unreachable with no detail", got)
+	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassUnreachable || !strings.Contains(got.Detail, "deployments") {
+		t.Fatalf("got %+v, want error/unreachable with the error text as detail", got)
 	}
 }
 
@@ -194,8 +194,8 @@ func TestDeadlineIsTimeout(t *testing.T) {
 	})
 	q := evidence.Query{ID: "worker.ready", Source: evidence.SourceKubernetes, Read: "deployment.readyReplicas"}
 	got := source(r).Collect(t.Context(), q, target(ns), win)
-	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassTimeout {
-		t.Fatalf("got %+v, want error/timeout", got)
+	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassTimeout || got.Detail == "" {
+		t.Fatalf("got %+v, want error/timeout with detail", got)
 	}
 }
 
@@ -210,8 +210,8 @@ func TestUnknownRead(t *testing.T) {
 	})
 	q := evidence.Query{ID: "worker.x", Source: evidence.SourceKubernetes, Read: "deployment.labels"}
 	got := source(r).Collect(t.Context(), q, target(ns), win)
-	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassBadQuery {
-		t.Fatalf("got %+v, want error/bad_query", got)
+	if got.State != evidence.StateError || got.ErrorClass != evidence.ClassBadQuery || !strings.Contains(got.Detail, "deployment.labels") {
+		t.Fatalf("got %+v, want error/bad_query naming the read", got)
 	}
 	if gets != 0 {
 		t.Fatalf("an unknown read called the API %d times", gets)

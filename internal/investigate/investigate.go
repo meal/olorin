@@ -208,9 +208,10 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	}
 	d := decisionRecord(playbook.Evaluate(pb, evs))
 	inv.Decision = &d
-	inv.Timeline, n.eventsFailed, n.eventsTruncated = r.timeline(ctx, target, w)
-	if n.eventsFailed {
-		log.Info("event list failed; the timeline is left empty")
+	var listErr error
+	inv.Timeline, listErr, n.eventsTruncated = r.timeline(ctx, target, w)
+	if n.eventsFailed = listErr != nil; n.eventsFailed {
+		log.Info("event list failed; the timeline is left empty", "namespace", target.Namespace, "error", listErr.Error())
 	}
 	return finish(outcome)
 }
@@ -255,24 +256,30 @@ func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.T
 	defer cancel()
 	ev := src.Collect(ctx, q, t, w)
 	ev.Source, ev.QueryID = q.Source, q.ID
-	if ev.State == evidence.StateError && (ev.ErrorClass == evidence.ClassUnreachable || ev.ErrorClass == evidence.ClassTimeout) {
+	if ev.State != evidence.StateError {
+		return ev
+	}
+	// The error text is for the operator's log only; status keeps the class.
+	ctrl.LoggerFrom(ctx).Info("evidence read failed",
+		"queryID", q.ID, "source", q.Source, "class", ev.ErrorClass, "detail", ev.Detail)
+	if ev.ErrorClass == evidence.ClassUnreachable || ev.ErrorClass == evidence.ClassTimeout {
 		down[q.Source] = ev.ErrorClass
 	}
 	return ev
 }
 
 // timeline lists the events about the target. A truncated list is stored as
-// found; any other failure leaves the timeline empty.
-func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence.Window) (out []v1alpha1.TimelineEvent, failed, truncated bool) {
+// found; any other failure leaves the timeline empty and is returned.
+func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence.Window) (out []v1alpha1.TimelineEvent, failed error, truncated bool) {
 	if r.Timeline == nil {
-		return nil, false, false
+		return nil, nil, false
 	}
 	events, err := r.Timeline(ctx, t, w)
 	switch {
 	case errors.Is(err, kube.ErrTruncated):
 		truncated = true
 	case err != nil:
-		return nil, true, false
+		return nil, err, false
 	}
 	events = events[max(0, len(events)-v1alpha1.MaxTimelineEvents):]
 	for _, e := range events {
@@ -280,7 +287,7 @@ func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence
 			Time: metav1.NewTime(e.Time), Type: e.Type, Object: e.Object, Reason: e.Reason, Message: e.Message,
 		})
 	}
-	return out, false, truncated
+	return out, nil, truncated
 }
 
 // record is the stored form of one measurement. Value and ObservedAt are set

@@ -299,6 +299,31 @@ Metrics, served with the others on the metrics address:
 `olorin_investigation_playbooks_not_applied_total{reason}` (`target_mismatch` or
 `ambiguous`).
 
+### Diagnosing evidence in `error`
+
+A record in state `error` keeps only its class; the underlying error text is
+never stored and never printed in a brief. It is in the operator's log
+(`kubectl -n olorin-system logs deploy/olorin`): one line
+`evidence read failed` per failed read, with `queryID`, `source`, `class` and
+`detail` (the error text), and one line `event list failed`, with the error,
+when the Kubernetes event list fails. The classes:
+
+- `unreachable`: no answer: connection refused, DNS or TLS failure (an https
+  Prometheus whose certificate the operator does not trust), or a token file
+  that cannot be read or is empty.
+- `timeout`: no answer within the query's 5 s or the run's deadline.
+- `forbidden`: Prometheus answered HTTP 401 or 403 (check `tokenFile`), or
+  Kubernetes refused the read (check the chart's Role in the service's
+  namespace).
+- `bad_query`: Prometheus answered HTTP 400 or 422; the catalogue's `expr` is
+  wrong.
+- `bad_response`: any other HTTP status (404 usually means a wrong `url`
+  path), a redirect, a body over 1 MiB, or a body that is not a
+  `query_range` matrix.
+- `multiple_series`: the query returned more than one series; aggregate it.
+- `not_a_number`: the value is NaN or infinite.
+- `source_disabled`: no `evidence.prometheus` block is configured.
+
 ### `olorin brief`
 
 ```sh

@@ -49,5 +49,6 @@ func (d DisabledSource) Collect(_ context.Context, q Query, _ Target, w Window) 
 		End:        w.End,
 		State:      StateError,
 		ErrorClass: ClassSourceDisabled,
+		Detail:     "no address is configured for source " + d.Name,
 	}
 }

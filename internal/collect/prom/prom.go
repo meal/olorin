@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/meal/olorin/internal/evidence"
 )
@@ -25,6 +27,8 @@ const (
 	minStep      = 15 * time.Second
 	// maxBody is the response size limit; a larger body is a bad response.
 	maxBody = 1 << 20
+	// maxDetail caps the error text kept in Evidence.Detail for the log.
+	maxDetail = 512
 )
 
 // Source reads catalogue queries from one Prometheus.
@@ -60,18 +64,18 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 		End:     w.End,
 		Link:    "prometheus:" + q.ID,
 	}
-	fail := func(class string) evidence.Evidence {
-		ev.State, ev.ErrorClass = evidence.StateError, class
+	failed := func(f *readError) evidence.Evidence {
+		ev.State, ev.ErrorClass, ev.Detail = evidence.StateError, f.class, cut(f.detail)
 		return ev
 	}
 
-	samples, class := s.fetch(ctx, q.Expand(t), w)
-	if class != "" {
-		return fail(class)
+	samples, f := s.fetch(ctx, q.Expand(t), w)
+	if f != nil {
+		return failed(f)
 	}
 	state, value, observedAt, nonFinite := evidence.Reduce(q, samples, w.End)
 	if nonFinite {
-		return fail(evidence.ClassNotANumber)
+		return failed(fail(evidence.ClassNotANumber, "the value is NaN or infinite"))
 	}
 	ev.State = state
 	if state == evidence.StateAvailable {
@@ -80,8 +84,28 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 	return ev
 }
 
-// fetch returns the single series' points inside the window, or an error class.
-func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]evidence.Sample, string) {
+// readError is a failed read: its class, which is stored, and the underlying
+// error text, which only reaches the log.
+type readError struct{ class, detail string }
+
+func fail(class, format string, args ...any) *readError {
+	return &readError{class, fmt.Sprintf(format, args...)}
+}
+
+// cut bounds a detail to maxDetail bytes on a rune boundary.
+func cut(s string) string {
+	if len(s) <= maxDetail {
+		return s
+	}
+	n := maxDetail
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// fetch returns the single series' points inside the window, or a failure.
+func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]evidence.Sample, *readError) {
 	timeout := s.QueryTimeout
 	if timeout <= 0 {
 		timeout = defaultQuery
@@ -89,14 +113,16 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	token := ""
 	if s.TokenFile != "" {
 		b, err := os.ReadFile(s.TokenFile)
-		token = strings.TrimSpace(string(b))
-		if err != nil || token == "" {
-			return nil, evidence.ClassUnreachable
+		if err != nil {
+			return nil, fail(evidence.ClassUnreachable, "read token file: %v", err)
+		}
+		if token = strings.TrimSpace(string(b)); token == "" {
+			return nil, fail(evidence.ClassUnreachable, "token file %s is empty", s.TokenFile)
 		}
 	}
 	u, err := url.Parse(s.URL)
 	if err != nil {
-		return nil, evidence.ClassUnreachable
+		return nil, fail(evidence.ClassUnreachable, "parse address: %v", err)
 	}
 	u = u.JoinPath("api", "v1", "query_range")
 	u.RawQuery = url.Values{
@@ -111,7 +137,7 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, evidence.ClassUnreachable
+		return nil, fail(evidence.ClassUnreachable, "build request: %v", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if token != "" {
@@ -126,22 +152,29 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, transportClass(ctx, err)
+		return nil, fail(transportClass(ctx, err), "%v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		if c := transportClass(ctx, err); c == evidence.ClassTimeout {
-			return nil, c
+			return nil, fail(c, "read response: %v", err)
 		}
-		return nil, evidence.ClassBadResponse
+		return nil, fail(evidence.ClassBadResponse, "read response: %v", err)
+	}
+	status := func(class string) *readError {
+		return fail(class, "HTTP %s: %s", resp.Status, cut(strings.ToValidUTF8(string(body), "")))
 	}
 	switch {
 	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity:
-		return nil, evidence.ClassBadQuery
-	case resp.StatusCode != http.StatusOK, len(body) > maxBody:
-		return nil, evidence.ClassBadResponse
+		return nil, status(evidence.ClassBadQuery)
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return nil, status(evidence.ClassForbidden)
+	case resp.StatusCode != http.StatusOK:
+		return nil, status(evidence.ClassBadResponse)
+	case len(body) > maxBody:
+		return nil, fail(evidence.ClassBadResponse, "response body is larger than %d bytes", maxBody)
 	}
 	return parse(body, w)
 }
@@ -167,28 +200,31 @@ type rangeResponse struct {
 }
 
 // parse decodes a query_range body into the points of its one series that lie in w.
-func parse(body []byte, w evidence.Window) ([]evidence.Sample, string) {
+func parse(body []byte, w evidence.Window) ([]evidence.Sample, *readError) {
 	var r rangeResponse
-	if err := json.Unmarshal(body, &r); err != nil || r.Status != "success" || r.Data.ResultType != "matrix" {
-		return nil, evidence.ClassBadResponse
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fail(evidence.ClassBadResponse, "decode response: %v", err)
+	}
+	if r.Status != "success" || r.Data.ResultType != "matrix" {
+		return nil, fail(evidence.ClassBadResponse, "response has status %q and result type %q, want success and matrix", r.Status, r.Data.ResultType)
 	}
 	switch len(r.Data.Result) {
 	case 0:
-		return nil, ""
+		return nil, nil
 	case 1:
 	default:
-		return nil, evidence.ClassMultipleSeries
+		return nil, fail(evidence.ClassMultipleSeries, "the query returned %d series, want one", len(r.Data.Result))
 	}
 	var out []evidence.Sample
 	for _, p := range r.Data.Result[0].Values {
 		var ts float64
 		var raw string
 		if json.Unmarshal(p[0], &ts) != nil || json.Unmarshal(p[1], &raw) != nil {
-			return nil, evidence.ClassBadResponse
+			return nil, fail(evidence.ClassBadResponse, "malformed point %s", cut(string(p[0])+","+string(p[1])))
 		}
 		v, err := strconv.ParseFloat(raw, 64)
 		if err != nil && !errors.Is(err, strconv.ErrRange) { // out of range is ±Inf: not a number
-			return nil, evidence.ClassBadResponse
+			return nil, fail(evidence.ClassBadResponse, "point value: %v", err)
 		}
 		at := time.UnixMilli(int64(ts * 1000))
 		if at.Before(w.Start) || at.After(w.End) {
@@ -196,5 +232,5 @@ func parse(body []byte, w evidence.Window) ([]evidence.Sample, string) {
 		}
 		out = append(out, evidence.Sample{T: at, V: v})
 	}
-	return out, ""
+	return out, nil
 }
