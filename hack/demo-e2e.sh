@@ -338,10 +338,13 @@ kubectl -n "$DEMO_NAMESPACE" rollout status deployment/demo-reporting --timeout=
 # p95 is far above the playbook's 50 ms.
 wait_symptoms 240 "database.connection_wait_p95 > 100"
 fire Firing,Resolved
+# Every otherwise branch of the playbook reads the same query, and the
+# headroom is also short in B: the condition that blocked tells them apart.
 [ "$(investigation .decision.kind)" = query ] &&
-  [ "$(investigation .decision.queryID)" = database.pool_connections_by_client ] ||
-  fail "scenario B: want decision query database.pool_connections_by_client, got $(decision)"
-ok "the decision is query database.pool_connections_by_client"
+  [ "$(investigation .decision.queryID)" = database.pool_connections_by_client ] &&
+  [ "$(investigation .decision.failedCondition)" = database.connection_wait_p95 ] ||
+  fail "scenario B: want decision query database.pool_connections_by_client blocked by database.connection_wait_p95, got $(decision)"
+ok "the decision is query database.pool_connections_by_client, blocked by database.connection_wait_p95"
 [ "$(investigation .outcome)" = Complete ] || fail "scenario B: outcome is '$(investigation .outcome)', want Complete"
 ok "outcome Complete"
 brief
