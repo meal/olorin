@@ -1,4 +1,4 @@
-.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e
+.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
@@ -49,3 +49,12 @@ chart-lint:
 # `make test`. The cluster is deleted on exit.
 e2e: image
 	hack/e2e.sh
+
+# Acceptance run of the demo: builds both images, creates a throw-away kind
+# cluster with its own kubeconfig, runs the demo workload and Prometheus,
+# installs the chart with the demo knowledge and checks the operator's
+# conclusion in three scenarios. Needs Docker, helm, kubectl, curl and jq;
+# kind runs through `go run`. The cluster is deleted on exit unless
+# KEEP_CLUSTER=1.
+demo-e2e: image demo-image
+	hack/demo-e2e.sh
