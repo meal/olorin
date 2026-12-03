@@ -1,6 +1,9 @@
 package receiver
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"time"
 	"unicode/utf8"
 
@@ -17,13 +20,37 @@ const (
 	reasonBadStatus      = "bad_status"
 	reasonUnknownService = "unknown_service"
 	reasonBadLabelValue  = "bad_label_value"
+	reasonMalformed      = "malformed"
 )
 
 // payload is the part of a Grafana webhook body the receiver reads. Everything
 // else, including annotations, values and URLs, is ignored and never stored.
+// Each entry of alerts is decoded on its own, so one malformed entry does not
+// fail the others.
 type payload struct {
-	Alerts          []alert `json:"alerts"`
-	TruncatedAlerts int     `json:"truncatedAlerts"`
+	Alerts          []json.RawMessage `json:"alerts"`
+	TruncatedAlerts int               `json:"truncatedAlerts"`
+}
+
+// errNotPayload means the body is not a JSON object with an alerts array.
+var errNotPayload = errors.New("body must be a JSON object with an alerts array")
+
+// decodePayload reads a webhook body. The body must be a JSON object whose
+// alerts field is an array; its entries are left undecoded.
+func decodePayload(raw []byte) (*payload, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
+		return nil, errNotPayload
+	}
+	alerts := bytes.TrimSpace(top["alerts"])
+	if len(alerts) == 0 || alerts[0] != '[' {
+		return nil, errNotPayload
+	}
+	var p payload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 type alert struct {

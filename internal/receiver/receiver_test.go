@@ -406,6 +406,38 @@ func TestConstructedInvalidEntries(t *testing.T) {
 	}
 }
 
+// An entry that does not decode is skipped as malformed; the others are stored.
+func TestConstructedMalformedEntries(t *testing.T) {
+	cases := map[string]any{
+		"numeric fingerprint":  func() any { a := constructedAlert(t, "fp-bad"); a["fingerprint"] = 123; return a }(),
+		"numeric label value":  func() any { a := constructedAlert(t, "fp-bad"); labelsOf(a)["shard"] = 7; return a }(),
+		"labels not an object": func() any { a := constructedAlert(t, "fp-bad"); a["labels"] = []string{"x"}; return a }(),
+		"entry is a string":    "firing",
+		"entry is a number":    42,
+	}
+	for name, bad := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			b, err := json.Marshal(map[string]any{"alerts": []any{bad, constructedAlert(t, "fp-valid")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.mustPost(b)
+
+			items := h.incidents()
+			if len(items) != 1 || items[0].Spec.Fingerprint != "fp-valid" {
+				t.Fatalf("incidents = %+v, want only fp-valid", items)
+			}
+			if got := testutil.ToFloat64(h.metrics.skipped.WithLabelValues(reasonMalformed)); got != 1 {
+				t.Errorf("skipped{%s} = %v, want 1", reasonMalformed, got)
+			}
+			if got := testutil.ToFloat64(h.metrics.received); got != 2 {
+				t.Errorf("received counter = %v, want 2", got)
+			}
+		})
+	}
+}
+
 // Alert names and stored label values are free text: they go to spec, not to
 // metadata labels, so any rule name is stored.
 func TestConstructedFreeTextLabels(t *testing.T) {
@@ -659,8 +691,13 @@ func TestRouting(t *testing.T) {
 	if code := h.do(http.MethodPost, good, auth, []byte(strings.Repeat("a", MaxBodyBytes+1))); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversized body: status = %d, want 413", code)
 	}
-	if code := h.do(http.MethodPost, good, auth, []byte("{")); code != http.StatusBadRequest {
-		t.Errorf("malformed JSON: status = %d, want 400", code)
+	for _, b := range []string{"{", "null", "[]", `"x"`, "42", "{}", `{"alerts":null}`, `{"alerts":{}}`, `{"alerts":"x"}`, `{"alerts":[],"truncatedAlerts":"x"}`} {
+		if code := h.do(http.MethodPost, good, auth, []byte(b)); code != http.StatusBadRequest {
+			t.Errorf("body %s: status = %d, want 400", b, code)
+		}
+	}
+	if code := h.do(http.MethodPost, good, auth, []byte(`{"alerts":[]}`)); code != http.StatusOK {
+		t.Errorf("empty alert list: status = %d, want 200", code)
 	}
 	if n := len(h.incidents()); n != 0 {
 		t.Errorf("%d incidents stored", n)

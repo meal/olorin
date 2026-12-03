@@ -90,13 +90,13 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	var p payload
-	if err := json.Unmarshal(raw, &p); err != nil {
-		http.Error(w, "malformed JSON", http.StatusBadRequest)
+	p, err := decodePayload(raw)
+	if err != nil {
+		http.Error(w, "malformed JSON: "+errNotPayload.Error(), http.StatusBadRequest)
 		return
 	}
 
-	if err := r.handle(req.Context(), src, &p); err != nil {
+	if err := r.handle(req.Context(), src, p); err != nil {
 		http.Error(w, "could not store every alert; send again", http.StatusInternalServerError)
 		return
 	}
@@ -139,11 +139,21 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 	receivedAt := r.Now()
 	var failed error
 	for i := range alerts {
-		ep, reason, cuts := alerts[i].parse(src, receivedAt)
+		// A failed decode still fills what it could, which names the alert
+		// in the log line.
+		var a alert
+		var ep episode
+		var reason string
+		var cuts int
+		if err := json.Unmarshal(alerts[i], &a); err != nil {
+			reason = reasonMalformed
+		} else {
+			ep, reason, cuts = a.parse(src, receivedAt)
+		}
 		if reason != "" {
 			m.skipped.WithLabelValues(reason).Inc()
-			alertName, _ := bound(alerts[i].Labels["alertname"])
-			fingerprint, _ := bound(alerts[i].Fingerprint)
+			alertName, _ := bound(a.Labels["alertname"])
+			fingerprint, _ := bound(a.Fingerprint)
 			log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i,
 				"alertname", alertName, "fingerprint", fingerprint)
 			continue
