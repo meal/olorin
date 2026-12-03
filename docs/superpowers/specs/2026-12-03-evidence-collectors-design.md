@@ -359,10 +359,12 @@ A print column shows the decision kind.
   investigations; `knowledge.playbooks` set while `knowledge.queries` is empty
   fails the render. A `checksum/knowledge` annotation restarts the pod
   when a file changes. For every distinct namespace in the configured services
-  the chart renders a Role (`deployments`: get; `events`: list) and a
-  RoleBinding (both named `<release>-target`) to the operator's
-  ServiceAccount, which lives in the release namespace. The namespaces must
-  exist before `helm install`. No ClusterRole.
+  the chart renders, when `knowledge.queries` is set, a Role (`deployments`:
+  get; `events`: list) and a RoleBinding (both named `<release>-target`) to
+  the operator's ServiceAccount, which lives in the release namespace; the
+  namespace value is quoted, so an all-digit name stays a string. Those
+  namespaces must then exist before `helm install`; without knowledge nothing
+  is rendered there. No ClusterRole.
 - Metrics: `olorin_investigation_investigations_total{outcome}`,
   `…_duration_seconds`, `…_evidence_records_total{source,state}`,
   `…_event_list_failures_total`, `…_event_list_truncations_total` and

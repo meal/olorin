@@ -1,15 +1,20 @@
 {{- /*
 The operator reads a service's Deployment and the events about it in the
 service's own namespace, and nothing else there. One Role and RoleBinding per
-distinct namespace of the configured services; no ClusterRole.
+distinct namespace of the configured services; no ClusterRole. Only an
+operator with knowledge investigates, so without knowledge.queries nothing is
+rendered here and the service namespaces need not exist.
 */ -}}
-{{- range $space := include "olorin.targetNamespaces" . | fromJsonArray }}
+{{- /* Evaluated always: it also checks that every service is an object with a namespace. */ -}}
+{{- $spaces := include "olorin.targetNamespaces" . | fromJsonArray }}
+{{- if .Values.knowledge.queries }}
+{{- range $space := $spaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "olorin.fullname" $ }}-target
-  namespace: {{ $space }}
+  namespace: {{ $space | quote }}
   labels:
     {{- include "olorin.labels" $ | nindent 4 }}
 rules:
@@ -24,7 +29,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "olorin.fullname" $ }}-target
-  namespace: {{ $space }}
+  namespace: {{ $space | quote }}
   labels:
     {{- include "olorin.labels" $ | nindent 4 }}
 roleRef:
@@ -35,4 +40,5 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "olorin.fullname" $ }}
     namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}

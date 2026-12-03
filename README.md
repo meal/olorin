@@ -81,8 +81,8 @@ which also holds the source configuration: cluster, environment, the allowed
 services, each with its namespace, and the label keys to store; see
 [Configuration](#configuration)). The operator needs only namespaced
 permissions: a Role for `Incident`s, leases and events in its own namespace,
-one small Role per service namespace (see [Investigations](#investigations)),
-and no ClusterRole.
+one small Role per service namespace when investigations are enabled (see
+[Investigations](#investigations)), and no ClusterRole.
 
 In Grafana, add a contact point of type **Webhook**:
 
@@ -94,9 +94,11 @@ In Grafana, add a contact point of type **Webhook**:
   incidents would stay `Firing` forever. Olorin logs and counts such
   deliveries but has nothing to attach them to.
 
-Every namespace named in `config.sources[].services[].namespace` must exist
-before `helm install`: the chart creates a Role and a RoleBinding in each, and
-Helm does not create the namespace.
+With knowledge set (see [Investigations](#investigations)), every namespace
+named in `config.sources[].services[].namespace` must exist before
+`helm install`: the chart creates a Role and a RoleBinding in each, and Helm
+does not create the namespace. Without knowledge nothing is investigated, the
+chart renders nothing in those namespaces, and they need not exist.
 
 Inspect the result with `kubectl -n olorin-system get incidents`. The
 `Decision` column shows the next step of a stored investigation.

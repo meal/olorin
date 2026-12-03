@@ -582,7 +582,7 @@ func container(t *testing.T, objs []*unstructured.Unstructured) map[string]any {
 	return cs[0].(map[string]any)
 }
 
-func TestDefaultsHaveNoKnowledgeAndOneTargetRole(t *testing.T) {
+func TestDefaultsHaveNoKnowledgeAndNoTargetRole(t *testing.T) {
 	requireHelm(t)
 	objs := renderWith(t, "any")
 
@@ -607,6 +607,21 @@ func TestDefaultsHaveNoKnowledgeAndOneTargetRole(t *testing.T) {
 	if _, found, _ := unstructured.NestedString(dep.Object, "spec", "template", "metadata", "annotations", "checksum/knowledge"); found {
 		t.Error("default values set a checksum/knowledge annotation")
 	}
+
+	// Without knowledge nothing is investigated, so nothing is read in the
+	// service namespaces, and those namespaces need not exist.
+	for _, kind := range []string{"Role", "RoleBinding"} {
+		if got := ofKindNamed(objs, kind, targetName); len(got) != 0 {
+			t.Errorf("default values render a target %s in %s", kind, got[0].GetNamespace())
+		}
+	}
+}
+
+// TestKnowledgeRendersOneTargetRole: with knowledge, the default service's
+// namespace gets the target Role and RoleBinding.
+func TestKnowledgeRendersOneTargetRole(t *testing.T) {
+	requireHelm(t)
+	objs := renderWith(t, "any", knowledgeArgs(testKnowledge)...)
 
 	roles := ofKindNamed(objs, "Role", targetName)
 	if len(roles) != 1 || roles[0].GetNamespace() != "example" {
@@ -779,10 +794,20 @@ func TestPlaybooksWithoutQueriesFailRender(t *testing.T) {
 	}
 }
 
+// TestServicesMustBeObjectsWithoutKnowledge: the old list of names fails the
+// render even when no target Role is rendered.
+func TestServicesMustBeObjectsWithoutKnowledge(t *testing.T) {
+	requireHelm(t)
+	_, err := render(t, "any", "--set", "tokens.existingSecret="+secretName, "--set", "config.sources[0].services[0]=example-service")
+	if err == nil || !strings.Contains(err.Error(), "config.sources[0].services[0] must be an object") {
+		t.Errorf("helm template = %v, want the services error", err)
+	}
+}
+
 func TestTargetRolesPerDistinctNamespace(t *testing.T) {
 	requireHelm(t)
 	values := valuesFile(t, []string{"team-a", "team-b", "team-a"}, []string{"team-a"})
-	objs := renderWith(t, "any", "-f", values)
+	objs := renderWith(t, "any", append([]string{"-f", values}, knowledgeArgs(testKnowledge)...)...)
 
 	spaces := func(kind string) []string {
 		var out []string
@@ -803,15 +828,18 @@ func TestTargetRolesPerDistinctNamespace(t *testing.T) {
 		}
 	}
 
-	// A service in the release namespace gets its Role there as well.
-	objs = renderWith(t, "any", "-f", valuesFile(t, []string{"any", "team-a"}))
-	got := []string{}
-	for _, o := range ofKindNamed(objs, "Role", targetName) {
-		got = append(got, o.GetNamespace())
-	}
-	slices.Sort(got)
-	if !slices.Equal(got, []string{"any", "team-a"}) {
-		t.Errorf("Role namespaces = %v, want any and team-a", got)
+	// A service in the release namespace gets its Role there as well, and an
+	// all-digit namespace stays a string.
+	objs = renderWith(t, "any", append([]string{"-f", valuesFile(t, []string{"any", "team-a", "2024"})}, knowledgeArgs(testKnowledge)...)...)
+	for _, kind := range []string{"Role", "RoleBinding"} {
+		got := []string{}
+		for _, o := range ofKindNamed(objs, kind, targetName) {
+			got = append(got, o.GetNamespace())
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"2024", "any", "team-a"}) {
+			t.Errorf("%s namespaces = %v, want 2024, any and team-a", kind, got)
+		}
 	}
 }
 
@@ -821,7 +849,7 @@ func TestTargetRoleIsSufficientAndNoWider(t *testing.T) {
 	ctx := context.Background()
 	ns, target, other := testenv.Namespace(t, admin), testenv.Namespace(t, admin), testenv.Namespace(t, admin)
 
-	objs := renderWith(t, ns, "-f", valuesFile(t, []string{target}))
+	objs := renderWith(t, ns, append([]string{"-f", valuesFile(t, []string{target})}, knowledgeArgs(testKnowledge)...)...)
 	for _, o := range []*unstructured.Unstructured{
 		inNamespace(objs, "ServiceAccount", ns),
 		inNamespace(objs, "Role", target),
