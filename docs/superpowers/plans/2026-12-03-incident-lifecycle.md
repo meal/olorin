@@ -33,7 +33,7 @@ Each line has a test in the task named in brackets.
 1. The same episode appears twice in one payload, once firing and once resolved → one object, `resolved`. [Task 3]
 2. `startsAt` with a non-UTC offset or sub-second digits names the same object as its UTC whole-second form. [Task 2]
 3. A missing, unreadable or empty token file rejects every request for that source with 401; an empty bearer token never matches. [Task 3]
-4. A fingerprint or stored label value that is not a valid Kubernetes label value is skipped and counted, not answered with 500 (which would make Grafana re-send forever). [Task 3]
+4. A fingerprint that is not a valid Kubernetes label value is skipped and counted, not answered with 500 (which would make Grafana re-send forever). Stored label values and the alert name are free text: they are never skipped, and a value longer than 256 bytes is cut on a UTF-8 boundary and counted. [Task 3; corrected in the final-review fix wave]
 5. Deliveries received while the controller is not running are stored, and get their status once it starts. [Task 4]
 
 ## Shared decisions

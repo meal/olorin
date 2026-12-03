@@ -30,15 +30,17 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
 
 - `make test` runs the tests that need nothing else. Tests that need an API
   server skip with a message naming `make test-envtest`.
-- `make test-envtest` runs everything, skipping nothing. First use downloads
-  the envtest API server binaries (kube-apiserver and etcd for Kubernetes
-  1.37.0) and the Go modules.
+- `make test-envtest` runs everything, skipping nothing. It needs `helm` (the
+  chart tests use it) and stops with a message if it is missing. First use
+  downloads the envtest API server binaries (kube-apiserver and etcd for
+  Kubernetes 1.37.0) and the Go modules.
 - `make e2e` builds the image (`olorin:dev`), creates a throw-away kind
   cluster, installs the chart, posts captured Grafana payloads, restarts the
-  pod and checks the Incidents. It needs Docker, `helm` and `kubectl`, and
-  downloads kind (through `go run`) and a kind node image. It uses its own
-  cluster and its own temporary kubeconfig, never `~/.kube/config`, and deletes
-  the cluster when it ends, also on failure.
+  pod and checks the Incidents. It needs Docker, `helm`, `kubectl`, `curl` and
+  `go`, and downloads kind (through `go run`) and a kind node image. It uses
+  its own cluster and its own temporary kubeconfig, never `~/.kube/config`,
+  and deletes the cluster when it ends, also on failure; if that delete fails
+  it prints a warning naming the cluster.
 
 ## Install
 
@@ -75,6 +77,14 @@ In Grafana, add a contact point of type **Webhook**:
 
 Inspect the result with `kubectl -n olorin-system get incidents`.
 
+The CRD ships in the chart's `crds/` directory. Helm installs it on the first
+`helm install` but never upgrades or deletes it: after an upgrade that changes
+the CRD, apply it yourself with
+`kubectl apply --server-side -f charts/olorin/crds/`. `helm uninstall` leaves
+the CRD and every `Incident` in place; to remove them as well, run
+`kubectl delete crd incidents.olorin.meal.github.io`, which deletes all
+`Incident` objects with it.
+
 ## Incidents
 
 One `Incident` is one alert episode: the same sender fingerprint and `startsAt`.
@@ -91,16 +101,41 @@ controller:
   stays even if the later episode is deleted. If the resolution does arrive
   later, the incident becomes `Resolved`.
 
+The alert name and the stored labels (the keys listed in `storedLabels`) are
+free text, so a rule named `CPU > 90%` or a label `instance=10.0.0.1:9100` is
+stored as sent. A value longer than 256 bytes is cut to at most 256 bytes on a
+character boundary and counted in `olorin_receiver_values_truncated_total`; the
+alert is still stored. A source stores at most 16 label keys. Only the
+fingerprint must be a valid Kubernetes label value, because it becomes an
+object label; an alert with another fingerprint is skipped and counted. There
+is no limit on the number of alerts in one request beyond the 1 MiB body
+limit: every valid alert of an accepted body is stored. An entry of `alerts`
+that is not a readable alert object is skipped (reason `malformed`); a body
+that is not a JSON object with an `alerts` array is answered 400.
+
+Each `Incident` carries the object labels `olorin.meal.github.io/source`,
+`olorin.meal.github.io/fingerprint` and `olorin.meal.github.io/state`
+(`firing` or `resolved`, following `spec.state`).
+
 Resolved and superseded incidents are deleted after `retention` (default
 168h). `maxOpenIncidents` limits the firing incidents per source, not across
 sources; the count is exact within one process (the chart runs one replica).
 At the limit a new firing incident is refused with 500 until one resolves or is
 deleted; updates and incidents that arrive already resolved still go through.
 
-Known limit: a firing incident whose resolution never arrives and that never
-re-fires stays `Firing`. Olorin reports when it last heard from the alert and
-does not guess. `/readyz` reports ready only once the webhook listener is
-bound.
+Known limits:
+
+- A firing incident whose resolution never arrives and that never re-fires
+  stays `Firing`. Olorin reports when it last heard from the alert and does
+  not guess.
+- A late firing for an old episode that arrives after the later episode was
+  already deleted by retention is recorded as `Firing`: there is no later
+  episode left to supersede it.
+- Removing a service from a source's `services`, or removing a source, leaves
+  its firing incidents `Firing`, because their resolutions are no longer
+  accepted. Delete them by hand.
+
+`/readyz` reports ready only once the webhook listener is bound.
 
 ## The two scenarios
 
