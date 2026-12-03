@@ -1,0 +1,79 @@
+{{- $secret := required "tokens.existingSecret is required: name the Secret that holds the source tokens" .Values.tokens.existingSecret -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "olorin.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "olorin.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "olorin.selectorLabels" . | nindent 8 }}
+      annotations:
+        # The configuration is read at start-up: roll the pod when it changes.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "olorin.fullname" . }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: olorin
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - controller
+            - --config=/etc/olorin/config/config.yaml
+            - --leader-elect
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: webhook
+              containerPort: 8080
+            - name: metrics
+              containerPort: 8081
+            - name: health
+              containerPort: 8082
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/olorin/config
+              readOnly: true
+            - name: tokens
+              mountPath: /etc/olorin/tokens
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "olorin.fullname" . }}
+        - name: tokens
+          secret:
+            secretName: {{ $secret }}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: olorin
+description: Receives Grafana alert webhooks as Incident objects and keeps their status current.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

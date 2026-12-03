@@ -1,8 +1,9 @@
-.PHONY: test replay generate envtest-assets test-envtest
+.PHONY: test replay generate envtest-assets test-envtest image chart-lint
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
 ENVTEST_K8S    = 1.37.0
+IMAGE          = olorin:dev
 
 test:
 	go test ./...
@@ -26,3 +27,11 @@ envtest-assets:
 # Runs every test, including those that need a real API server.
 test-envtest:
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S) -p path)" go test -count=1 ./...
+
+# Builds the operator image. Needs Docker.
+image:
+	docker build -t $(IMAGE) .
+
+# Lints the Helm chart with the example values and a placeholder Secret name.
+chart-lint:
+	helm lint charts/olorin --set tokens.existingSecret=olorin-tokens

@@ -1,0 +1,34 @@
+image:
+  repository: olorin
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Rendered verbatim into the ConfigMap as the operator configuration.
+# maxOpenIncidents applies per source. Every tokenFile must lie under
+# /etc/olorin/tokens/, where the tokens Secret is mounted; the file name is the
+# key in that Secret.
+config:
+  retention: 168h
+  maxOpenIncidents: 500
+  sources:
+    - name: grafana-example
+      type: grafana
+      tokenFile: /etc/olorin/tokens/grafana-example
+      cluster: example
+      environment: staging
+      serviceLabel: service
+      services: [example-service]
+      storedLabels: [alertname, service]
+
+tokens:
+  # Name of an existing Secret holding one key per source token file.
+  # The chart never creates a Secret. Required.
+  existingSecret: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 128Mi

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "olorin.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "olorin.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: 8080
+      targetPort: webhook

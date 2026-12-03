@@ -1,0 +1,167 @@
+// Package operator wires the webhook receiver and the Incident controller into
+// one controller-runtime manager.
+package operator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/controller"
+	"github.com/meal/olorin/internal/receiver"
+)
+
+// leaderElectionID names the Lease that elects the controller.
+const leaderElectionID = "olorin-controller"
+
+// Options configure New.
+type Options struct {
+	Namespace   string
+	Config      *config.Config
+	Listener    net.Listener // webhook; nil → listen on WebhookAddr
+	WebhookAddr string       // default ":8080"
+	MetricsAddr string       // default ":8081"; "0" disables
+	HealthAddr  string       // default ":8082"; "" disables
+	LeaderElect bool
+	Now         func() time.Time // nil → time.Now
+
+	// Registerer receives the receiver's metrics; nil → controller-runtime's
+	// registry, which the metrics endpoint serves. A process that builds
+	// several managers (tests) passes a registry of its own, because the same
+	// metric names cannot be registered twice.
+	Registerer prometheus.Registerer
+	// SkipNameValidation lets several managers in one process register the
+	// controller under the same name. For tests only.
+	SkipNameValidation bool
+}
+
+// New builds a manager that runs the controller (leader-elected) and the
+// receiver (on every replica, with an uncached client).
+func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
+	if opts.Namespace == "" {
+		return nil, errors.New("namespace is required")
+	}
+	if opts.Config == nil {
+		return nil, errors.New("config is required")
+	}
+	if opts.WebhookAddr == "" {
+		opts.WebhookAddr = ":8080"
+	}
+	if opts.MetricsAddr == "" {
+		opts.MetricsAddr = ":8081"
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Registerer == nil {
+		opts.Registerer = metrics.Registry
+	}
+
+	scheme := runtime.NewScheme()
+	if err := errors.Join(clientgoscheme.AddToScheme(scheme), v1alpha1.AddToScheme(scheme)); err != nil {
+		return nil, err
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: opts.MetricsAddr},
+		HealthProbeBindAddress:  opts.HealthAddr,
+		Cache:                   cache.Options{DefaultNamespaces: map[string]cache.Config{opts.Namespace: {}}},
+		LeaderElection:          opts.LeaderElect,
+		LeaderElectionID:        leaderElectionID,
+		LeaderElectionNamespace: opts.Namespace,
+		// Hand the lease over at once on a clean stop, so a rollout does not
+		// wait for it to expire.
+		LeaderElectionReleaseOnCancel: true,
+		Controller:                    ctrlconfig.Controller{SkipNameValidation: ptr.To(opts.SkipNameValidation)},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build manager: %w", err)
+	}
+
+	if opts.HealthAddr != "" {
+		if err := errors.Join(mgr.AddHealthzCheck("healthz", healthz.Ping), mgr.AddReadyzCheck("readyz", healthz.Ping)); err != nil {
+			return nil, err
+		}
+	}
+
+	reconciler := &controller.IncidentReconciler{Client: mgr.GetClient(), Retention: opts.Config.Retention, Now: opts.Now}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		return nil, fmt.Errorf("set up controller: %w", err)
+	}
+
+	// The receiver writes with a client that reads from the API server, never
+	// from the cache: its limit count and merge must see its own writes.
+	direct, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("build receiver client: %w", err)
+	}
+	handler := &receiver.Receiver{
+		Client: direct, Namespace: opts.Namespace, Config: opts.Config, Now: opts.Now,
+		Metrics: receiver.NewMetrics(opts.Registerer),
+	}
+	if err := mgr.Add(&webhookServer{addr: opts.WebhookAddr, listener: opts.Listener, handler: handler}); err != nil {
+		return nil, err
+	}
+	return mgr, nil
+}
+
+// webhookServer serves the receiver. It runs on every replica, not only the
+// leader, so a standby can take deliveries.
+type webhookServer struct {
+	addr     string
+	listener net.Listener
+	handler  http.Handler
+}
+
+// NeedLeaderElection implements manager.LeaderElectionRunnable.
+func (*webhookServer) NeedLeaderElection() bool { return false }
+
+// Start serves until ctx ends, then drains in-flight requests.
+func (s *webhookServer) Start(ctx context.Context) error {
+	lis := s.listener
+	if lis == nil {
+		var err error
+		if lis, err = net.Listen("tcp", s.addr); err != nil {
+			return fmt.Errorf("listen for webhooks: %w", err)
+		}
+	}
+	srv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(lis) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shut down webhook server: %w", err)
+	}
+	return nil
+}
