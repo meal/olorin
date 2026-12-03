@@ -188,8 +188,9 @@ helm install olorin charts/olorin --namespace olorin-system \
 text. Both values empty (the default) means no investigations. Setting
 `knowledge.playbooks` without `knowledge.queries` fails `helm template` with a
 message naming `knowledge.queries`. The files in
-`examples/demo/knowledge/` are the replay's and do not yet carry the fields a
-live catalogue needs; `internal/investigate/testdata/knowledge/` is a complete
+`examples/demo/knowledge/` are the replay's and also carry the fields a live
+catalogue needs (`source`, and `expr` or `read`), so they load as live
+knowledge; `internal/investigate/testdata/knowledge/` is a second complete
 example.
 
 Each catalogue entry has:
