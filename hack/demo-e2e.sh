@@ -69,12 +69,14 @@ diagnostics() {
 }
 
 # expr_of ID prints the PromQL of a catalogue query with this run's target
-# substituted, as the operator sends it.
+# substituted, as the operator sends it; it fails (printing nothing) when the
+# catalogue has no expr for ID. Callers check, since fail inside $(...) would
+# only leave the subshell.
 expr_of() {
   local e
   e="$(awk -v id="$1" '$1 == "-" && $2 == "id:" { cur = $3 }
     cur == id && $1 == "expr:" { sub(/^[^:]*expr: /, ""); print; exit }' "$KNOWLEDGE/queries.yaml")"
-  [ -n "$e" ] || fail "no expr for query $1 in $KNOWLEDGE/queries.yaml"
+  [ -n "$e" ] || return 1
   e="${e//\{\{namespace\}\}/$DEMO_NAMESPACE}"
   printf '%s' "${e//\{\{service\}\}/$SERVICE}"
 }
@@ -98,26 +100,41 @@ holds() {
 }
 
 # wait_symptoms TIMEOUT "QUERY_ID OP [THRESHOLD]"...: polls Prometheus until
-# every condition holds at once. On timeout it fails naming the conditions
-# that did not hold, their expressions and their last values.
+# every condition holds at once on two consecutive polls. On timeout it fails
+# naming the conditions that did not hold on the last poll, their expressions
+# and their last values.
 wait_symptoms() {
   local timeout=$1
   shift
-  local deadline=$((SECONDS + timeout)) cond id op t v unmet
-  echo "waiting (at most ${timeout}s) until: $(printf '%s; ' "$@")"
+  local deadline=$((SECONDS + timeout)) cond id op t q v unmet streak=0
+  local -a exprs=()
+  for cond in "$@"; do
+    read -r id _ <<<"$cond"
+    q="$(expr_of "$id")" || fail "no expr for query $id in $KNOWLEDGE/queries.yaml"
+    exprs+=("$q")
+  done
+  echo "waiting (at most ${timeout}s) until, on two consecutive polls: $(printf '%s; ' "$@")"
   while :; do
     unmet=""
+    local i=0
     for cond in "$@"; do
       read -r id op t <<<"$cond"
-      v="$(prom "$(expr_of "$id")")"
+      q="${exprs[$i]}"
+      i=$((i + 1))
+      v="$(prom "$q")"
       holds "$v" "$op" "$t" ||
-        unmet+="$id $op ${t:-}: query $(expr_of "$id") last value '${v:-no result}'; "
+        unmet+="$id $op${t:+ $t}: query $q last value '${v:-no result}'; "
     done
     if [ -z "$unmet" ]; then
-      ok "Prometheus measures: $(printf '%s; ' "$@")"
-      return 0
+      streak=$((streak + 1))
+      if [ "$streak" -ge 2 ]; then
+        ok "Prometheus measures: $(printf '%s; ' "$@")"
+        return 0
+      fi
+    else
+      streak=0
     fi
-    [ "$SECONDS" -lt "$deadline" ] || fail "timed out after ${timeout}s waiting for: $unmet"
+    [ "$SECONDS" -lt "$deadline" ] || fail "timed out after ${timeout}s waiting for: ${unmet:-a second consecutive poll}"
     sleep 2
   done
 }
@@ -276,10 +293,21 @@ fi
 # --- A: workers are the bottleneck --------------------------------------------
 echo "=== Scenario A: workers are the bottleneck ==="
 T=$SECONDS
-# The p95 must be a number: over a minute without acquisitions it is NaN, an
-# error that would block the action.
-wait_symptoms 240 "queue.oldest_message_age > 30" \
-  "database.connection_wait_p95 finite" "queue.dequeue_rate > 0"
+# The symptom, and every condition of the playbook
+# (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml: p95 <= 50,
+# headroom >= 5, busy ratio >= 0.9; ready replicas come from the API). The p95
+# must be a number: over a minute without acquisitions it is NaN, an error
+# that would block the action; "<= 50" holds only for a finite value.
+# With DEMO_E2E_BREAK=action the playbook's conditions cannot hold, so only
+# the symptom is awaited: the alert is posted and the decision check must fail.
+if [ "$BREAK" = action ]; then
+  wait_symptoms 240 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+    "database.connection_wait_p95 finite"
+else
+  wait_symptoms 240 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+    "database.connection_wait_p95 <= 50" "database.connection_headroom >= 5" \
+    "worker.busy_ratio >= 0.9"
+fi
 fire Firing
 [ "$(investigation .decision.kind)" = action ] && [ "$(investigation .decision.actionID)" = demo.scale-worker ] ||
   fail "scenario A: want decision action demo.scale-worker, got $(decision)"
@@ -329,7 +357,11 @@ echo "=== Scenario C: Prometheus is down ==="
 T=$SECONDS
 resolve Resolved,Resolved
 kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=0
-prometheus_gone() { [ -z "$(kubectl -n "$MONITORING_NAMESPACE" get pods -l app=prometheus -o name)" ]; }
+prometheus_gone() {
+  local pods
+  pods="$(kubectl -n "$MONITORING_NAMESPACE" get pods -l app=prometheus -o name)" || return 1
+  [ -z "$pods" ]
+}
 wait_for "the Prometheus pod to be gone" 120 prometheus_gone
 ok "Prometheus is scaled to zero and its pod is gone"
 fire Firing,Resolved,Resolved
@@ -346,8 +378,8 @@ fi
 printf '%s\n' "$PROM_RECORDS" | grep -qE '\|error\|(unreachable|timeout)$' ||
   fail "scenario C: no Prometheus record is unreachable or timeout: $RECORDS"
 ok "worker.ready_replicas available; every Prometheus record is an error (unreachable, timeout or not_attempted)"
-[ "$(investigation .decision.kind)" != action ] || fail "scenario C: the decision is an action: $(decision)"
-ok "the decision is not an action ($(decision))"
+[ "$(investigation .decision.kind)" = query ] || fail "scenario C: want a query decision, got $(decision)"
+ok "the decision is a query, not an action ($(decision))"
 brief
 awk '/^Missing evidence:/ { in_section = 1; next } in_section && /^$/ { exit } in_section' \
   "$WORK/brief.out" >"$WORK/missing.out"

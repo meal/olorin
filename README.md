@@ -526,10 +526,12 @@ after the previous one was resolved:
 | C, Prometheus is down | Prometheus scaled to zero. | Outcome `Partial`: ready replicas measured, every Prometheus record in `error`, no proposed change. |
 
 Before each alert the script waits until Prometheus measures that scenario's
-symptom (for A: the oldest message older than 30 s, a finite connection-wait
-p95 and messages being taken; for B: a p95 above 100 ms, twice the playbook's
-threshold), never for a fixed time, and fails naming the query and its last
-value when the symptom does not appear in time. It then checks the stored
+situation on two consecutive polls (for A: the oldest message older than 30 s,
+messages being taken, and every playbook condition met: connection-wait p95
+at most 50 ms, at least 5 free connections, busy ratio at least 0.9; for B: a
+p95 above 100 ms, twice the playbook's threshold), never for a fixed time, and
+fails naming the query, its expression and its last value when that does not
+happen in time. It then checks the stored
 investigation and `olorin brief`, and prints each brief. It asserts on
 outcomes, decisions, evidence states and brief lines, never on a measured
 value.
@@ -545,7 +547,9 @@ downloads the kind node image and Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure, and the run
 prints an `export KUBECONFIG=…` line for its own kubeconfig and the command
-that deletes the cluster. Otherwise the cluster is deleted when the run ends,
+that deletes the cluster and the run's temporary directory, which also holds
+the posted alert payloads and the Helm values file. The next run deletes a
+kept `olorin-demo` cluster before it starts. Otherwise the cluster is deleted when the run ends,
 also on failure and on Ctrl-C. Like `make e2e` it never reads or writes
 `~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job on before
 scenario A, so A must fail: it shows the checks can fail.
