@@ -42,6 +42,9 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   its own cluster and its own temporary kubeconfig, never `~/.kube/config`,
   and deletes the cluster when it ends, also on failure; if that delete fails
   it prints a warning naming the cluster.
+- CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
+  generated files are current, `make chart-lint`, `make test-envtest`,
+  `make replay` and `make e2e` on every push to `main` and every pull request.
 
 ## Install
 
