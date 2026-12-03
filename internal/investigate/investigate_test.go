@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +35,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/collect/prom"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/controller"
 	"github.com/meal/olorin/internal/evidence"
@@ -197,6 +200,8 @@ type harness struct {
 	deadline time.Duration
 	// queryTimeout is the investigation controller's per-query timeout.
 	queryTimeout time.Duration
+	// prometheus replaces the Prometheus stub when set.
+	prometheus evidence.LiveSource
 	// client wraps the investigation controller's client when set.
 	client  func(client.WithWatch) client.Client
 	reg     *prometheus.Registry
@@ -270,6 +275,9 @@ func (h *harness) start() {
 	h.metrics = NewMetrics(h.reg)
 	h.awaited = map[string]bool{}
 	sources := map[string]evidence.LiveSource{evidence.SourcePrometheus: h.prom, evidence.SourceKubernetes: h.kube}
+	if h.prometheus != nil {
+		sources[evidence.SourcePrometheus] = h.prometheus
+	}
 	r := &Reconciler{
 		Client: mgr.GetClient(), Config: h.cfg, Knowledge: h.know, Sources: sources,
 		Timeline: h.timeline, Now: h.clock.Now, Deadline: h.deadline, Metrics: h.metrics,
@@ -627,7 +635,7 @@ func TestNoProcedure(t *testing.T) {
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
 	}
-	if got := testutil.ToFloat64(h.metrics.mismatches); got != 0 {
+	if got := testutil.ToFloat64(h.metrics.notApplied.WithLabelValues(reasonTargetMismatch)); got != 0 {
 		t.Errorf("mismatches = %v, want 0", got)
 	}
 }
@@ -648,8 +656,61 @@ func TestTargetMismatch(t *testing.T) {
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
 	}
-	if got := testutil.ToFloat64(h.metrics.mismatches); got != 1 {
+	if got := testutil.ToFloat64(h.metrics.notApplied.WithLabelValues(reasonTargetMismatch)); got != 1 {
 		t.Errorf("mismatches = %v, want 1", got)
+	}
+}
+
+// copyKnowledge copies the test knowledge into a fresh directory and returns it.
+func copyKnowledge(t *testing.T) string {
+	t.Helper()
+	src := filepath.Join("testdata", "knowledge")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "playbooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"queries.yaml", filepath.Join("playbooks", "test.worker-capacity.yaml")} {
+		b, err := os.ReadFile(filepath.Join(src, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestAmbiguousPlaybooks: two playbooks match the alert, so neither applies.
+func TestAmbiguousPlaybooks(t *testing.T) {
+	dir := copyKnowledge(t)
+	b, err := os.ReadFile(filepath.Join(dir, "playbooks", "test.worker-capacity.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin := strings.Replace(string(b), "id: test.worker-capacity", "id: test.worker-capacity-twin", 1)
+	if err := os.WriteFile(filepath.Join(dir, "playbooks", "test.worker-capacity-twin.yaml"), []byte(twin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	if h.know, err = LoadKnowledge(dir); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.create("inc-ambiguous")
+	inv := h.await("inc-ambiguous").Status.Investigation
+
+	if inv.Outcome != v1alpha1.OutcomeNoProcedure || inv.Evidence != nil || inv.Playbook != nil {
+		t.Errorf("investigation = %+v, want NoProcedure without evidence or playbook", inv)
+	}
+	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
+		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
+	}
+	if got := testutil.ToFloat64(h.metrics.notApplied.WithLabelValues(reasonAmbiguous)); got != 1 {
+		t.Errorf("not applied (ambiguous) = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(h.metrics.notApplied.WithLabelValues(reasonTargetMismatch)); got != 0 {
+		t.Errorf("not applied (target mismatch) = %v, want 0", got)
 	}
 }
 
@@ -794,6 +855,49 @@ func TestRunDeadline(t *testing.T) {
 	}
 	if inv.Outcome != v1alpha1.OutcomePartial {
 		t.Errorf("outcome = %s, want Partial", inv.Outcome)
+	}
+}
+
+// TestConstructedPrometheusNeverAnswers is Review Focus 5 with the real
+// Prometheus source against a server that accepts and never answers.
+func TestConstructedPrometheusNeverAnswers(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	requests := 0
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); hang.Close() })
+
+	h := newHarness(t)
+	h.deadline = 300 * time.Millisecond
+	h.prometheus = &prom.Source{URL: hang.URL, QueryTimeout: 50 * time.Millisecond}
+	h.start()
+	h.create("inc-hang")
+	inv := h.await("inc-hang").Status.Investigation
+
+	for _, r := range inv.Evidence {
+		if r.Source == evidence.SourceKubernetes {
+			if r.State != "available" {
+				t.Errorf("%s: %+v, want available", r.ID, r)
+			}
+		} else if r.State != "error" || r.ErrorClass != evidence.ClassTimeout {
+			t.Errorf("%s: %+v, want error/timeout", r.ID, r)
+		}
+	}
+	if inv.Outcome != v1alpha1.OutcomePartial || inv.Decision == nil || inv.Decision.Kind == "action" {
+		t.Errorf("outcome %s, decision %+v; want Partial and no action", inv.Outcome, inv.Decision)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 1 {
+		t.Errorf("requests to Prometheus = %d, want 1", requests)
 	}
 }
 
@@ -1249,6 +1353,36 @@ func TestLoadKnowledge(t *testing.T) {
 		_, err := LoadKnowledge(dir)
 		if err == nil || !strings.Contains(err.Error(), queries) || !strings.Contains(err.Error(), `"q"`) {
 			t.Errorf("error = %v, want one naming %s and the query", err, queries)
+		}
+	})
+	t.Run("playbook with more than 32 evidence queries names the file and the limit", func(t *testing.T) {
+		dir := copyKnowledge(t)
+		var cat, list strings.Builder
+		cat.WriteString("queries:\n")
+		for i := range 33 {
+			fmt.Fprintf(&cat, "  - id: q%02d\n    unit: s\n    aggregate: last\n    source: prometheus\n    expr: up\n", i)
+			fmt.Fprintf(&list, "  - q%02d\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "queries.yaml"), []byte(cat.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pbPath := filepath.Join(dir, "playbooks", "test.worker-capacity.yaml")
+		pb := `id: test.wide
+version: 1
+match: {alert: OldestMessageAgeHigh, service: demo-worker}
+evidence:
+` + list.String() + `impact: {statement: s, symptom: q00, baseline: q01}
+hypothesis: h
+conditions:
+  - {evidence: q00, op: ">=", threshold: 1}
+action: {id: a, type: SetDeploymentReplicas, target: staging-demo/demo-worker, from: 2, to: 3}
+`
+		if err := os.WriteFile(pbPath, []byte(pb), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadKnowledge(dir)
+		if err == nil || !strings.Contains(err.Error(), pbPath) || !strings.Contains(err.Error(), "32") {
+			t.Errorf("error = %v, want one naming %s and the limit 32", err, pbPath)
 		}
 	})
 	t.Run("missing directory", func(t *testing.T) {

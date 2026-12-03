@@ -109,8 +109,9 @@ type IncidentStatus struct {
 
 // Limits of the stored investigation.
 const (
-	MaxTimelineEvents = 10
-	MaxHypothesis     = 512 // characters
+	MaxEvidenceRecords = 32
+	MaxTimelineEvents  = 10
+	MaxHypothesis      = 512 // characters
 )
 
 // InvestigationOutcome summarises how far an investigation got.

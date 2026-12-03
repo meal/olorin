@@ -15,8 +15,14 @@ type Metrics struct {
 	evidence             *prometheus.CounterVec
 	eventListFailures    prometheus.Counter
 	eventListTruncations prometheus.Counter
-	mismatches           prometheus.Counter
+	notApplied           *prometheus.CounterVec
 }
+
+// Reasons a matching playbook is not applied.
+const (
+	reasonTargetMismatch = "target_mismatch"
+	reasonAmbiguous      = "ambiguous"
+)
 
 // NewMetrics creates the metrics and registers them with reg.
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -37,16 +43,18 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			"Investigations whose Kubernetes event list failed; their timeline is empty.")),
 		eventListTruncations: prometheus.NewCounter(opts("event_list_truncations_total",
 			"Investigations whose namespace held more events than were listed; the timeline holds what was found.")),
-		mismatches: prometheus.NewCounter(opts("target_mismatches_total",
-			"Playbooks not applied because their action target is not the configured target of the incident's service.")),
+		notApplied: prometheus.NewCounterVec(opts("playbooks_not_applied_total",
+			"Incidents whose matching playbook was not applied, by reason: target_mismatch (its action target is not the configured target of the service) or ambiguous (several playbooks match)."),
+			[]string{"reason"}),
 	}
-	reg.MustRegister(m.investigations, m.duration, m.evidence, m.eventListFailures, m.eventListTruncations, m.mismatches)
+	reg.MustRegister(m.investigations, m.duration, m.evidence, m.eventListFailures, m.eventListTruncations, m.notApplied)
 	return m
 }
 
 // notes are the things a run saw that only metrics record.
 type notes struct {
-	mismatch, eventsFailed, eventsTruncated bool
+	notApplied                    string // a reason* constant, or empty
+	eventsFailed, eventsTruncated bool
 }
 
 // written records one investigation whose result was stored. The
@@ -56,8 +64,8 @@ func (m *Metrics) written(inv *v1alpha1.Investigation, n notes, took time.Durati
 	for _, r := range inv.Evidence {
 		m.evidence.WithLabelValues(r.Source, r.State).Inc()
 	}
-	if n.mismatch {
-		m.mismatches.Inc()
+	if n.notApplied != "" {
+		m.notApplied.WithLabelValues(n.notApplied).Inc()
 	}
 	if n.eventsFailed {
 		m.eventListFailures.Inc()

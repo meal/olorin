@@ -155,6 +155,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	if err != nil {
 		// Which procedure applies must never depend on file order: none does.
 		log.Error(err, "several playbooks match; none is applied")
+		n.notApplied = reasonAmbiguous
 		return finish(v1alpha1.OutcomeNoProcedure)
 	}
 	if pb == nil {
@@ -164,7 +165,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	if want := target.Namespace + "/" + target.Deployment; pb.Action.Target != want {
 		log.Info("playbook not applied: its action target is not the service's configured target",
 			"playbook", pb.ID, "actionTarget", pb.Action.Target, "configuredTarget", want)
-		n.mismatch = true
+		n.notApplied = reasonTargetMismatch
 		return finish(v1alpha1.OutcomeNoProcedure)
 	}
 

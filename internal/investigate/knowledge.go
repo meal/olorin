@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
 )
@@ -32,6 +33,13 @@ func LoadKnowledge(dir string) (*Knowledge, error) {
 	pbs, err := playbook.LoadDir(filepath.Join(dir, "playbooks"), cat)
 	if err != nil {
 		return nil, err
+	}
+	// The API server would reject every investigation of such a playbook.
+	for _, pb := range pbs {
+		if n := len(pb.Evidence); n > v1alpha1.MaxEvidenceRecords {
+			return nil, fmt.Errorf("%s: playbook %q lists %d evidence queries; at most %d can be stored",
+				pb.Path, pb.ID, n, v1alpha1.MaxEvidenceRecords)
+		}
 	}
 	return &Knowledge{Dir: dir, Catalog: cat, Playbooks: pbs}, nil
 }
