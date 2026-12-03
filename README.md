@@ -7,7 +7,7 @@ number in a brief points to the evidence it came from.
 
 ## Status
 
-**Stage 2, operator side: live investigation.** Olorin runs in a cluster as an
+**Stage 2: live investigation.** Olorin runs in a cluster as an
 operator. It receives Grafana webhooks and keeps one `Incident` object per alert
 episode, with a phase that follows the alert from firing to resolved. Given a
 query catalogue and playbooks (the *knowledge*), it also investigates each
@@ -16,9 +16,9 @@ from the Kubernetes API, decides the next step with the playbook, and stores
 the result in `status.investigation`. `olorin brief <incident>` prints the brief
 of a stored investigation. Nothing is ever executed: a proposed change is only
 a line in a brief. The replay below still works from recorded, fully synthetic
-incidents. The demo application, an acceptance run with Prometheus inside kind,
-the Slack thread, the model that chooses reads and the supervised staging
-action come in later stages.
+incidents, and the [demo](#demo) runs the same alert against a live workload and
+a real Prometheus inside kind. The Slack thread, the model that chooses reads
+and the supervised staging action come in later stages.
 
 ## Try the replay
 
@@ -54,9 +54,12 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   its own cluster and its own temporary kubeconfig, never `~/.kube/config`,
   and deletes the cluster when it ends, also on failure; if that delete fails
   it prints a warning naming the cluster.
+- `make demo-e2e` is the acceptance run of the [demo](#demo). It needs what
+  `make e2e` needs, and `jq`.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
   generated files are current, `make chart-lint`, `make test-envtest`,
-  `make replay` and `make e2e` on every push to `main` and every pull request.
+  `make replay`, `make e2e` and `make demo-e2e` on every push to `main` and
+  every pull request.
 
 ## Install
 
@@ -495,6 +498,58 @@ missing sample and a failed read are three different results. A series whose
 newest sample is more than two minutes older than the evaluation time counts
 as missing, and a NaN or infinite value counts as a failed read.
 
+## Demo
+
+The demo runs the alert of the two scenarios above against a live workload,
+and the operator measures everything itself. `make demo-e2e` builds the
+operator image and the demo image (`olorin-demo:dev`, from `cmd/demo`),
+creates a throw-away kind cluster `olorin-demo` and runs, from
+`examples/demo/manifests/`:
+
+- in `staging-demo`: `demo-backend`, an in-memory queue and a pool of 20
+  connections that stands in for a database, with metrics; `demo-worker`
+  (2 replicas, 200 ms per message, one pool connection per message);
+  `demo-producer` (20 messages per second, twice what the workers manage);
+  and `demo-reporting`, off by default, which holds 19 of the 20 connections
+  when scaled to one replica;
+- in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
+
+It installs the chart with the demo knowledge (`examples/demo/knowledge/`)
+and `evidence.prometheus.url` pointing at that Prometheus, then posts
+`OldestMessageAgeHigh` for `demo-worker` three times, each a new episode
+after the previous one was resolved:
+
+| Scenario | What runs | Expected conclusion |
+| --- | --- | --- |
+| A, workers are the bottleneck | Producer faster than two workers, pool idle. | Outcome `Complete`, decision `action demo.scale-worker`: the brief proposes scaling `staging-demo/demo-worker` from 2 to 3. |
+| B, the database is the bottleneck | Reporting on: the workers wait for the one free connection. | Outcome `Complete`, decision `query database.pool_connections_by_client`, no proposed change. |
+| C, Prometheus is down | Prometheus scaled to zero. | Outcome `Partial`: ready replicas measured, every Prometheus record in `error`, no proposed change. |
+
+Before each alert the script waits until Prometheus measures that scenario's
+symptom (for A: the oldest message older than 30 s, a finite connection-wait
+p95 and messages being taken; for B: a p95 above 100 ms, twice the playbook's
+threshold), never for a fixed time, and fails naming the query and its last
+value when the symptom does not appear in time. It then checks the stored
+investigation and `olorin brief`, and prints each brief. It asserts on
+outcomes, decisions, evidence states and brief lines, never on a measured
+value.
+
+```sh
+make demo-e2e                  # builds both images, then runs all three scenarios
+KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
+```
+
+Once the images are built, a run takes about two to two and a half minutes on
+a laptop, most of it waiting for scenario A's symptom; the first run also
+downloads the kind node image and Prometheus.
+
+With `KEEP_CLUSTER=1` the cluster is kept, also after a failure, and the run
+prints an `export KUBECONFIG=…` line for its own kubeconfig and the command
+that deletes the cluster. Otherwise the cluster is deleted when the run ends,
+also on failure and on Ctrl-C. Like `make e2e` it never reads or writes
+`~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job on before
+scenario A, so A must fail: it shows the checks can fail.
+
 ## Layout
 
 ```
@@ -502,8 +557,12 @@ api/v1alpha1/                 Incident resource types
 charts/olorin/                Helm chart (CRD, Deployment, Roles, knowledge ConfigMap, Service)
 cmd/olorin/                   operator binary (receiver and controller)
 cmd/replay/                   command-line entry point
+cmd/demo/                     demo workload binary (backend, worker, producer, reporting)
 Dockerfile                    operator image
+Dockerfile.demo               demo workload image
 hack/e2e.sh                   kind smoke test behind `make e2e`
+hack/demo-e2e.sh              demo acceptance run behind `make demo-e2e`
+hack/lib.sh                   functions shared by both scripts
 internal/config/              operator configuration, strictly parsed
 internal/incident/            episode identity and the merge rule
 internal/receiver/            Grafana webhook handler
@@ -517,7 +576,9 @@ internal/investigate/         investigation controller, stored brief
 internal/playbook/            playbook loading, matching, fail-closed decision
 internal/brief/               brief model, validation, text renderer
 internal/replay/              scenario loading and the pipeline
+internal/demo/                demo backend and its clients
 examples/demo/knowledge/      query catalogue and the demo playbook
+examples/demo/manifests/      demo workload and Prometheus for kind
 testdata/incidents/<name>/    one recorded incident
 testdata/grafana/             captured Grafana webhook payloads
 testdata/golden/              expected brief text per scenario

@@ -1,6 +1,6 @@
 # Evidence collectors and live investigation (Stage 2) — design
 
-Date: 2026-12-03 · Status: implemented (operator side)
+Date: 2026-12-03 · Status: implemented
 
 ## Intent
 
