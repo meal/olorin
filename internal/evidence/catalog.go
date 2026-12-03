@@ -111,6 +111,15 @@ func (c *Catalog) Query(id string) (Query, bool) {
 	return q, ok
 }
 
+// Queries returns the catalogue entries in file order.
+func (c *Catalog) Queries() []Query {
+	out := make([]Query, 0, len(c.order))
+	for _, id := range c.order {
+		out = append(out, c.byID[id])
+	}
+	return out
+}
+
 // Revision identifies the catalogue file's exact content: "sha256:" and the
 // first 12 hex digits of the digest of its bytes.
 func (c *Catalog) Revision() string { return c.revision }
@@ -120,7 +129,8 @@ var placeholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 var knownPlaceholders = map[string]bool{"{{namespace}}": true, "{{service}}": true, "{{deployment}}": true}
 
 // CheckLive applies the rules only the operator needs: every query names a
-// source and carries what that source reads. The error names the query.
+// source, carries what that source reads and has a description. The error
+// names the query.
 func (c *Catalog) CheckLive() error {
 	for _, id := range c.order {
 		q := c.byID[id]
@@ -151,6 +161,10 @@ func (c *Catalog) CheckLive() error {
 			return fmt.Errorf("query %q: no source", id)
 		default:
 			return fmt.Errorf("query %q: unknown source %q", id, q.Source)
+		}
+		if q.Description == "" {
+			// The description is what a brief shows for the measurement.
+			return fmt.Errorf("query %q: no description", id)
 		}
 	}
 	return nil

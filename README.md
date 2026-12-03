@@ -208,6 +208,15 @@ catalogue and the configuration only; nothing from an alert enters a query. A
 catalogue query must not turn absence into zero (no `or vector(0)`): a metric
 without a value must show as missing.
 
+Knowledge text that a brief prints is checked when the knowledge is loaded,
+so a brief never fails on it during an incident. A catalogue `description`, a
+playbook's `impact.statement`, its `hypothesis` and every
+`conditions[].otherwise.hypothesis` may hold no standalone number (a brief
+prints numbers only from measurements; digits inside a word, as in `p95`, are
+fine), and no printed knowledge text (also IDs, units, the action's `id`,
+`type` and `target`, and `verify`) may contain a non-printable character. The
+error names the file and the field.
+
 A playbook applies when its `match` (`alert` and `service`) fits the incident.
 If several playbooks match, none is applied (outcome `NoProcedure`) and the
 event is counted. A playbook whose action target is not the configured

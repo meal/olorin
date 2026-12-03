@@ -125,6 +125,11 @@ queries:
   `deployment.unavailableReplicas`.
 - The operator requires `source` on every entry, `expr` for Prometheus and
   `read` for Kubernetes. The replay requires neither.
+- Knowledge text a brief prints is checked when the operator (or `olorin
+  brief`) loads the knowledge: descriptions, the impact statement and the
+  hypotheses may hold no standalone number (the renderer's own rule, with no
+  measurement to reference), and no printed knowledge string may hold a
+  non-printable character. The error names the file and the field.
 - `description`, `source` and the placeholders are all the Advisor will need
   to choose from the catalogue; nothing else is added for it now.
 

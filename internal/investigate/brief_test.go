@@ -239,29 +239,10 @@ func TestBriefWithoutInvestigation(t *testing.T) {
 // variant loads the test knowledge after changing its files.
 func variant(t *testing.T, change func(queries, playbook string) (string, string)) *Knowledge {
 	t.Helper()
-	dir := t.TempDir()
-	src := filepath.Join("testdata", "knowledge")
-	q, err := os.ReadFile(filepath.Join(src, "queries.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := os.ReadFile(filepath.Join(src, "playbooks", "test.worker-capacity.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	qs, ps := change(string(q), string(p))
-	if err := os.MkdirAll(filepath.Join(dir, "playbooks"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for path, text := range map[string]string{"queries.yaml": qs, "playbooks/test.worker-capacity.yaml": ps} {
-		if text == "" {
-			continue
-		}
-		if err := os.WriteFile(filepath.Join(dir, path), []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	k, err := LoadKnowledge(dir)
+	k, _, err := loadChanged(t, func(q, p string) (string, string, string) {
+		q, p = change(q, p)
+		return q, p, ""
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

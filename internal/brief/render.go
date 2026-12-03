@@ -15,6 +15,12 @@ import (
 // ("p95") are part of a name and do not match.
 var number = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
 
+// Numbers returns the standalone numbers in text. Validate allows one in
+// the impact, a fact label, a hypothesis or the next step's summary only when
+// it is the value of evidence the text references; knowledge text, which
+// references none, may hold none.
+func Numbers(text string) []string { return number.FindAllString(text, -1) }
+
 func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 // Validate checks that the brief says nothing it cannot back: every reference
@@ -40,7 +46,7 @@ func Validate(b Brief) error {
 				allowed[formatValue(e.Value)] = true
 			}
 		}
-		for _, tok := range number.FindAllString(text, -1) {
+		for _, tok := range Numbers(text) {
 			if !allowed[tok] {
 				return fmt.Errorf("%s contains the number %s, which is not a referenced measurement: %q", what, tok, text)
 			}

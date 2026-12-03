@@ -43,6 +43,7 @@ func TestCheckLive(t *testing.T) {
 		{"live-unknown-read", "deployment.podCount"},
 		{"live-bad-placeholder", "{{pod}}"},
 		{"live-both", "both"},
+		{"live-no-description", "description"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {

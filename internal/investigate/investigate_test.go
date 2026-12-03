@@ -1366,7 +1366,7 @@ func TestLoadKnowledge(t *testing.T) {
 		var cat, list strings.Builder
 		cat.WriteString("queries:\n")
 		for i := range 33 {
-			fmt.Fprintf(&cat, "  - id: q%02d\n    unit: s\n    aggregate: last\n    source: prometheus\n    expr: up\n", i)
+			fmt.Fprintf(&cat, "  - id: q%02d\n    unit: s\n    aggregate: last\n    description: Q\n    source: prometheus\n    expr: up\n", i)
 			fmt.Fprintf(&list, "  - q%02d\n", i)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "queries.yaml"), []byte(cat.String()), 0o600); err != nil {
