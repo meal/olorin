@@ -69,10 +69,16 @@ responses are in `testdata/prometheus/`.
 
 Consequences for the design: freshness is judged from the time of the last
 point; a result must be exactly one series; "empty" and "failed" are
-different states. One limit remains and is documented: where no staleness
+different states. Limits that remain and are documented: where no staleness
 marker was written (for example Prometheus itself was down and came back),
 Prometheus carries the last sample for up to its lookback (5 minutes by
-default), so a point can be that much older than its timestamp says.
+default), so a point can be that much older than its timestamp says. And
+freshness is judged on evaluation times: a query over a range
+(`rate(x[1m])`) or an aggregation over several series keeps producing points
+after one target dies, so a dead target can stay `available` for the range
+plus `maxAge`. An https Prometheus whose certificate is signed by a private
+CA is not supported yet (no CA bundle can be configured; it reads as
+`unreachable`).
 
 ## Approaches
 
@@ -320,9 +326,10 @@ A print column shows the decision kind.
 
 - Reads the Incident through the Kubernetes API and the knowledge directory
   from disk, and prints the brief with the existing renderer. The stored
-  decision is used as recorded and is not evaluated again; when the revisions
-  match it is cross-checked against the recorded evidence, and a record whose
-  decision does not follow from its evidence is refused.
+  decision is what is printed. When the playbook and catalogue revisions on
+  disk equal the recorded ones, the playbook is evaluated again on the
+  recorded evidence only to cross-check it: a record whose decision does not
+  follow from its evidence is refused.
 - Runs in the operator pod (`kubectl exec deploy/olorin -- /olorin brief
   <name>`), where namespace and knowledge path default to the operator's own,
   or on a workstation with `--kubeconfig`, `--namespace` and `--knowledge`.

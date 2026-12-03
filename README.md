@@ -372,7 +372,9 @@ In the operator pod the namespace and the knowledge path default to the
 operator's own (`$POD_NAMESPACE`, `$OLORIN_KNOWLEDGE`). The command reads the
 Incident (it needs `get` on `incidents`, which the operator's Role has) and the
 knowledge directory, and prints the same brief the replay prints, built from the
-stored evidence. The stored decision is used as recorded, not evaluated again.
+stored evidence. The stored decision is what is printed; when the playbook and
+catalogue on disk are the revisions the investigation used, the playbook is
+evaluated again on the stored evidence only to cross-check that decision.
 It exits non-zero, with one line, when the incident has no investigation yet or
 does not exist. Text that came with the alert (alert name, service,
 environment) is printed with control, line-separator and bidi characters
@@ -401,6 +403,14 @@ when it fired and when it resolved.
   above).
 - A long-firing incident that is first seen late is investigated over the last
   hour at most.
+- Freshness is judged on Prometheus's evaluation times, not on sample times.
+  With a range query such as `rate(x[1m])`, or an aggregation over several
+  series, a target that died keeps producing points for the length of the
+  range (or for as long as other series answer), so it can stay `available`
+  for the range plus `maxAge`.
+- An https Prometheus whose certificate is signed by a private CA is not
+  supported yet: no CA bundle can be configured, and the reads fail as
+  `unreachable`.
 
 ## Incidents
 

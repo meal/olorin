@@ -22,7 +22,8 @@ var ErrNoInvestigation = errors.New("incident has no investigation yet")
 const LiveExecutionNote = "Olorin does not execute it"
 
 // Brief rebuilds the brief from the stored record. The stored decision is
-// used as recorded and never evaluated again. When the playbook or the
+// what is printed; at equal revisions it is only cross-checked against the
+// stored evidence (checkDecision). When the playbook or the
 // catalogue on disk is not the one the record was made with, the brief says
 // so and shows the recorded measurements and decision kind, but no action
 // details and no verification list.
