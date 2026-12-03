@@ -1,6 +1,6 @@
 # Incident lifecycle (Stage 1) — design
 
-Date: 2026-11-30 · Status: proposed · Scope: RFC §12 row 3
+Date: 2026-11-30 · Status: approved · Scope: RFC §12 row 3
 
 ## Intent
 
@@ -261,8 +261,8 @@ No stubs: API behaviour is tested against a real API server (envtest).
 
 `make test` keeps running without cluster binaries; envtest suites skip with a
 clear message when the binaries are absent. `make test-envtest` downloads them
-and runs everything. A GitHub Actions workflow runs lint, both test targets,
-`helm lint` and `make replay`.
+and runs everything. A CI workflow is deferred until the repository has a
+remote: a workflow that has never run would be unverified.
 
 ## Calls made by the author, not yet confirmed by the user
 
@@ -274,7 +274,7 @@ and runs everything. A GitHub Actions workflow runs lint, both test targets,
   this stage.
 - Invalid alert entries are skipped, not answered with 4xx.
 - CRD shipped in the chart's `crds/` directory.
-- kind smoke test and CI workflow are in this stage.
+- kind smoke test is in this stage; the CI workflow is deferred.
 - No automatic resolution of stale firing incidents.
 
 ## Left to the builder
