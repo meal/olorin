@@ -22,18 +22,32 @@ import (
 )
 
 const (
-	// listLimit is the page size of the event list; only the first page is read.
+	// listLimit is the page size of the event list; maxPages bounds how many
+	// pages Timeline follows (2,000 events).
 	listLimit = 200
+	maxPages  = 10
 	// MaxEvents is the most events Timeline returns.
 	MaxEvents = 10
 	// MaxMessage is the longest event message, in bytes.
 	MaxMessage = 256
+	// Caps, in bytes, on the other event fields copied into evidence.
+	maxType   = 32
+	maxReason = 128
+	maxObject = 320
 )
+
+// ErrTruncated is returned by Timeline together with the events found when
+// the namespace holds more events than Timeline is willing to page through.
+var ErrTruncated = errors.New("event list truncated: more events than the page cap allows")
 
 // Source reads the Deployment of a target and events about it.
 type Source struct {
 	Reader client.Reader    // uncached: straight from the API server
 	Now    func() time.Time // nil: time.Now
+
+	// pageLimit and pages override listLimit and maxPages in tests.
+	pageLimit int64
+	pages     int
 }
 
 var _ evidence.LiveSource = (*Source)(nil)
@@ -111,34 +125,63 @@ type Event struct {
 }
 
 // Timeline returns at most 10 events about the target Deployment, or about
-// ReplicaSets and Pods named "<deployment>-…", whose time lies in w, oldest
-// first. Messages have control characters replaced by spaces, invalid UTF-8
-// removed, and are cut to 256 bytes on a rune boundary.
+// ReplicaSets and Pods named "<deployment>-…", whose time lies in w (bounds
+// included), oldest first. Text fields have every non-printable rune replaced
+// by a space and invalid UTF-8 removed, and are cut to a byte cap (type 32,
+// reason 128, object 320, message 256) on a rune boundary.
+//
+// Events are listed 200 at a time and at most 10 pages (2,000 events) are
+// followed. If more remain, the events found so far are returned together
+// with ErrTruncated (test with errors.Is). Any other failure returns no events.
 func (s *Source) Timeline(ctx context.Context, t evidence.Target, w evidence.Window) ([]Event, error) {
-	var list corev1.EventList
-	if err := s.Reader.List(ctx, &list, client.InNamespace(t.Namespace), client.Limit(listLimit)); err != nil {
-		return nil, err
+	limit, pages := s.pageLimit, s.pages
+	if limit <= 0 {
+		limit = listLimit
+	}
+	if pages <= 0 {
+		pages = maxPages
 	}
 	var out []Event
-	for i := range list.Items {
-		e := &list.Items[i]
-		if !about(e.InvolvedObject, t.Deployment) {
-			continue
+	var token string
+	truncated := false
+	for page := 1; ; page++ {
+		var list corev1.EventList
+		opts := []client.ListOption{client.InNamespace(t.Namespace), client.Limit(limit), client.Continue(token)}
+		if err := s.Reader.List(ctx, &list, opts...); err != nil {
+			return nil, err
 		}
-		at := eventTime(e)
-		if at.IsZero() || at.Before(w.Start) || at.After(w.End) {
-			continue
+		for i := range list.Items {
+			e := &list.Items[i]
+			if !about(e.InvolvedObject, t.Deployment) {
+				continue
+			}
+			at := eventTime(e)
+			if at.IsZero() || at.Before(w.Start) || at.After(w.End) {
+				continue
+			}
+			out = append(out, Event{
+				Time:    at,
+				Type:    clean(e.Type, maxType),
+				Object:  clean(e.InvolvedObject.Kind+"/"+e.InvolvedObject.Name, maxObject),
+				Reason:  clean(e.Reason, maxReason),
+				Message: clean(e.Message, MaxMessage),
+			})
 		}
-		out = append(out, Event{
-			Time:    at,
-			Type:    e.Type,
-			Object:  e.InvolvedObject.Kind + "/" + e.InvolvedObject.Name,
-			Reason:  e.Reason,
-			Message: cleanMessage(e.Message),
-		})
+		token = list.Continue
+		if token == "" {
+			break
+		}
+		if page == pages {
+			truncated = true
+			break
+		}
 	}
 	slices.SortStableFunc(out, func(a, b Event) int { return a.Time.Compare(b.Time) })
-	return out[max(0, len(out)-MaxEvents):], nil
+	out = out[max(0, len(out)-MaxEvents):]
+	if truncated {
+		return out, ErrTruncated
+	}
+	return out, nil
 }
 
 // about reports whether o is the Deployment, or a ReplicaSet or Pod it owns by name.
@@ -163,19 +206,20 @@ func eventTime(e *corev1.Event) time.Time {
 	return e.FirstTimestamp.Time
 }
 
-// cleanMessage removes invalid UTF-8, replaces control characters with
-// spaces and cuts the text to MaxMessage bytes on a rune boundary.
-func cleanMessage(m string) string {
+// clean removes invalid UTF-8, replaces every non-printable rune (control
+// characters, line separators, bidi overrides, zero-width format characters)
+// with a space and cuts the text to max bytes on a rune boundary.
+func clean(m string, max int) string {
 	m = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
+		if unicode.IsPrint(r) {
+			return r
 		}
-		return r
+		return ' '
 	}, strings.ToValidUTF8(m, ""))
-	if len(m) <= MaxMessage {
+	if len(m) <= max {
 		return m
 	}
-	cut := MaxMessage
+	cut := max
 	for cut > 0 && !utf8.RuneStart(m[cut]) {
 		cut--
 	}

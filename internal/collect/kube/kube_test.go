@@ -3,11 +3,13 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -368,8 +370,19 @@ func TestTimelineListFails(t *testing.T) {
 	}
 }
 
-func TestTimelineReadsOnlyTargetNamespace(t *testing.T) {
+func TestTimelineFollowsPages(t *testing.T) {
 	_, c, ns := setup(t)
+	// Events are listed in name order: the target's sort after 450 others.
+	for i := range 450 {
+		e := event(ns, fmt.Sprintf("a-%03d", i), "Pod", "other-1")
+		e.LastTimestamp = metav1.NewTime(t0.Add(-time.Minute))
+		createEvent(t, c, e)
+	}
+	for i, n := range []string{"z-1", "z-2", "z-3"} {
+		e := event(ns, n, "Deployment", "demo-worker")
+		e.LastTimestamp = metav1.NewTime(t0.Add(-time.Duration(3-i) * time.Second))
+		createEvent(t, c, e)
+	}
 	var mu sync.Mutex
 	var lists []client.ListOptions
 	r := interceptor.NewClient(c, interceptor.Funcs{
@@ -385,10 +398,83 @@ func TestTimelineReadsOnlyTargetNamespace(t *testing.T) {
 			return cl.List(ctx, l, opts...)
 		},
 	})
-	if _, err := source(r).Timeline(t.Context(), target(ns), win); err != nil {
+	got, err := source(r).Timeline(t.Context(), target(ns), win)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(lists) != 1 || lists[0].Namespace != ns || lists[0].Limit != 200 {
-		t.Fatalf("lists = %+v, want one list in %q with limit 200", lists, ns)
+	if len(got) != 3 || got[0].Reason != "Reasonz-1" || got[2].Reason != "Reasonz-3" {
+		t.Fatalf("got %+v, want the three target events", got)
+	}
+	if len(lists) != 3 {
+		t.Fatalf("%d list calls, want 3", len(lists))
+	}
+	for _, o := range lists {
+		if o.Namespace != ns || o.Limit != 200 {
+			t.Fatalf("list %+v, want namespace %q and limit 200", o, ns)
+		}
+	}
+}
+
+func TestTimelinePageCap(t *testing.T) {
+	_, c, ns := setup(t)
+	for i := range 10 {
+		e := event(ns, fmt.Sprintf("e%02d", i), "Deployment", "demo-worker")
+		e.LastTimestamp = metav1.NewTime(t0.Add(-time.Duration(30-i) * time.Second))
+		createEvent(t, c, e)
+	}
+	s := source(c)
+	s.pageLimit, s.pages = 2, 3
+	got, err := s.Timeline(t.Context(), target(ns), win)
+	if !errors.Is(err, ErrTruncated) {
+		t.Fatalf("err = %v, want ErrTruncated", err)
+	}
+	if len(got) != 6 || got[0].Reason != "Reasone00" || got[5].Reason != "Reasone05" {
+		t.Fatalf("got %d events %+v, want the 6 of the first three pages", len(got), got)
+	}
+	// Exactly as many pages as the cap allows is not truncation.
+	s.pages = 5
+	if got, err = s.Timeline(t.Context(), target(ns), win); err != nil || len(got) != 10 {
+		t.Fatalf("got %d events, %v; want 10, nil", len(got), err)
+	}
+}
+
+func TestTimelineCleansEveryField(t *testing.T) {
+	_, c, ns := setup(t)
+	e := event(ns, "dirty", "Pod", "demo-worker-1")
+	e.Type = "Warn\ning" + strings.Repeat("t", 100)
+	e.Reason = "Bad\u202eReason\n" + strings.Repeat("r", 300)
+	e.InvolvedObject.Kind = "Pod"
+	e.InvolvedObject.Name = "demo-worker-\u200b\n" + strings.Repeat("n", 400)
+	e.LastTimestamp = metav1.NewTime(t0.Add(-time.Minute))
+	createEvent(t, c, e)
+	got, err := source(c).Timeline(t.Context(), target(ns), win)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	ev := got[0]
+	for _, f := range []struct {
+		name, v string
+		max     int
+	}{{"type", ev.Type, 32}, {"reason", ev.Reason, 128}, {"object", ev.Object, 320}} {
+		if len(f.v) > f.max || !utf8.ValidString(f.v) || strings.ContainsFunc(f.v, func(r rune) bool { return !unicode.IsPrint(r) }) {
+			t.Errorf("%s not cleaned: %q", f.name, f.v)
+		}
+	}
+	if !strings.HasPrefix(ev.Type, "Warn ing") || !strings.HasPrefix(ev.Reason, "Bad Reason ") ||
+		!strings.HasPrefix(ev.Object, "Pod/demo-worker-  ") {
+		t.Errorf("unexpected cleaning: %q %q %q", ev.Type, ev.Reason, ev.Object)
+	}
+}
+
+func TestTimelineBoundsInclusive(t *testing.T) {
+	_, c, ns := setup(t)
+	for n, at := range map[string]time.Time{"start": win.Start, "end": win.End} {
+		e := event(ns, n, "Deployment", "demo-worker")
+		e.LastTimestamp = metav1.NewTime(at)
+		createEvent(t, c, e)
+	}
+	got, err := source(c).Timeline(t.Context(), target(ns), win)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v, %v; want both edge events", got, err)
 	}
 }
