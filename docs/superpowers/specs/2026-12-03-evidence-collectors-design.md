@@ -210,6 +210,10 @@ never delay lifecycle status.
 - At most 4 investigations run at once; each has a 30 s deadline. Queries of
   one investigation run one after another. When the deadline passes, queries
   not yet answered are recorded as `error` / `timeout`.
+  Each query gets at most 5 s, taken from what is left of the run's deadline.
+  Once a source answers `unreachable` or `timeout`, its remaining queries in
+  that run are recorded with the same class without being sent, so one dead
+  source cannot use up the deadline of the others.
 - Result is written once, at the end, as a patch that touches only
   `status.investigation`. The lifecycle controller keeps writing the rest of
   the status with its existing conflict handling. Neither may erase the

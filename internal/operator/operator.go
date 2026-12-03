@@ -1,5 +1,6 @@
-// Package operator wires the webhook receiver and the Incident controller into
-// one controller-runtime manager.
+// Package operator wires the webhook receiver, the Incident controller and,
+// with knowledge, the investigation controller into one controller-runtime
+// manager.
 package operator
 
 import (
@@ -25,8 +26,12 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/collect/prom"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/controller"
+	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/receiver"
 )
 
@@ -43,11 +48,13 @@ type Options struct {
 	HealthAddr  string       // default ":8082"; "" disables
 	LeaderElect bool
 	Now         func() time.Time // nil → time.Now
+	// Knowledge enables the investigation controller; nil → no investigations.
+	Knowledge *investigate.Knowledge
 
-	// Registerer receives the receiver's metrics; nil → controller-runtime's
-	// registry, which the metrics endpoint serves. A process that builds
-	// several managers (tests) passes a registry of its own, because the same
-	// metric names cannot be registered twice.
+	// Registerer receives the receiver's and the investigation controller's
+	// metrics; nil → controller-runtime's registry, which the metrics endpoint
+	// serves. A process that builds several managers (tests) passes a registry
+	// of its own, because the same metric names cannot be registered twice.
 	Registerer prometheus.Registerer
 	// SkipNameValidation lets several managers in one process register the
 	// controller under the same name. For tests only.
@@ -103,6 +110,12 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 		return nil, fmt.Errorf("set up controller: %w", err)
 	}
 
+	if opts.Knowledge != nil {
+		if err := setupInvestigation(mgr, opts); err != nil {
+			return nil, fmt.Errorf("set up investigation controller: %w", err)
+		}
+	}
+
 	// The receiver writes with a client that reads from the API server, never
 	// from the cache: its limit count and merge must see its own writes.
 	direct, err := client.New(restCfg, client.Options{Scheme: scheme})
@@ -124,6 +137,29 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 		}
 	}
 	return mgr, nil
+}
+
+// setupInvestigation adds the investigation controller. Its Kubernetes reads
+// reach namespaces outside the manager's cache, so they use the API reader.
+func setupInvestigation(mgr ctrl.Manager, opts Options) error {
+	kubeSource := &kube.Source{Reader: mgr.GetAPIReader(), Now: opts.Now}
+	var promSource evidence.LiveSource = evidence.DisabledSource{Name: evidence.SourcePrometheus}
+	if p := opts.Config.Prometheus; p != nil {
+		promSource = &prom.Source{URL: p.URL, TokenFile: p.TokenFile}
+	}
+	r := &investigate.Reconciler{
+		Client:    mgr.GetClient(),
+		Config:    opts.Config,
+		Knowledge: opts.Knowledge,
+		Sources: map[string]evidence.LiveSource{
+			evidence.SourcePrometheus: promSource,
+			evidence.SourceKubernetes: kubeSource,
+		},
+		Timeline: kubeSource.Timeline,
+		Now:      opts.Now,
+		Metrics:  investigate.NewMetrics(opts.Registerer),
+	}
+	return r.SetupWithManager(mgr)
 }
 
 // webhookServer serves the receiver. It runs on every replica, not only the

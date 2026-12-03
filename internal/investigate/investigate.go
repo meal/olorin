@@ -1,0 +1,310 @@
+package investigate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/playbook"
+)
+
+const (
+	// maxConcurrent is how many investigations run at once.
+	maxConcurrent = 4
+	// defaultDeadline bounds one investigation, queries and event list included.
+	defaultDeadline = 30 * time.Second
+	// defaultQueryTimeout bounds one query.
+	defaultQueryTimeout = 5 * time.Second
+	// lookBack is how long before the alert started the window opens.
+	lookBack = 15 * time.Minute
+	// maxWindow is the longest window read.
+	maxWindow = time.Hour
+)
+
+// Reconciler investigates each firing Incident once and patches the result
+// into status.investigation, touching no other status field.
+type Reconciler struct {
+	Client    client.Client
+	Config    *config.Config
+	Knowledge *Knowledge
+	// Sources answer catalogue queries, keyed by evidence.SourcePrometheus and
+	// evidence.SourceKubernetes. A source without an entry is disabled.
+	Sources map[string]evidence.LiveSource
+	// Timeline lists events about the target; nil leaves the timeline empty.
+	Timeline func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error)
+	Now      func() time.Time
+	Deadline time.Duration // 0 → 30s
+	Metrics  *Metrics      // nil → unregistered metrics
+
+	// reader reads around the cache, which may not show this controller's
+	// own latest write yet.
+	reader client.Reader
+	// queryTimeout bounds one query within the run deadline; 0 → 5s.
+	queryTimeout time.Duration
+}
+
+// SetupWithManager runs the controller on Incident creates (a restart replays
+// one for every stored Incident) and spec changes. Status writes, its own
+// included, do not trigger it.
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Config == nil || r.Knowledge == nil {
+		return errors.New("investigation controller needs configuration and knowledge")
+	}
+	if r.Now == nil {
+		r.Now = time.Now
+	}
+	if r.Metrics == nil {
+		r.Metrics = NewMetrics(prometheus.NewRegistry())
+	}
+	r.reader = mgr.GetAPIReader()
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("investigation").
+		For(&v1alpha1.Incident{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
+		Complete(r)
+}
+
+// pending reports whether inc still needs its investigation. An absent
+// Superseded condition counts as not superseded.
+func pending(inc *v1alpha1.Incident) bool {
+	return inc.Spec.State == v1alpha1.StateFiring &&
+		inc.Status.Investigation == nil &&
+		!meta.IsStatusConditionTrue(inc.Status.Conditions, v1alpha1.ConditionSuperseded)
+}
+
+// Reconcile investigates one Incident if it is pending. The result is written
+// once, at the end; if the write fails the whole run is retried with backoff,
+// which is safe because reads have no side effects.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var inc v1alpha1.Incident
+	if err := r.Client.Get(ctx, req.NamespacedName, &inc); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !pending(&inc) {
+		return ctrl.Result{}, nil
+	}
+	// A spec change during a run queues another reconcile that may read the
+	// cache before it shows the result just written; confirm on the server.
+	if r.reader != nil {
+		var fresh v1alpha1.Incident
+		if err := r.reader.Get(ctx, req.NamespacedName, &fresh); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !pending(&fresh) {
+			return ctrl.Result{}, nil
+		}
+		inc = fresh
+	}
+
+	began := time.Now()
+	inv, n := r.investigate(ctx, &inc)
+	base := inc.DeepCopy()
+	inc.Status.Investigation = inv
+	if err := r.Client.Status().Patch(ctx, &inc, client.MergeFrom(base)); err != nil {
+		if err := client.IgnoreNotFound(err); err != nil {
+			return ctrl.Result{}, fmt.Errorf("write investigation: %w", err)
+		}
+		return ctrl.Result{}, nil
+	}
+	r.Metrics.written(inv, n, time.Since(began))
+	ctrl.LoggerFrom(ctx).Info("investigation written", "outcome", inv.Outcome)
+	return ctrl.Result{}, nil
+}
+
+// investigate builds the investigation of inc. Nothing it reads is written.
+func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*v1alpha1.Investigation, notes) {
+	log := ctrl.LoggerFrom(ctx)
+	var n notes
+	started := r.Now()
+	deadline := r.Deadline
+	if deadline <= 0 {
+		deadline = defaultDeadline
+	}
+	ctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+
+	inv := &v1alpha1.Investigation{StartedAt: metav1.NewTime(started)}
+	finish := func(o v1alpha1.InvestigationOutcome) (*v1alpha1.Investigation, notes) {
+		inv.Outcome, inv.CompletedAt = o, metav1.NewTime(r.Now())
+		return inv, n
+	}
+
+	svc, ok := r.service(inc)
+	if !ok {
+		return finish(v1alpha1.OutcomeNoTarget)
+	}
+	target := evidence.Target{Namespace: svc.Namespace, Service: svc.Name, Deployment: svc.Deployment}
+	inv.Target = &v1alpha1.InvestigationTarget{Namespace: target.Namespace, Deployment: target.Deployment}
+
+	pb, err := playbook.Match(r.Knowledge.Playbooks, inc.Spec.AlertName, inc.Spec.Service)
+	if err != nil {
+		// Which procedure applies must never depend on file order: none does.
+		log.Error(err, "several playbooks match; none is applied")
+		return finish(v1alpha1.OutcomeNoProcedure)
+	}
+	if pb == nil {
+		return finish(v1alpha1.OutcomeNoProcedure)
+	}
+	// Evidence is never collected from one workload to justify a change to another.
+	if want := target.Namespace + "/" + target.Deployment; pb.Action.Target != want {
+		log.Info("playbook not applied: its action target is not the service's configured target",
+			"playbook", pb.ID, "actionTarget", pb.Action.Target, "configuredTarget", want)
+		n.mismatch = true
+		return finish(v1alpha1.OutcomeNoProcedure)
+	}
+
+	w := Window(inc.Spec.StartsAt.Time, started)
+	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
+	inv.Playbook = &v1alpha1.PlaybookRef{ID: pb.ID, Version: int32(pb.Version), Revision: pb.Revision}
+	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
+
+	evs := make([]evidence.Evidence, 0, len(pb.Evidence))
+	outcome := v1alpha1.OutcomeComplete
+	down := map[string]string{} // source → class of the failure that took it out of this run
+	for i, id := range pb.Evidence {
+		q, _ := r.Knowledge.Catalog.Query(id) // playbook.Load checked every ID
+		ev := r.collect(ctx, q, target, w, down)
+		ev.ID = "E" + strconv.Itoa(i+1)
+		if ev.State != evidence.StateAvailable {
+			outcome = v1alpha1.OutcomePartial
+		}
+		evs = append(evs, ev)
+		inv.Evidence = append(inv.Evidence, record(ev))
+	}
+	d := decisionRecord(playbook.Evaluate(pb, evs))
+	inv.Decision = &d
+	inv.Timeline, n.eventsFailed, n.eventsTruncated = r.timeline(ctx, target, w)
+	if n.eventsFailed {
+		log.Info("event list failed; the timeline is left empty")
+	}
+	return finish(outcome)
+}
+
+// service returns the configured target of the incident's service.
+func (r *Reconciler) service(inc *v1alpha1.Incident) (config.Service, bool) {
+	src, ok := r.Config.Source(inc.Spec.Source)
+	if !ok {
+		return config.Service{}, false
+	}
+	return src.Service(inc.Spec.Service)
+}
+
+// collect answers one query. A query not started before the deadline is not
+// sent and is recorded as a timeout. Once a source is unreachable or times
+// out, down holds its class and its remaining queries in this run are
+// recorded with that class without being sent.
+func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
+	unsent := func(class string) evidence.Evidence {
+		return evidence.Evidence{
+			Source: q.Source, QueryID: q.ID, Unit: q.Unit, Start: w.Start, End: w.End,
+			State: evidence.StateError, ErrorClass: class,
+		}
+	}
+	// ctx.Err() turns non-nil only once the deadline's timer has fired; the
+	// clock decides first.
+	if dl, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(dl)) {
+		return unsent(evidence.ClassTimeout)
+	}
+	if class, ok := down[q.Source]; ok {
+		return unsent(class)
+	}
+	src, ok := r.Sources[q.Source]
+	if !ok || src == nil {
+		src = evidence.DisabledSource{Name: q.Source}
+	}
+	timeout := r.queryTimeout
+	if timeout <= 0 {
+		timeout = defaultQueryTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ev := src.Collect(ctx, q, t, w)
+	ev.Source, ev.QueryID = q.Source, q.ID
+	if ev.State == evidence.StateError && (ev.ErrorClass == evidence.ClassUnreachable || ev.ErrorClass == evidence.ClassTimeout) {
+		down[q.Source] = ev.ErrorClass
+	}
+	return ev
+}
+
+// timeline lists the events about the target. A truncated list is stored as
+// found; any other failure leaves the timeline empty.
+func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence.Window) (out []v1alpha1.TimelineEvent, failed, truncated bool) {
+	if r.Timeline == nil {
+		return nil, false, false
+	}
+	events, err := r.Timeline(ctx, t, w)
+	switch {
+	case errors.Is(err, kube.ErrTruncated):
+		truncated = true
+	case err != nil:
+		return nil, true, false
+	}
+	events = events[max(0, len(events)-v1alpha1.MaxTimelineEvents):]
+	for _, e := range events {
+		out = append(out, v1alpha1.TimelineEvent{
+			Time: metav1.NewTime(e.Time), Type: e.Type, Object: e.Object, Reason: e.Reason, Message: e.Message,
+		})
+	}
+	return out, false, truncated
+}
+
+// record is the stored form of one measurement. Value and ObservedAt are set
+// only for available evidence; the error class only for an error.
+func record(e evidence.Evidence) v1alpha1.EvidenceRecord {
+	rec := v1alpha1.EvidenceRecord{ID: e.ID, QueryID: e.QueryID, Source: e.Source, State: string(e.State), Unit: e.Unit}
+	switch e.State {
+	case evidence.StateAvailable:
+		rec.Value = strconv.FormatFloat(e.Value, 'g', -1, 64)
+		if !e.ObservedAt.IsZero() {
+			at := metav1.NewTime(e.ObservedAt)
+			rec.ObservedAt = &at
+		}
+	case evidence.StateError:
+		rec.ErrorClass = e.ErrorClass
+	}
+	return rec
+}
+
+// decisionRecord is the stored form of a decision; the hypothesis is cut to
+// v1alpha1.MaxHypothesis characters.
+func decisionRecord(d playbook.Decision) v1alpha1.DecisionRecord {
+	rec := v1alpha1.DecisionRecord{
+		Kind: string(d.Kind), ActionID: d.ActionID, QueryID: d.QueryID,
+		Hypothesis: d.Hypothesis, Missing: d.Missing,
+	}
+	if runes := []rune(rec.Hypothesis); len(runes) > v1alpha1.MaxHypothesis {
+		rec.Hypothesis = string(runes[:v1alpha1.MaxHypothesis])
+	}
+	if d.FailedCondition != nil {
+		rec.FailedCondition = d.FailedCondition.Evidence
+	}
+	return rec
+}
+
+// Window is the time range an investigation reads: from 15 minutes before the
+// alert started, but no more than an hour back, to now.
+func Window(startsAt, now time.Time) evidence.Window {
+	start := startsAt.Add(-lookBack)
+	if earliest := now.Add(-maxWindow); start.Before(earliest) {
+		start = earliest
+	}
+	if start.After(now) {
+		start = now
+	}
+	return evidence.Window{Start: start, End: now}
+}

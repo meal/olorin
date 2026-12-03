@@ -2,6 +2,7 @@ package v1alpha1_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -269,5 +270,116 @@ func TestFreeTextFieldsAreBounded(t *testing.T) {
 			inc.Spec.Labels[fmt.Sprintf("k%02d", i)] = "v"
 		}
 		requireInvalid(t, c.Create(ctx, inc))
+	})
+}
+
+// fullInvestigation is an investigation with every field set.
+func fullInvestigation() *v1alpha1.Investigation {
+	at := func(m int) metav1.Time { return metav1.NewTime(time.Date(2026, 12, 3, 10, m, 0, 0, time.UTC)) }
+	observed := at(9)
+	return &v1alpha1.Investigation{
+		Outcome:         v1alpha1.OutcomePartial,
+		StartedAt:       at(10),
+		CompletedAt:     at(11),
+		Window:          &v1alpha1.TimeWindow{Start: at(0), End: at(10)},
+		Target:          &v1alpha1.InvestigationTarget{Namespace: "staging-demo", Deployment: "demo-worker"},
+		Playbook:        &v1alpha1.PlaybookRef{ID: "test.worker-capacity", Version: 1, Revision: "sha256:0123456789ab"},
+		CatalogRevision: "sha256:ba9876543210",
+		Evidence: []v1alpha1.EvidenceRecord{
+			{ID: "E1", QueryID: "queue.oldest_message_age", Source: "prometheus", State: "available", Value: "0.97", Unit: "s", ObservedAt: &observed},
+			{ID: "E2", QueryID: "worker.ready_replicas", Source: "kubernetes", State: "error", Unit: "replicas", ErrorClass: "timeout"},
+		},
+		Decision: &v1alpha1.DecisionRecord{
+			Kind: "query", QueryID: "worker.ready_replicas", Hypothesis: "Not enough evidence.",
+			Missing: []string{"E2"}, FailedCondition: "worker.ready_replicas",
+		},
+		Timeline: []v1alpha1.TimelineEvent{
+			{Time: at(5), Type: "Normal", Object: "Deployment/demo-worker", Reason: "ScalingReplicaSet", Message: "Scaled up"},
+		},
+	}
+}
+
+func TestInvestigationRoundTrip(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	inc := newIncident(ns, "inc-investigation")
+	mustNoError(t, c.Create(ctx, inc))
+	want := fullInvestigation()
+	inc.Status.Investigation = want
+	mustNoError(t, c.Status().Update(ctx, inc))
+
+	var got v1alpha1.Incident
+	mustNoError(t, c.Get(ctx, client.ObjectKeyFromObject(inc), &got))
+	// Compare the encoded form: decoded times are in the local zone.
+	gotJSON, err := json.Marshal(got.Status.Investigation)
+	mustNoError(t, err)
+	wantJSON, err := json.Marshal(want)
+	mustNoError(t, err)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("investigation:\n got %s\nwant %s", gotJSON, wantJSON)
+	}
+}
+
+func TestInvestigationIsBounded(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	cases := []struct {
+		name   string
+		mutate func(*v1alpha1.Investigation)
+	}{
+		{"33 evidence records", func(inv *v1alpha1.Investigation) {
+			inv.Evidence = nil
+			for i := 1; i <= 33; i++ {
+				inv.Evidence = append(inv.Evidence, v1alpha1.EvidenceRecord{
+					ID: fmt.Sprintf("E%d", i), QueryID: "q", Source: "prometheus", State: "missing", Unit: "s",
+				})
+			}
+		}},
+		{"11 timeline events", func(inv *v1alpha1.Investigation) {
+			for len(inv.Timeline) < 11 {
+				inv.Timeline = append(inv.Timeline, inv.Timeline[0])
+			}
+		}},
+		{"257-character message", func(inv *v1alpha1.Investigation) {
+			inv.Timeline[0].Message = strings.Repeat("é", 257)
+		}},
+		{"513-character hypothesis", func(inv *v1alpha1.Investigation) {
+			inv.Decision.Hypothesis = strings.Repeat("é", 513)
+		}},
+		{"unknown outcome", func(inv *v1alpha1.Investigation) { inv.Outcome = "Done" }},
+		{"unknown state", func(inv *v1alpha1.Investigation) { inv.Evidence[0].State = "stale" }},
+		{"unknown kind", func(inv *v1alpha1.Investigation) { inv.Decision.Kind = "scale" }},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inc := newIncident(ns, "inc-bounded-"+string(rune('a'+i)))
+			mustNoError(t, c.Create(ctx, inc))
+			inc.Status.Investigation = fullInvestigation()
+			tc.mutate(inc.Status.Investigation)
+			requireInvalid(t, c.Status().Update(ctx, inc))
+		})
+	}
+
+	t.Run("at the limits is accepted", func(t *testing.T) {
+		inc := newIncident(ns, "inc-bounded-limits")
+		mustNoError(t, c.Create(ctx, inc))
+		inv := fullInvestigation()
+		inv.Evidence = nil
+		for i := 1; i <= 32; i++ {
+			inv.Evidence = append(inv.Evidence, v1alpha1.EvidenceRecord{
+				ID: fmt.Sprintf("E%d", i), QueryID: "q", Source: "prometheus", State: "missing", Unit: "s",
+			})
+		}
+		for len(inv.Timeline) < 10 {
+			inv.Timeline = append(inv.Timeline, inv.Timeline[0])
+		}
+		inv.Timeline[0].Message = strings.Repeat("é", 256)
+		inv.Decision.Hypothesis = strings.Repeat("é", 512)
+		inc.Status.Investigation = inv
+		mustNoError(t, c.Status().Update(ctx, inc))
 	})
 }

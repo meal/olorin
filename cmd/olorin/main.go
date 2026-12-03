@@ -13,6 +13,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/operator"
 )
 
@@ -28,6 +29,8 @@ flags of controller:
   --metrics-addr <addr>  metrics listen address, "0" disables (default :8081)
   --health-addr <addr>   health probe listen address, "" disables (default :8082)
   --leader-elect         elect one active controller among replicas
+  --knowledge <dir>      query catalogue and playbooks; enables investigations
+                         (default $OLORIN_KNOWLEDGE; empty: no investigations)
 `
 
 func main() {
@@ -51,6 +54,7 @@ func run(args []string, stderr io.Writer) int {
 		metricsAddr = fs.String("metrics-addr", ":8081", "metrics listen address")
 		healthAddr  = fs.String("health-addr", ":8082", "health probe listen address")
 		leaderElect = fs.Bool("leader-elect", false, "elect one active controller")
+		knowledge   = fs.String("knowledge", os.Getenv("OLORIN_KNOWLEDGE"), "knowledge directory")
 	)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -60,14 +64,20 @@ func run(args []string, stderr io.Writer) int {
 		return 2
 	}
 
-	if err := runController(*configPath, *namespace, *webhookAddr, *metricsAddr, *healthAddr, *leaderElect); err != nil {
+	opts := operator.Options{
+		Namespace: *namespace, WebhookAddr: *webhookAddr, MetricsAddr: *metricsAddr, HealthAddr: *healthAddr,
+		LeaderElect: *leaderElect,
+	}
+	if err := runController(*configPath, *knowledge, opts); err != nil {
 		_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func runController(configPath, namespace, webhookAddr, metricsAddr, healthAddr string, leaderElect bool) error {
+// runController loads the configuration and the knowledge, then runs the
+// manager described by opts until a signal stops it.
+func runController(configPath, knowledgeDir string, opts operator.Options) error {
 	if configPath == "" {
 		return errors.New("--config is required")
 	}
@@ -75,7 +85,13 @@ func runController(configPath, namespace, webhookAddr, metricsAddr, healthAddr s
 	if err != nil {
 		return err
 	}
-	if namespace == "" {
+	opts.Config = cfg
+	if knowledgeDir != "" {
+		if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {
+			return err
+		}
+	}
+	if opts.Namespace == "" {
 		return errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
 	}
 
@@ -84,11 +100,7 @@ func runController(configPath, namespace, webhookAddr, metricsAddr, healthAddr s
 	if err != nil {
 		return fmt.Errorf("load Kubernetes client configuration: %w", err)
 	}
-	mgr, err := operator.New(restCfg, operator.Options{
-		Namespace: namespace, Config: cfg,
-		WebhookAddr: webhookAddr, MetricsAddr: metricsAddr, HealthAddr: healthAddr,
-		LeaderElect: leaderElect,
-	})
+	mgr, err := operator.New(restCfg, opts)
 	if err != nil {
 		return err
 	}
