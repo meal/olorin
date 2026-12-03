@@ -24,7 +24,7 @@
 - All fixtures synthetic. Nothing from `kubernetes-incident-operator-rfc.md` (names, hardware, pilot) appears in any tracked file.
 - Repository text in English.
 - `metav1.Time` serialises to whole seconds: tests that expect a timestamp to advance step the injected clock by at least one second.
-- Limits: request body 1 MiB, 200 alerts per request, 5 conflict retries per alert.
+- Limits: request body 1 MiB (no per-request alert cap; the 200-alert cap was removed in the final-review fix wave), 5 conflict retries per alert.
 
 ## Review Focus
 
@@ -40,7 +40,7 @@ Each line has a test in the task named in brackets.
 
 - Object labels: `olorin.meal.github.io/source`, `olorin.meal.github.io/fingerprint`.
 - Condition types: `Resolved`, `Superseded`. Phases: `Firing`, `Resolved`, `Superseded`.
-- Skip reasons (metric label values): `missing_field`, `bad_starts_at`, `bad_status`, `unknown_service`, `bad_label_value`.
+- Skip reasons (metric label values): `missing_field`, `bad_starts_at`, `bad_status`, `unknown_service`, `bad_label_value` (fingerprint only), `malformed` (added in the fix wave).
 - Fixtures: `testdata/grafana/{firing,firing-repeat,resolved,refire,truncated-firing,truncated-resolved}.json` are unedited captures. Tests build other payloads from them in code and name them `constructed…`.
 - Test source configuration everywhere: name `grafana-staging`, cluster `demo`, environment `staging`, `serviceLabel: service`, `services: [demo-worker]`, `storedLabels: [alertname, service, shard]`, token `test-token`.
 
@@ -177,7 +177,7 @@ Each line has a test in the task named in brackets.
 - Consumes: Task 1 types and `testenv`; Task 2 `config`, `incident.Name/New/Merge`.
 - Produces:
   ```go
-  type Metrics struct{ /* counters: received, stored, skipped{reason}, dropped, truncated, writeFailures, limitRefusals */ }
+  type Metrics struct{ /* counters: received, stored, skipped{reason}, truncated, truncatedValues, writeFailures, limitRefusals (fix wave: dropped removed, truncatedValues added) */ }
   func NewMetrics(reg prometheus.Registerer) *Metrics
   type Receiver struct {
       Client    client.Client   // must not be cache-backed
@@ -187,11 +187,11 @@ Each line has a test in the task named in brackets.
       Metrics   *Metrics
   }
   func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request)
-  const (MaxBodyBytes = 1 << 20; MaxAlerts = 200; ConflictRetries = 5)
+  const (MaxBodyBytes = 1 << 20; ConflictRetries = 5) // fix wave: MaxAlerts removed
   ```
 - Route handled: `POST /v1/webhooks/grafana/{source}`. Status codes: 404 unknown source or path, 405 other methods, 401 bad or missing token, 413 body over limit, 400 malformed JSON, 500 any failed write or refused create, 200 otherwise.
 - The token file is read on every request (so a rotated Secret takes effect) and compared with `subtle.ConstantTimeCompare`.
-- Per alert: stored labels are the source's `storedLabels` keys present on the alert; `spec.service` is the value of `serviceLabel`; `spec.alertName` is the `alertname` label. Label values and the fingerprint must be valid Kubernetes label values, else reason `bad_label_value`.
+- Per alert: stored labels are the source's `storedLabels` keys present on the alert; `spec.service` is the value of `serviceLabel`; `spec.alertName` is the `alertname` label. The fingerprint must be a valid Kubernetes label value, else reason `bad_label_value`; the alert name and stored label values are free text, cut to at most 256 bytes on a UTF-8 boundary and counted (corrected in the fix wave).
 - Store: `Create`; on `AlreadyExists` → `Get`, `incident.Merge`, `Update` when changed; on conflict repeat up to `ConflictRetries`. Before creating a *firing* incident, list the namespace and count `spec.state == firing`; at `MaxOpenIncidents` refuse.
 
 - [ ] **Step 1: Write the failing tests**, all through `httptest` against `testenv.Start`, with a stepping clock:
@@ -204,8 +204,8 @@ Each line has a test in the task named in brackets.
   - `TestTruncatedPayload` (`truncated-firing`): 200; two objects; truncated counter is 1; no third object.
   - `TestConstructedMixedPayload`: one firing and one resolved alert in one body → one firing, one resolved object.
   - `TestConstructedSameEpisodeTwice`: firing then resolved entry for one episode in one body → one object, resolved. *(Review Focus 1)*
-  - `TestConstructedInvalidEntries`: table (missing fingerprint, missing `alertname`, zero `startsAt`, unparseable `startsAt`, status `pending`, service `other`, fingerprint `"not a label!"`, stored label value 64 characters long) each beside one valid alert → 200, only the valid one stored, the matching skip counter is 1. *(Review Focus 4)*
-  - `TestConstructedTooManyAlerts`: 201 valid alerts → 200, 200 objects, dropped counter 1.
+  - `TestConstructedInvalidEntries`: table (missing fingerprint, missing `alertname`, zero `startsAt`, unparseable `startsAt`, status `pending`, service `other`, fingerprint `"not a label!"`, fingerprint 64 characters long; fix wave: the former "stored label value 64 characters long" case is gone, stored values are free text) each beside one valid alert → 200, only the valid one stored, the matching skip counter is 1. *(Review Focus 4)*
+  - `TestConstructedManyAlertsAreAllStored` (was `TestConstructedTooManyAlerts`; fix wave): 201 valid alerts → 200, 201 objects; there is no alert cap.
   - `TestAuth`: wrong token, no header, `Basic` scheme, empty bearer → 401 and nothing stored.
   - `TestTokenFileProblems`: token file missing; token file empty → 401 for any bearer value, including an empty one. *(Review Focus 3)*
   - `TestTokenRotation`: rewrite the token file between two requests; old token then fails, new one succeeds.
