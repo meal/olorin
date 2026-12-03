@@ -1,0 +1,38 @@
+{{- /*
+The operator reads a service's Deployment and the events about it in the
+service's own namespace, and nothing else there. One Role and RoleBinding per
+distinct namespace of the configured services; no ClusterRole.
+*/ -}}
+{{- range $space := include "olorin.targetNamespaces" . | fromJsonArray }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "olorin.fullname" $ }}-target
+  namespace: {{ $space }}
+  labels:
+    {{- include "olorin.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "olorin.fullname" $ }}-target
+  namespace: {{ $space }}
+  labels:
+    {{- include "olorin.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "olorin.fullname" $ }}-target
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "olorin.fullname" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

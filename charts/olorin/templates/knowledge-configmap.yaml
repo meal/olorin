@@ -1,0 +1,16 @@
+{{- if include "olorin.knowledgeEnabled" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "olorin.fullname" . }}-knowledge
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+# Revisions are hashes of file bytes: every value is written as a JSON string
+# (a YAML double-quoted scalar) so that it reaches the file unchanged.
+data:
+  queries.yaml: {{ .Values.knowledge.queries | toJson }}
+  {{- range $name, $text := .Values.knowledge.playbooks }}
+  {{ printf "playbooks.%s" $name }}: {{ $text | toJson }}
+  {{- end }}
+{{- end }}

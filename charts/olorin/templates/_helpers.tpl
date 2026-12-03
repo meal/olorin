@@ -18,3 +18,30 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{/*
+"true" when knowledge is set, else empty. Playbooks without a catalogue are an
+error, so a half-set value never installs.
+*/}}
+{{- define "olorin.knowledgeEnabled" -}}
+{{- if and .Values.knowledge.playbooks (not .Values.knowledge.queries) -}}
+{{- fail "knowledge.playbooks is set but knowledge.queries is empty: set knowledge.queries to the text of queries.yaml" -}}
+{{- end -}}
+{{- if .Values.knowledge.queries -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+The distinct namespaces of the configured services, sorted, as a JSON array.
+*/}}
+{{- define "olorin.targetNamespaces" -}}
+{{- $spaces := list -}}
+{{- range $i, $src := .Values.config.sources -}}
+{{- range $j, $svc := $src.services -}}
+{{- if not (kindIs "map" $svc) -}}
+{{- fail (printf "config.sources[%d].services[%d] must be an object with name and namespace" $i $j) -}}
+{{- end -}}
+{{- $spaces = append $spaces (required (printf "config.sources[%d].services[%d].namespace is required" $i $j) $svc.namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- $spaces | uniq | sortAlpha | toJson -}}
+{{- end -}}

@@ -7,12 +7,18 @@ number in a brief points to the evidence it came from.
 
 ## Status
 
-**Stage 1: incident lifecycle.** Olorin now runs in a cluster as an operator.
-It receives Grafana webhooks and keeps one `Incident` object per alert episode,
-with a phase that follows the alert from firing to resolved. It still builds no
-brief from live data, and nothing is ever executed: the briefs below come from
-the Stage 0 replay of recorded, fully synthetic incidents. Collectors, the
-Slack thread and the supervised staging action come in later stages.
+**Stage 2, operator side: live investigation.** Olorin runs in a cluster as an
+operator. It receives Grafana webhooks and keeps one `Incident` object per alert
+episode, with a phase that follows the alert from firing to resolved. Given a
+query catalogue and playbooks (the *knowledge*), it also investigates each
+firing incident once: it reads a fixed set of measurements from Prometheus and
+from the Kubernetes API, decides the next step with the playbook, and stores
+the result in `status.investigation`. `olorin brief <incident>` prints the brief
+of a stored investigation. Nothing is ever executed: a proposed change is only
+a line in a brief. The replay below still works from recorded, fully synthetic
+incidents. The demo application, an acceptance run with Prometheus inside kind,
+the Slack thread, the model that chooses reads and the supervised staging
+action come in later stages.
 
 ## Try the replay
 
@@ -36,9 +42,15 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   downloads the envtest API server binaries (kube-apiserver and etcd for
   Kubernetes 1.37.0) and the Go modules.
 - `make e2e` builds the image (`olorin:dev`), creates a throw-away kind
-  cluster, installs the chart, posts captured Grafana payloads, restarts the
-  pod and checks the Incidents. It needs Docker, `helm`, `kubectl`, `curl` and
-  `go`, and downloads kind (through `go run`) and a kind node image. It uses
+  cluster, installs the chart with the test knowledge and a one-replica
+  `demo-worker` Deployment in a namespace `staging-demo`, posts captured
+  Grafana payloads, restarts the pod and checks the Incidents. It also checks
+  the first incident's investigation (outcome `Partial`, because no Prometheus
+  is configured; ready replicas measured; no change proposed), runs
+  `olorin brief` in the operator pod and checks what the ServiceAccount may
+  read. It needs Docker, `helm`, `kubectl`, `curl` and
+  `go`, and downloads kind (through `go run`), a kind node image and the
+  `registry.k8s.io/pause` image. It uses
   its own cluster and its own temporary kubeconfig, never `~/.kube/config`,
   and deletes the cluster when it ends, also on failure; if that delete fails
   it prints a warning naming the cluster.
@@ -68,7 +80,9 @@ is the file name in the source's `tokenFile` (see `charts/olorin/values.yaml`,
 which also holds the source configuration: cluster, environment, the allowed
 services, each with its namespace, and the label keys to store; see
 [Configuration](#configuration)). The operator needs only namespaced
-permissions: a Role for `Incident`s, leases and events, and no ClusterRole.
+permissions: a Role for `Incident`s, leases and events in its own namespace,
+one small Role per service namespace (see [Investigations](#investigations)),
+and no ClusterRole.
 
 In Grafana, add a contact point of type **Webhook**:
 
@@ -80,7 +94,12 @@ In Grafana, add a contact point of type **Webhook**:
   incidents would stay `Firing` forever. Olorin logs and counts such
   deliveries but has nothing to attach them to.
 
-Inspect the result with `kubectl -n olorin-system get incidents`.
+Every namespace named in `config.sources[].services[].namespace` must exist
+before `helm install`: the chart creates a Role and a RoleBinding in each, and
+Helm does not create the namespace.
+
+Inspect the result with `kubectl -n olorin-system get incidents`. The
+`Decision` column shows the next step of a stored investigation.
 
 The CRD ships in the chart's `crds/` directory. Helm installs it on the first
 `helm install` but never upgrades or deletes it: after an upgrade that changes
@@ -131,8 +150,175 @@ Quotes, braces and whitespace are rejected. A service name appears once per
 source.
 
 `evidence.prometheus.url` must be an `http` or `https` URL with a host and no
-user info, query string or fragment. Without an `evidence` block no Prometheus
-address is configured.
+user info, query string or fragment. `tokenFile` is an optional bearer token;
+with the chart, put it under `/etc/olorin/tokens/` like the source tokens.
+Without an `evidence` block no Prometheus address is configured: every
+Prometheus query is then recorded as an error of class `source_disabled`. The
+operator contacts only this address, never one taken from an alert.
+
+## Investigations
+
+The investigation controller starts only when the operator gets a knowledge
+directory (`--knowledge <dir>` or `$OLORIN_KNOWLEDGE`). Without it the operator
+behaves as in Stage 1 and writes no `status.investigation`.
+
+### Knowledge
+
+The directory holds `queries.yaml` (the catalogue) and `playbooks/*.yaml`. It is
+read once at start. With the chart, set the files' text as values; they are
+written to a ConfigMap unchanged and mounted read-only at
+`/etc/olorin/knowledge`. Use `--set-file` so no byte changes, including the last
+newline; revisions are hashes of the file bytes, and a changed file restarts the
+pod:
+
+```sh
+helm install olorin charts/olorin --namespace olorin-system \
+  --set tokens.existingSecret=olorin-tokens \
+  --set-file knowledge.queries=my-knowledge/queries.yaml \
+  --set-file 'knowledge.playbooks.my-playbook\.yaml=my-knowledge/playbooks/my-playbook.yaml'
+```
+
+`knowledge.playbooks` maps a file name (dots escaped in `--set-file`) to its
+text. Both values empty (the default) means no investigations. Setting
+`knowledge.playbooks` without `knowledge.queries` fails `helm template` with a
+message naming `knowledge.queries`. The files in
+`examples/demo/knowledge/` are the replay's and do not yet carry the fields a
+live catalogue needs; `internal/investigate/testdata/knowledge/` is a complete
+example.
+
+Each catalogue entry has:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `description`, `unit` | Identity, text for the brief, unit of the value. `description` is required. |
+| `aggregate` | `first`, `last`, `min`, `max` or `avg` over the window. |
+| `source` | `prometheus` or `kubernetes` (required for a live catalogue). |
+| `expr` | The PromQL text (Prometheus entries). |
+| `read` | One of `deployment.readyReplicas`, `deployment.desiredReplicas`, `deployment.updatedReplicas`, `deployment.unavailableReplicas` (Kubernetes entries). |
+| `maxAge` | How old the newest point may be; default `2m`. |
+
+`expr` may use exactly `{{namespace}}`, `{{service}}` and `{{deployment}}`,
+replaced as plain text with the values from the configuration (validated there,
+see above). Any other `{{...}}` fails loading. Query text is built from the
+catalogue and the configuration only; nothing from an alert enters a query. A
+catalogue query must not turn absence into zero (no `or vector(0)`): a metric
+without a value must show as missing.
+
+A playbook applies when its `match` (`alert` and `service`) fits the incident.
+If several playbooks match, none is applied (outcome `NoProcedure`) and the
+event is counted. A playbook whose action target is not the configured
+`<namespace>/<deployment>` of the incident's service is not applied either:
+evidence is never collected from one workload to justify a change to another.
+
+### What the operator reads, and where
+
+- **Prometheus**: `query_range` at the configured address, one query at a time.
+  The window ends when the investigation starts and begins at the later of
+  15 minutes before the alert started and one hour before the end; the step is
+  the larger of 15 s and window / 60. A result must be exactly one series.
+  A response larger than 1 MiB is a `bad_response` error.
+- **Kubernetes**: the target Deployment (`get`) and the events of the target's
+  namespace (`list`), in the namespace of the service named in the
+  configuration. The operator's cache stays limited to its own namespace; these
+  reads go straight to the API server. The chart renders, for every distinct
+  service namespace, a Role and RoleBinding (to the operator's ServiceAccount)
+  that allow exactly `get` on `apps/deployments` and `list` on `events`, and
+  nothing else. There is no ClusterRole.
+- **Timeline**: the newest 10 events about the Deployment, or about the
+  ReplicaSets and Pods named `<deployment>-...`, inside the window. Type,
+  reason, object and message are stored cleaned (control characters become
+  spaces, invalid UTF-8 is removed) and cut (message 256 bytes). Event text is
+  untrusted; the brief prints it under a heading that says it is not verified
+  against evidence. The event list is read 200 at a time and at most 2,000
+  events per namespace; if more remain, the timeline holds what was found among
+  those and the cut is counted in `olorin_investigation_event_list_truncations_total`.
+  A failed list leaves the timeline empty and is counted in
+  `olorin_investigation_event_list_failures_total`; the investigation still
+  completes.
+
+### Running an investigation
+
+An Incident is investigated once, when it is firing, not superseded and has no
+`status.investigation`. At most 4 investigations run at once and each has a 30 s
+deadline; the queries of one run go one after another. Each query has 5 s, taken
+from what is left of the run's deadline. After a source answers `unreachable` or
+`timeout` once, its remaining queries in that investigation are recorded with
+the same class without being sent, so one dead source cannot use up the time of
+the others. Queries not answered at the deadline are recorded as `timeout`.
+Only `status.investigation` is written, once, at the end; the lifecycle
+controller keeps writing the rest of the status. A failed write is retried with
+backoff. An incident that resolves while it is investigated still gets the
+result, which describes the system at alert time.
+
+`status.investigation` holds:
+
+- `outcome`: `Complete` (every evidence record available), `Partial`, `NoProcedure`
+  (no playbook applies) or `NoTarget` (the service is no longer in the
+  configuration), with `startedAt`, `completedAt`, `window` and `target`.
+- `playbook` (ID, version, revision) and `catalogRevision`, the digests of the
+  files used.
+- `evidence`: at most 32 records `E1`, `E2`, ... in the playbook's order, each
+  with `queryID`, `source`, `state` (`available`, `missing` or `error`),
+  `value` (a decimal string, exactly what was measured), `unit`, `observedAt`
+  and, for an error, `errorClass`: `unreachable`, `timeout`, `bad_query`,
+  `multiple_series`, `bad_response`, `not_a_number`, `source_disabled` or
+  `forbidden`. Error text from a source is never stored.
+- `decision`: `kind` (`action`, `query` or `none`), the action or query ID, the
+  playbook's hypothesis (at most 512 characters), the IDs of evidence that was
+  not available and the condition that blocked an action. An action is
+  proposed only when all of the playbook's evidence is available and every
+  condition holds.
+- `timeline`: see above.
+
+A value is current only if its newest point is not older than `maxAge`; an
+older series is `missing`, except for `aggregate: first`, which may be old.
+
+Metrics, served with the others on the metrics address:
+`olorin_investigation_investigations_total{outcome}`,
+`olorin_investigation_duration_seconds`,
+`olorin_investigation_evidence_records_total{source,state}`,
+`olorin_investigation_event_list_failures_total`,
+`olorin_investigation_event_list_truncations_total` and
+`olorin_investigation_playbooks_not_applied_total{reason}` (`target_mismatch` or
+`ambiguous`).
+
+### `olorin brief`
+
+```sh
+kubectl -n olorin-system exec deploy/olorin -- /olorin brief <incident>
+olorin brief <incident> --kubeconfig ~/.kube/config --namespace olorin-system --knowledge my-knowledge
+```
+
+In the operator pod the namespace and the knowledge path default to the
+operator's own (`$POD_NAMESPACE`, `$OLORIN_KNOWLEDGE`). The command reads the
+Incident (it needs `get` on `incidents`, which the operator's Role has) and the
+knowledge directory, and prints the same brief the replay prints, built from the
+stored evidence. The stored decision is used as recorded, not evaluated again.
+It exits non-zero, with one line, when the incident has no investigation yet or
+does not exist.
+
+- If the playbook or catalogue on disk is not the revision the investigation
+  used, or the playbook is gone, the brief starts with a notice naming both
+  revisions. It shows the recorded measurements and the recorded decision kind,
+  IDs and hypothesis, but omits the action's details and the verification
+  list: a change is never printed from a procedure other than the one that was
+  evaluated.
+- A stored record whose decision does not follow from its stored evidence (an
+  action while evidence is missing, a missing-evidence list that names
+  available evidence, and similar) is refused with an error instead of printed.
+
+### Known limits
+
+- One investigation per episode, with no re-run. A source that is down at alert
+  time leaves the brief partial for good.
+- Prometheus writes a staleness marker when a target stops, so a series then
+  simply ends. Where no marker was written (for example Prometheus itself was
+  down and came back), it carries the last sample for up to its look-back
+  (5 minutes by default), so a value can be that much older than its timestamp.
+- After a knowledge change, older briefs omit the action's details (see
+  above).
+- A long-firing incident that is first seen late is investigated over the last
+  hour at most.
 
 ## Incidents
 
@@ -220,7 +406,7 @@ as missing, and a NaN or infinite value counts as a failed read.
 
 ```
 api/v1alpha1/                 Incident resource types
-charts/olorin/                Helm chart (CRD, Deployment, Role, Service)
+charts/olorin/                Helm chart (CRD, Deployment, Roles, knowledge ConfigMap, Service)
 cmd/olorin/                   operator binary (receiver and controller)
 cmd/replay/                   command-line entry point
 Dockerfile                    operator image
@@ -232,6 +418,9 @@ internal/controller/          phase, superseded episodes, retention
 internal/operator/            wiring of receiver, controller, health, metrics
 internal/testenv/             envtest helper for the tests
 internal/evidence/            evidence record, query catalogue, fixture source
+internal/collect/prom/        Prometheus evidence source
+internal/collect/kube/        Kubernetes evidence source and event timeline
+internal/investigate/         investigation controller, stored brief
 internal/playbook/            playbook loading, matching, fail-closed decision
 internal/brief/               brief model, validation, text renderer
 internal/replay/              scenario loading and the pipeline

@@ -1,6 +1,6 @@
 # Evidence collectors and live investigation (Stage 2) — design
 
-Date: 2026-12-03 · Status: awaiting user approval
+Date: 2026-12-03 · Status: implemented (operator side)
 
 ## Intent
 
@@ -186,7 +186,9 @@ query's `maxAge`, default two minutes. Replay output must not change.
 - Value present → `available`, `ObservedAt` = read time. Deployment not found
   → `missing`. Forbidden or any other failure → `error` (`forbidden`,
   `unreachable`).
-- Timeline: lists core events in the target namespace (limit 200), keeps
+- Timeline: lists core events in the target namespace, 200 per page and at
+  most 10 pages (2,000 events; when more remain the events found so far are
+  used and the cut is counted, not stored), keeps
   those about the Deployment or about ReplicaSets and Pods named
   `<deployment>-…` that fall inside the window, newest 10. Type, reason,
   object and message are stored; control characters in the message become
@@ -223,13 +225,17 @@ never delay lifecycle status.
   so a crash mid-run means a fresh run after restart.
 - An incident that resolves or is superseded while its investigation runs
   still gets the result: it describes the system at alert time.
-- No playbook matches → outcome `NoProcedure`, no queries are run.
+- No playbook matches → outcome `NoProcedure`, no queries are run. When
+  several playbooks match, none is applied (the outcome is `NoProcedure`, the
+  event is logged and counted with reason `ambiguous`), so which procedure
+  applies never depends on file order.
 - A playbook whose action target is not the configured
   `<namespace>/<deployment>` of the incident's service does not apply: the
   outcome is `NoProcedure`, and the mismatch is logged and counted. Evidence
   is never collected from one workload to justify a change to another.
-- The investigation controller runs only when `--knowledge` is given. Without
-  it the operator behaves as in Stage 1 and writes no `status.investigation`.
+- The investigation controller runs only when `--knowledge` (or
+  `$OLORIN_KNOWLEDGE`) is given. Without it the operator behaves as in Stage 1
+  and writes no `status.investigation`.
 
 ### `status.investigation`
 
@@ -298,19 +304,27 @@ A print column shows the decision kind.
 - New configuration block: `evidence.prometheus.url` and optional
   `evidence.prometheus.tokenFile`. Absent block → Prometheus queries are
   recorded as `error` / `source_disabled`.
-- New flag `--knowledge` (directory with `queries.yaml` and `playbooks/`).
-  Knowledge is read once at start.
+- New flag `--knowledge`, default `$OLORIN_KNOWLEDGE` (directory with
+  `queries.yaml` and `playbooks/`). Knowledge is read once at start.
 - Chart: values `knowledge.queries` (one string) and `knowledge.playbooks`
   (file name → string) hold the files' text verbatim, normally set with
   `--set-file`, and are rendered unchanged into a ConfigMap mounted
   read-only. Revisions are hashes of the file bytes, so the cluster and the
-  repository agree. Both empty (the default) → no `--knowledge`, no
-  investigations; a checksum annotation restarts the pod
-  when it changes. For every distinct namespace in the configured services
+  repository agree. Each value is rendered as a JSON string (a YAML
+  double-quoted scalar), so no byte changes; the ConfigMap is projected with
+  `items` so the container sees `queries.yaml` and `playbooks/<name>`.
+  `knowledge.queries` empty (the default) → no `--knowledge`, no
+  investigations; `knowledge.playbooks` set while `knowledge.queries` is empty
+  fails the render. A `checksum/knowledge` annotation restarts the pod
+  when a file changes. For every distinct namespace in the configured services
   the chart renders a Role (`deployments`: get; `events`: list) and a
-  RoleBinding to the operator's ServiceAccount. No ClusterRole.
-- Metrics: investigations by outcome, investigation duration, evidence
-  records by source and state, failed event lists.
+  RoleBinding (both named `<release>-target`) to the operator's
+  ServiceAccount, which lives in the release namespace. The namespaces must
+  exist before `helm install`. No ClusterRole.
+- Metrics: `olorin_investigation_investigations_total{outcome}`,
+  `…_duration_seconds`, `…_evidence_records_total{source,state}`,
+  `…_event_list_failures_total`, `…_event_list_truncations_total` and
+  `…_playbooks_not_applied_total{reason}`.
 
 ### Packages
 
