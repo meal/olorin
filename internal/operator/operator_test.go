@@ -128,6 +128,65 @@ func TestOperatorEndToEnd(t *testing.T) {
 	awaitPhase(t, c, ns, name, v1alpha1.PhaseResolved)
 }
 
+func TestHealthEndpoints(t *testing.T) {
+	_, restCfg, c := testenv.Start(t)
+	ns := testenv.Namespace(t, c)
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthAddr := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := New(restCfg, Options{
+		Namespace: ns, Config: testConfig(t), Listener: lis,
+		MetricsAddr: "0", HealthAddr: healthAddr,
+		Registerer: prometheus.NewRegistry(), SkipNameValidation: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("manager: %v", err)
+		}
+	})
+
+	hook := "http://" + lis.Addr().String() + "/v1/webhooks/grafana/" + sourceName
+	if code := post(t, hook, fixture(t, "firing")); code != http.StatusOK {
+		t.Fatalf("webhook: status %d, want 200", code)
+	}
+	for _, path := range []string{"/healthz", "/readyz"} {
+		eventually(t, path, func() string {
+			resp, err := http.Get("http://" + healthAddr + path)
+			if err != nil {
+				return err.Error()
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return resp.Status
+			}
+			return ""
+		})
+	}
+}
+
+func TestWebhookNotReadyBeforeListening(t *testing.T) {
+	s := &webhookServer{}
+	if err := s.ready(nil); err == nil {
+		t.Error("ready() = nil before the server started, want an error")
+	}
+}
+
 func TestReceiverServesWithoutLeadership(t *testing.T) {
 	_, restCfg, c := testenv.Start(t)
 	ns := testenv.Namespace(t, c)

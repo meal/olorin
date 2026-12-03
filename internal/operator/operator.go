@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -97,12 +98,6 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 		return nil, fmt.Errorf("build manager: %w", err)
 	}
 
-	if opts.HealthAddr != "" {
-		if err := errors.Join(mgr.AddHealthzCheck("healthz", healthz.Ping), mgr.AddReadyzCheck("readyz", healthz.Ping)); err != nil {
-			return nil, err
-		}
-	}
-
 	reconciler := &controller.IncidentReconciler{Client: mgr.GetClient(), Retention: opts.Config.Retention, Now: opts.Now}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return nil, fmt.Errorf("set up controller: %w", err)
@@ -118,8 +113,15 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 		Client: direct, Namespace: opts.Namespace, Config: opts.Config, Now: opts.Now,
 		Metrics: receiver.NewMetrics(opts.Registerer),
 	}
-	if err := mgr.Add(&webhookServer{addr: opts.WebhookAddr, listener: opts.Listener, handler: handler}); err != nil {
+	hook := &webhookServer{addr: opts.WebhookAddr, listener: opts.Listener, handler: handler}
+	if err := mgr.Add(hook); err != nil {
 		return nil, err
+	}
+	// Ready means the webhook can take deliveries.
+	if opts.HealthAddr != "" {
+		if err := errors.Join(mgr.AddHealthzCheck("healthz", healthz.Ping), mgr.AddReadyzCheck("webhook", hook.ready)); err != nil {
+			return nil, err
+		}
 	}
 	return mgr, nil
 }
@@ -130,6 +132,15 @@ type webhookServer struct {
 	addr     string
 	listener net.Listener
 	handler  http.Handler
+	bound    atomic.Bool // set once the listener is bound
+}
+
+// ready is a readiness check that fails until the listener is bound.
+func (s *webhookServer) ready(*http.Request) error {
+	if !s.bound.Load() {
+		return errors.New("webhook listener is not bound yet")
+	}
+	return nil
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable.
@@ -144,6 +155,7 @@ func (s *webhookServer) Start(ctx context.Context) error {
 			return fmt.Errorf("listen for webhooks: %w", err)
 		}
 	}
+	s.bound.Store(true)
 	srv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 5 * time.Second,

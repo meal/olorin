@@ -129,7 +129,7 @@ func TestChartHasNoClusterScopedRBAC(t *testing.T) {
 		}
 	}
 	for _, o := range objects(t, out) {
-		if o.GetNamespace() != "any" && o.GetKind() != "" {
+		if o.GetNamespace() != "any" {
 			t.Errorf("%s %s is in namespace %q, want the release namespace", o.GetKind(), o.GetName(), o.GetNamespace())
 		}
 	}
@@ -157,6 +157,36 @@ func TestRenderedConfigLoads(t *testing.T) {
 		if !strings.HasPrefix(s.TokenFile, "/etc/olorin/tokens/") {
 			t.Errorf("source %s: tokenFile %q is not under the tokens mount", s.Name, s.TokenFile)
 		}
+	}
+}
+
+func TestDeploymentSecurityContext(t *testing.T) {
+	requireHelm(t)
+	dep := ofKind(objects(t, renderOK(t, "any")), "Deployment")
+	if dep == nil {
+		t.Fatal("chart renders no Deployment")
+	}
+	// The kubelet cannot verify runAsNonRoot for a named user, so the pod
+	// must carry a numeric, non-zero user of its own.
+	pod, _, _ := unstructured.NestedMap(dep.Object, "spec", "template", "spec", "securityContext")
+	if pod["runAsNonRoot"] != true {
+		t.Errorf("pod runAsNonRoot = %v, want true", pod["runAsNonRoot"])
+	}
+	for _, k := range []string{"runAsUser", "runAsGroup"} {
+		if id, ok := pod[k].(float64); !ok || id == 0 {
+			t.Errorf("pod %s = %v, want a non-zero number", k, pod[k])
+		}
+	}
+	containers, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", "containers")
+	if len(containers) != 1 {
+		t.Fatalf("%d containers, want 1", len(containers))
+	}
+	sc, _, _ := unstructured.NestedMap(containers[0].(map[string]any), "securityContext")
+	if sc["readOnlyRootFilesystem"] != true {
+		t.Errorf("readOnlyRootFilesystem = %v, want true", sc["readOnlyRootFilesystem"])
+	}
+	if sc["allowPrivilegeEscalation"] != false {
+		t.Errorf("allowPrivilegeEscalation = %v, want false", sc["allowPrivilegeEscalation"])
 	}
 }
 

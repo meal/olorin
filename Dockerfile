@@ -7,5 +7,5 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/olorin ./cmd/olori
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /out/olorin /olorin
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/olorin"]
