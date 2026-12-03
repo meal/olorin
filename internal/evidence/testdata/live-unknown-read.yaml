@@ -1,0 +1,6 @@
+queries:
+  - id: worker.ready
+    unit: replicas
+    aggregate: last
+    source: kubernetes
+    read: deployment.podCount

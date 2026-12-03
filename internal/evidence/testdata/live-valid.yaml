@@ -1,0 +1,12 @@
+queries:
+  - id: queue.depth
+    unit: messages
+    aggregate: last
+    source: prometheus
+    expr: sum(queue_depth{namespace="{{namespace}}",service="{{service}}"})
+    maxAge: 90s
+  - id: worker.ready
+    unit: replicas
+    aggregate: last
+    source: kubernetes
+    read: deployment.readyReplicas

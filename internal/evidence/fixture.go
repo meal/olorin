@@ -2,27 +2,16 @@ package evidence
 
 import (
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
 	"github.com/meal/olorin/internal/yamlfile"
 )
 
-type sample struct {
-	t time.Time
-	v float64
-}
-
 type series struct {
 	err     string
-	samples []sample // sorted by time
+	samples []Sample // sorted by time
 }
-
-// MaxSampleAge is how old the newest sample may be, relative to the end of
-// the window, for a measurement to count as the current state. An older
-// series is reported as missing rather than passed off as current.
-const MaxSampleAge = 2 * time.Minute
 
 // FixtureSource answers catalogue queries from a recorded measurements file.
 type FixtureSource struct {
@@ -65,9 +54,9 @@ func NewFixtureSource(measurementsPath, linkBase string, cat *Catalog) (*Fixture
 				// A sample without a value must never be read as zero.
 				return nil, fmt.Errorf("%s: series %q: sample at %s has no value", measurementsPath, raw.QueryID, rs.T)
 			}
-			sr.samples = append(sr.samples, sample{t: t, v: *rs.V})
+			sr.samples = append(sr.samples, Sample{T: t, V: *rs.V})
 		}
-		sort.SliceStable(sr.samples, func(i, j int) bool { return sr.samples[i].t.Before(sr.samples[j].t) })
+		sort.SliceStable(sr.samples, func(i, j int) bool { return sr.samples[i].T.Before(sr.samples[j].T) })
 		s.series[raw.QueryID] = sr
 	}
 	return s, nil
@@ -94,64 +83,23 @@ func (s *FixtureSource) Collect(queryIDs []string, w Window) ([]Evidence, error)
 			Link:    s.linkBase + "#" + q.Series,
 		}
 		sr := s.series[q.Series]
-		var in []sample
+		var in []Sample
 		for _, sm := range sr.samples {
-			if !sm.t.Before(w.Start) && !sm.t.After(w.End) {
+			if !sm.T.Before(w.Start) && !sm.T.After(w.End) {
 				in = append(in, sm)
 			}
 		}
-		switch {
-		case sr.err != "":
+		if sr.err != "" {
 			e.State = StateError
 			e.Detail = sr.err
-		case !finite(in):
+		} else if state, v, at, nonFinite := Reduce(q, in, w.End); nonFinite {
 			// NaN and ±Inf are not measurements a condition may be checked against.
 			e.State = StateError
 			e.Detail = "non-finite sample value"
-		case len(in) == 0:
-			// stays missing
-		case q.Aggregate != "first" && w.End.Sub(in[len(in)-1].t) > MaxSampleAge:
-			// The series stopped reporting; its last value is not the current state.
-		default:
-			e.State = StateAvailable
-			e.Value, e.ObservedAt = aggregate(q.Aggregate, in)
+		} else {
+			e.State, e.Value, e.ObservedAt = state, v, at
 		}
 		out = append(out, e)
 	}
 	return out, nil
-}
-
-func finite(in []sample) bool {
-	for _, sm := range in {
-		if math.IsNaN(sm.v) || math.IsInf(sm.v, 0) {
-			return false
-		}
-	}
-	return true
-}
-
-// aggregate reduces time-ordered samples to one value and the timestamp of
-// the last sample that contributed to it.
-func aggregate(kind string, in []sample) (float64, time.Time) {
-	last := in[len(in)-1]
-	switch kind {
-	case "first":
-		return in[0].v, in[0].t
-	case "min", "max":
-		best := in[0]
-		for _, sm := range in[1:] {
-			if (kind == "min" && sm.v < best.v) || (kind == "max" && sm.v > best.v) {
-				best = sm
-			}
-		}
-		return best.v, best.t
-	case "avg":
-		sum := 0.0
-		for _, sm := range in {
-			sum += sm.v
-		}
-		return sum / float64(len(in)), last.t
-	default: // "last"; LoadCatalog rejects anything else
-		return last.v, last.t
-	}
 }
