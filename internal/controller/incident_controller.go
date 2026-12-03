@@ -48,6 +48,7 @@ func (r *IncidentReconciler) siblings(ctx context.Context, obj client.Object) []
 	if err != nil {
 		// The object itself is still enqueued; the others are reached by the
 		// next event or resync.
+		ctrl.LoggerFrom(ctx).Error(err, "listing incidents of the same series", "incident", client.ObjectKeyFromObject(obj))
 		return reqs
 	}
 	for i := range list {
@@ -96,9 +97,18 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	// Superseded is final: it survives the later episode being deleted, and
+	// keeps its original transition time. Only a resolution overrides it.
+	if c := meta.FindStatusCondition(inc.Status.Conditions, v1alpha1.ConditionSuperseded); c != nil && c.Status == metav1.ConditionTrue {
+		superseded = true
+	}
+
 	if r.setStatus(&inc, superseded) {
 		if err := r.Client.Status().Update(ctx, &inc); err != nil {
-			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) {
+				return ctrl.Result{}, nil
+			}
+			if apierrors.IsConflict(err) {
 				// Stale copy; the event for the newer version re-enqueues it.
 				return ctrl.Result{RequeueAfter: conflictRetry}, nil
 			}

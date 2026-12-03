@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -142,6 +143,15 @@ func (h *harness) stopController() {
 		h.t.Fatal("controller not running")
 	}
 	h.stopped()
+}
+
+func (h *harness) watchClient() client.WithWatch {
+	h.t.Helper()
+	w, err := client.NewWithWatch(h.cfg, client.Options{Scheme: h.c.Scheme()})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return w
 }
 
 func (h *harness) post(body []byte) int {
@@ -495,7 +505,15 @@ func TestDeleteUsesPrecondition(t *testing.T) {
 	}
 	h.clock.Advance(time.Minute)
 	h.mustPost(fixture(t, "resolved")) // repeat delivery bumps lastReceivedAt
-	r.Client = staleReads{Client: h.c, stale: stale}
+	r.Client = interceptor.NewClient(h.watchClient(), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if inc, ok := obj.(*v1alpha1.Incident); ok && key.Name == stale.Name {
+				stale.DeepCopyInto(inc)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
 	current, err := h.get(name)
 	if err != nil {
 		t.Fatal(err)
@@ -510,17 +528,73 @@ func TestDeleteUsesPrecondition(t *testing.T) {
 	}
 }
 
-// staleReads returns a fixed copy for Get of one object; everything else is
-// passed through to the real client.
-type staleReads struct {
-	client.Client
-	stale v1alpha1.Incident
+// holdsPhase fails the test if the incident reports any other phase at any
+// poll during the window.
+func (h *harness) holdsPhase(name string, phase v1alpha1.IncidentPhase, window time.Duration) {
+	h.t.Helper()
+	end := time.Now().Add(window)
+	for time.Now().Before(end) {
+		inc, err := h.get(name)
+		if err != nil {
+			h.t.Fatalf("%s: %v", name, err)
+		}
+		if inc.Status.Phase != phase {
+			h.t.Fatalf("%s: phase = %q, want %s throughout", name, inc.Status.Phase, phase)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
-func (s staleReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if inc, ok := obj.(*v1alpha1.Incident); ok && key.Name == s.stale.Name {
-		s.stale.DeepCopyInto(inc)
-		return nil
+func TestSupersededIsFinal(t *testing.T) {
+	h := newHarness(t, 2*time.Second)
+	h.startController()
+	older, later := nameOf(fpDemo, startsDemo), nameOf(fpDemo, startsLate)
+
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "refire"))
+	h.awaitPhase(older, v1alpha1.PhaseSuperseded)
+	h.awaitPhase(later, v1alpha1.PhaseFiring)
+
+	// The later episode disappears; the older one must stay Superseded, also
+	// across a controller restart.
+	inc, err := h.get(later)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return s.Client.Get(ctx, key, obj, opts...)
+	if err := h.c.Delete(context.Background(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	h.awaitGone(later)
+	h.holdsPhase(older, v1alpha1.PhaseSuperseded, 1500*time.Millisecond)
+
+	h.stopController()
+	h.startController()
+	h.holdsPhase(older, v1alpha1.PhaseSuperseded, 1500*time.Millisecond)
+
+	// Retention still counts from the original transition.
+	h.clock.Advance(3 * time.Second)
+	h.awaitGone(older)
+}
+
+// A resolution delivered after supersession still wins, even with no later
+// episode left.
+func TestResolvedBeatsStickySuperseded(t *testing.T) {
+	h := newHarness(t, time.Hour)
+	h.startController()
+	older, later := nameOf(fpDemo, startsDemo), nameOf(fpDemo, startsLate)
+
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "refire"))
+	h.awaitPhase(older, v1alpha1.PhaseSuperseded)
+	inc, err := h.get(later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.c.Delete(context.Background(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	h.awaitGone(later)
+
+	h.mustPost(fixture(t, "resolved"))
+	h.awaitPhase(older, v1alpha1.PhaseResolved)
 }
