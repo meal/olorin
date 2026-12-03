@@ -434,7 +434,7 @@ func TestAnyCallRenewsMessageLease(t *testing.T) {
 }
 
 func TestWorkerBusyGauge(t *testing.T) {
-	b, srv, _ := start(t, Options{})
+	b, srv, clock := start(t, Options{})
 	busy := `demo_worker_busy{service="demo-worker",worker="w1"}`
 
 	done := make(chan string, 1)
@@ -457,7 +457,36 @@ func TestWorkerBusyGauge(t *testing.T) {
 	mustStatus(t, post(t, srv, "/ack?worker=w1&id="+id), http.StatusNoContent, "ack")
 	code, _ := dequeue(t, srv, "w1", "")
 	mustStatus(t, code, http.StatusNoContent, "dequeue on an empty queue")
+	clock.Advance(busyAfterAck + time.Millisecond)
 	want(t, srv, busy, 0)
+}
+
+// A worker between an ack and its next take is still counted as busy for
+// busyAfterAck, so a scrape that lands in that gap does not read it as idle.
+func TestWorkerBusyJustAfterAck(t *testing.T) {
+	b, srv, clock := start(t, Options{LeaseTTL: 10 * time.Second})
+	busy := `demo_worker_busy{service="demo-worker",worker="w1"}`
+	idle := `demo_worker_busy{service="demo-worker",worker="w2"}`
+
+	// w2 never held a message and waits in dequeue: idle.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dequeue(t, srv, "w2", "1s")
+	}()
+	eventually(t, "w2's dequeue to block", func() bool { return inflight(b, "w2") == 1 })
+	want(t, srv, idle, 0)
+	<-done
+
+	post(t, srv, "/enqueue")
+	_, id := dequeue(t, srv, "w1", "")
+	mustStatus(t, post(t, srv, "/ack?worker=w1&id="+id), http.StatusNoContent, "ack")
+	want(t, srv, busy, 1) // nothing held, but acked just now
+
+	clock.Advance(busyAfterAck - time.Millisecond)
+	want(t, srv, busy, 1)
+	clock.Advance(time.Millisecond)
+	want(t, srv, busy, 0) // busyAfterAck has passed and nothing is held
 }
 
 func TestHolderOfNoWorkerIsNotAWorker(t *testing.T) {

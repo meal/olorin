@@ -41,12 +41,18 @@ type message struct {
 	enqueuedAt time.Time
 }
 
+// busyAfterAck is how long a worker still counts as busy after an ack while
+// it holds nothing, so a scrape in the moment between an ack and the next take
+// does not read a saturated worker as idle.
+const busyAfterAck = time.Second
+
 // worker is a client seen on the queue. It is alive while any request carrying
 // its ID (as worker or holder) is in flight or it was seen within LeaseTTL; it holds messages until it acks
 // them or stops being alive.
 type worker struct {
 	lastSeen time.Time
-	inflight int // requests in progress that carry this worker's ID
+	lastAck  time.Time // time of the worker's latest ack; zero before the first
+	inflight int       // requests in progress that carry this worker's ID
 	held     map[string]message
 }
 
@@ -320,6 +326,7 @@ func (b *Backend) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(wk.held, msg)
+	wk.lastAck = now
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -458,7 +465,7 @@ var (
 	oldestDesc = prometheus.NewDesc("demo_queue_oldest_message_age_seconds",
 		"Age of the oldest queued message; 0 for an empty queue.", nil, nil)
 	busyDesc = prometheus.NewDesc("demo_worker_busy",
-		"1 while the worker holds a message, 0 while idle; present for workers seen within the lease time.",
+		"1 while the worker holds a message or acked one within the last second, 0 while idle; present for workers seen within the lease time.",
 		[]string{"service", "worker"}, nil)
 	freeDesc = prometheus.NewDesc("demo_pool_connections_free",
 		"Pool connections not granted.", nil, nil)
@@ -491,7 +498,7 @@ func (g liveGauges) Collect(ch chan<- prometheus.Metric) {
 
 	for id, w := range b.workers {
 		busy := 0.0
-		if len(w.held) > 0 {
+		if len(w.held) > 0 || (!w.lastAck.IsZero() && now.Before(w.lastAck.Add(busyAfterAck))) {
 			busy = 1
 		}
 		ch <- prometheus.MustNewConstMetric(busyDesc, prometheus.GaugeValue, busy, "demo-worker", id)

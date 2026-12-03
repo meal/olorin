@@ -62,7 +62,7 @@ func metric(t *testing.T, srv *httptest.Server, series string) float64 {
 }
 
 func TestWorkerProcessesMessages(t *testing.T) {
-	_, srv, _ := start(t, Options{})
+	_, srv, clock := start(t, Options{})
 	for range 5 {
 		mustStatus(t, post(t, srv, "/enqueue"), http.StatusNoContent, "enqueue")
 	}
@@ -73,8 +73,12 @@ func TestWorkerProcessesMessages(t *testing.T) {
 	eventually(t, "five messages processed", func() bool {
 		return metric(t, srv, "demo_pool_wait_milliseconds_count") == 5 &&
 			metric(t, srv, "demo_pool_connections_free") == 20 &&
-			metric(t, srv, `demo_worker_busy{service="demo-worker",worker="w1"}`) == 0 &&
 			metric(t, srv, "demo_queue_dequeued_total") == 5
+	})
+	// idle once busyAfterAck has passed since the last ack
+	clock.Advance(busyAfterAck)
+	eventually(t, "worker idle", func() bool {
+		return metric(t, srv, `demo_worker_busy{service="demo-worker",worker="w1"}`) == 0
 	})
 	want(t, srv, "demo_queue_oldest_message_age_seconds", 0)
 	want(t, srv, "demo_pool_wait_milliseconds_count", 5)
