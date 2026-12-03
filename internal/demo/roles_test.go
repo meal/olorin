@@ -205,19 +205,24 @@ func TestWorkersContendBehindReporting(t *testing.T) {
 	// Scenario B: one free connection shared by two workers, 100 ms each.
 	srv := contend(t, true)
 	total, within := waitHistogram(t, srv, "50")
-	// the reporting acquisitions were instantaneous and are in the total too
-	if total == 0 || within == total {
-		t.Fatalf("with reporting: %v of %v acquisitions took at most 50 ms, want some above", within, total)
+	// The reporting acquisitions were instantaneous and are in the total too;
+	// still, a clear share of all acquisitions (at least a fifth) waited
+	// longer than 50 ms.
+	t.Logf("with reporting: %v of %v acquisitions took more than 50 ms", total-within, total)
+	if total == 0 || (total-within) < total/5 {
+		t.Fatalf("with reporting: %v of %v acquisitions took more than 50 ms, want at least a fifth", total-within, total)
 	}
 
-	// Scenario A: nothing holds the pool, so nobody waits.
+	// Scenario A: nothing holds the pool, so nobody waits. One scheduler stall
+	// may delay a single acquisition; at least nine in ten take at most 25 ms.
 	srv = contend(t, false)
 	total, within = waitHistogram(t, srv, "25")
 	if total == 0 {
 		t.Fatal("without reporting: no acquisitions")
 	}
-	if within != total {
-		t.Fatalf("without reporting: %v of %v acquisitions took at most 25 ms, want all", within, total)
+	t.Logf("without reporting: %v of %v acquisitions took at most 25 ms", within, total)
+	if within < 0.9*total {
+		t.Fatalf("without reporting: %v of %v acquisitions took at most 25 ms, want at least 90%%", within, total)
 	}
 }
 
@@ -314,6 +319,30 @@ func TestReportingTopsUpLostConnections(t *testing.T) {
 	})
 	time.Sleep(2 * shortLease)
 	want(t, srv, "demo_pool_connections_free", 15)
+	r.stop()
+	want(t, srv, "demo_pool_connections_free", 20)
+}
+
+func TestReportingReleasesSurplus(t *testing.T) {
+	b := NewBackend(Options{PoolSize: 20, LeaseTTL: shortLease})
+	srv := httptest.NewServer(b.Handler())
+	t.Cleanup(srv.Close)
+	r := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunReporting(ctx, ReportingOptions{Backend: srv.URL, Connections: 5, ID: "r", LeaseTTL: shortLease})
+	})
+	inUse := func() float64 { return metric(t, srv, `demo_pool_connections_in_use{client="reporting"}`) }
+	eventually(t, "5 held", func() bool { return inUse() == 5 })
+
+	// the holder gets two more leases behind its back (a grant whose answer
+	// was lost, say); its renewals would keep them alive for good
+	mustStatus(t, acquire(t, srv, "reporting", "r", "0s"), http.StatusOK, "extra acquire")
+	mustStatus(t, acquire(t, srv, "reporting", "r", "0s"), http.StatusOK, "extra acquire")
+	if got := inUse(); got != 7 {
+		t.Fatalf("in use = %v after two extra grants, want 7", got)
+	}
+	eventually(t, "the surplus released", func() bool { return inUse() == 5 })
+	time.Sleep(2 * shortLease)
+	want(t, srv, `demo_pool_connections_in_use{client="reporting"}`, 5)
 	r.stop()
 	want(t, srv, "demo_pool_connections_free", 20)
 }

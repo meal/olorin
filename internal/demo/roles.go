@@ -278,7 +278,8 @@ func RunProducer(ctx context.Context, o ProducerOptions) error {
 // third of the lease time it renews, learns from the backend how many leases
 // it still has (none after a restart or a lapse) and acquires the missing ones,
 // each attempt waiting at most a second so that no renewal is late. It never
-// holds more than Connections. It returns nil.
+// holds more than Connections: a surplus the renewal reports is released. It
+// returns nil.
 func RunReporting(ctx context.Context, o ReportingOptions) error {
 	if o.Connections <= 0 {
 		o.Connections = defaultConns
@@ -326,6 +327,13 @@ func RunReporting(ctx context.Context, o ReportingOptions) error {
 				return nil
 			}
 			nextRenew = time.Now().Add(interval)
+			// a surplus (a grant whose answer was lost) is given back, one
+			// lease per release
+			for ; held > o.Connections && ctx.Err() == nil; held-- {
+				if _, ok := c.do(ctx, "/pool/release", holder); !ok {
+					return nil
+				}
+			}
 		}
 		if held >= o.Connections {
 			pause(ctx, time.Until(nextRenew))
