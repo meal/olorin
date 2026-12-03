@@ -1,4 +1,8 @@
-.PHONY: test replay
+.PHONY: test replay generate envtest-assets test-envtest
+
+CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
+ENVTEST_K8S    = 1.37.0
 
 test:
 	go test ./...
@@ -7,3 +11,18 @@ test:
 # run time; the first build downloads one Go module (go.yaml.in/yaml/v4).
 replay:
 	@go run ./cmd/replay
+
+# Regenerates deepcopy code and the Incident CRD. Needs network on first run
+# (downloads controller-gen).
+generate:
+	$(CONTROLLER_GEN) object paths=./api/...
+	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=charts/olorin/crds
+
+# Prints the directory holding the kube-apiserver and etcd binaries for
+# $(ENVTEST_K8S), downloading them on first use.
+envtest-assets:
+	@$(SETUP_ENVTEST) use $(ENVTEST_K8S) -p path
+
+# Runs every test, including those that need a real API server.
+test-envtest:
+	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S) -p path)" go test ./...
