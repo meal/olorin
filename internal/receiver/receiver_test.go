@@ -539,19 +539,26 @@ func TestSkipLogNamesTheAlert(t *testing.T) {
 	}
 }
 
-func TestConstructedTooManyAlerts(t *testing.T) {
+// There is no per-request alert cap: the body limit is the bound, and every
+// valid alert of an accepted body is stored before the 200.
+func TestConstructedManyAlertsAreAllStored(t *testing.T) {
 	h := newHarness(t, 1000)
-	alerts := make([]map[string]any, MaxAlerts+1)
+	const n = 201
+	alerts := make([]map[string]any, n)
 	for i := range alerts {
 		alerts[i] = constructedAlert(t, fmt.Sprintf("fp-%03d", i))
 	}
-	h.mustPost(body(t, alerts...))
-
-	if n := len(h.incidents()); n != MaxAlerts {
-		t.Errorf("got %d incidents, want %d", n, MaxAlerts)
+	b := body(t, alerts...)
+	if len(b) > MaxBodyBytes {
+		t.Fatalf("test setup: body of %d bytes exceeds the limit", len(b))
 	}
-	if got := testutil.ToFloat64(h.metrics.dropped); got != 1 {
-		t.Errorf("dropped counter = %v, want 1", got)
+	h.mustPost(b)
+
+	if got := len(h.incidents()); got != n {
+		t.Errorf("got %d incidents, want %d", got, n)
+	}
+	if got := testutil.ToFloat64(h.metrics.stored); got != n {
+		t.Errorf("stored counter = %v, want %d", got, n)
 	}
 }
 

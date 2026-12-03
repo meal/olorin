@@ -2,13 +2,12 @@ package receiver
 
 import "github.com/prometheus/client_golang/prometheus"
 
-// Metrics counts what the receiver does with deliveries. All counters count
-// alerts, not requests.
+// Metrics counts what the receiver does with deliveries. The counters count
+// alerts, not requests; truncatedValues counts values.
 type Metrics struct {
 	received  prometheus.Counter
 	stored    prometheus.Counter
 	skipped   *prometheus.CounterVec
-	dropped   prometheus.Counter
 	truncated prometheus.Counter
 	// truncatedValues counts alert names and stored label values cut to
 	// v1alpha1.MaxTextLength bytes.
@@ -25,7 +24,6 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
 		received:  counter("alerts_received_total", "Alerts present in accepted webhook bodies."),
 		stored:    counter("alerts_stored_total", "Alerts written to an Incident (created or updated, or already up to date)."),
-		dropped:   counter("alerts_dropped_total", "Alerts beyond the per-request limit, not processed."),
 		truncated: counter("alerts_truncated_total", "Alerts Grafana reported as cut from the payload (truncatedAlerts)."),
 		truncatedValues: counter("values_truncated_total",
 			"Alert names and stored label values cut to 256 bytes; the alert is still stored. An alert name counts once for spec.alertName and once for a stored alertname label."),
@@ -36,6 +34,6 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Alerts skipped as invalid, by reason.",
 		}, []string{"reason"}),
 	}
-	reg.MustRegister(m.received, m.stored, m.skipped, m.dropped, m.truncated, m.truncatedValues, m.writeFailures, m.limitRefusals)
+	reg.MustRegister(m.received, m.stored, m.skipped, m.truncated, m.truncatedValues, m.writeFailures, m.limitRefusals)
 	return m
 }

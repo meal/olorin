@@ -26,10 +26,10 @@ import (
 )
 
 const (
-	// MaxBodyBytes is the largest request body accepted.
+	// MaxBodyBytes is the largest request body accepted. It is the only bound
+	// on the number of alerts in one request: every alert of an accepted body
+	// is processed.
 	MaxBodyBytes = 1 << 20
-	// MaxAlerts is how many alerts of one request are processed.
-	MaxAlerts = 200
 	// ConflictRetries is how often one alert's write is retried, after the
 	// first attempt, following a conflict or a vanished object before it
 	// counts as failed.
@@ -135,10 +135,6 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 			"source", src.Name, "truncatedAlerts", p.TruncatedAlerts)
 	}
 	alerts := p.Alerts
-	if len(alerts) > MaxAlerts {
-		m.dropped.Add(float64(len(alerts) - MaxAlerts))
-		alerts = alerts[:MaxAlerts]
-	}
 
 	receivedAt := r.Now()
 	var failed error
