@@ -220,15 +220,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	h := &harness{
 		t: t, rest: restCfg, c: c, ns: testenv.Namespace(t, c), clock: &clock{t: clockStart},
-		cfg: &config.Config{
-			Retention:        time.Hour,
-			MaxOpenIncidents: 50,
-			Sources: []config.Source{{
-				Name: sourceName, Type: "grafana", TokenFile: "unused",
-				Cluster: "demo", Environment: "staging", ServiceLabel: "service",
-				Services: []config.Service{{Name: "demo-worker", Namespace: "staging-demo", Deployment: "demo-worker"}},
-			}},
-		},
+		cfg:  newHarnessConfig(),
 		know: know,
 		prom: &stub{name: evidence.SourcePrometheus, values: healthy},
 		kube: &stub{name: evidence.SourceKubernetes, values: healthy},
@@ -239,6 +231,20 @@ func newHarness(t *testing.T) *harness {
 		}
 	})
 	return h
+}
+
+// newHarnessConfig is the test configuration: one source whose service
+// demo-worker runs in staging-demo.
+func newHarnessConfig() *config.Config {
+	return &config.Config{
+		Retention:        time.Hour,
+		MaxOpenIncidents: 50,
+		Sources: []config.Source{{
+			Name: sourceName, Type: "grafana", TokenFile: "unused",
+			Cluster: "demo", Environment: "staging", ServiceLabel: "service",
+			Services: []config.Service{{Name: "demo-worker", Namespace: "staging-demo", Deployment: "demo-worker"}},
+		}},
+	}
 }
 
 func (h *harness) watchClient() client.WithWatch {

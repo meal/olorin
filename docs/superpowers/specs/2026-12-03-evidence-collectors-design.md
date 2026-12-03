@@ -221,7 +221,11 @@ never delay lifecycle status.
   the status with its existing conflict handling. Neither may erase the
   other's fields.
 - If the write fails the run is retried with backoff; reads have no side
-  effects, so a repeated run is safe. Nothing is persisted before the write,
+  effects, so a repeated run is safe. The Incident is read back after the
+  write: an Incident CRD older than the operator prunes
+  `status.investigation` while the write succeeds, so a missing field fails
+  the run with an error naming the command that applies the CRD; the run is
+  not counted and is retried. Nothing is persisted before the write,
   so a crash mid-run means a fresh run after restart.
 - An incident that resolves or is superseded while its investigation runs
   still gets the result: it describes the system at alert time.

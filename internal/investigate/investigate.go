@@ -36,6 +36,11 @@ const (
 	maxWindow = time.Hour
 )
 
+// ErrOldCRD means the API server dropped status.investigation from a
+// successful write: its Incident CRD predates the field.
+var ErrOldCRD = errors.New("status.investigation was not stored: the installed Incident CRD is older than this operator; " +
+	"apply the current one with `kubectl apply --server-side -f charts/olorin/crds/`")
+
 // Reconciler investigates each firing Incident once and patches the result
 // into status.investigation, touching no other status field.
 type Reconciler struct {
@@ -120,6 +125,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, fmt.Errorf("write investigation: %w", err)
 		}
 		return ctrl.Result{}, nil
+	}
+	// A CRD from before status.investigation existed makes the API server
+	// prune the field: the patch succeeds and stores nothing.
+	if r.reader != nil {
+		var stored v1alpha1.Incident
+		if err := r.reader.Get(ctx, req.NamespacedName, &stored); err != nil {
+			if err := client.IgnoreNotFound(err); err != nil {
+				return ctrl.Result{}, fmt.Errorf("read back investigation: %w", err)
+			}
+			return ctrl.Result{}, nil
+		}
+		if stored.Status.Investigation == nil {
+			return ctrl.Result{}, ErrOldCRD
+		}
 	}
 	r.Metrics.written(inv, n, time.Since(began))
 	ctrl.LoggerFrom(ctx).Info("investigation written", "outcome", inv.Outcome)

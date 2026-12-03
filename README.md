@@ -104,7 +104,11 @@ Inspect the result with `kubectl -n olorin-system get incidents`. The
 The CRD ships in the chart's `crds/` directory. Helm installs it on the first
 `helm install` but never upgrades or deletes it: after an upgrade that changes
 the CRD, apply it yourself with
-`kubectl apply --server-side -f charts/olorin/crds/`. `helm uninstall` leaves
+`kubectl apply --server-side -f charts/olorin/crds/`. **This release changes
+the CRD** (it adds `status.investigation`): apply it before upgrading the
+chart. With the old CRD the API server silently drops every investigation;
+the operator reads each write back, and when the investigation is missing it
+logs an error naming that command and retries. `helm uninstall` leaves
 the CRD and every `Incident` in place; to remove them as well, run
 `kubectl delete crd incidents.olorin.meal.github.io`, which deletes all
 `Incident` objects with it.
