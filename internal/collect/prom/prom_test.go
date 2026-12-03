@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -195,8 +196,9 @@ func TestBadQuery(t *testing.T) {
 func TestPointsOutsideWindowDropped(t *testing.T) {
 	srv := serve(t, 200, capture(t, "range-healthy.json"))
 	s := &Source{URL: srv.URL}
-	// Window covers only the points at ...626 .. ...640.
-	w := evidence.Window{Start: time.Unix(1796318626, 0), End: time.Unix(1796318640, 0)}
+	// Window covers only the points at ...626 .. ...640; it is one step
+	// (15 s) long, so the evaluation grid starts at its start.
+	w := evidence.Window{Start: time.Unix(1796318625, 0), End: time.Unix(1796318640, 0)}
 	ev := s.Collect(context.Background(), query("max"), target, w)
 	if ev.State != evidence.StateAvailable || ev.Value != 99 {
 		t.Errorf("got %+v, want max 99 (points after the window dropped)", ev)
@@ -204,6 +206,69 @@ func TestPointsOutsideWindowDropped(t *testing.T) {
 	ev = s.Collect(context.Background(), query("first"), target, w)
 	if ev.Value != 69 {
 		t.Errorf("first = %v, want 69 (points before the window dropped)", ev.Value)
+	}
+}
+
+// TestConstructedGridEndsAtWindowEnd: Prometheus evaluates at start,
+// start+step, … up to end. The request's start is moved forward so that the
+// last evaluation falls exactly at the window's end; otherwise the newest
+// point could be up to a step older than the end and a short maxAge would
+// call a healthy series missing. The server below answers like Prometheus:
+// one point per evaluation time of the requested grid.
+func TestConstructedGridEndsAtWindowEnd(t *testing.T) {
+	var gotStart, gotEnd, gotStep int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query()
+		var err error
+		if gotStart, err = strconv.ParseInt(v.Get("start"), 10, 64); err != nil {
+			t.Errorf("start %q: %v", v.Get("start"), err)
+		}
+		if gotEnd, err = strconv.ParseInt(v.Get("end"), 10, 64); err != nil {
+			t.Errorf("end %q: %v", v.Get("end"), err)
+		}
+		if gotStep, err = strconv.ParseInt(v.Get("step"), 10, 64); err != nil || gotStep <= 0 {
+			t.Errorf("step %q: %v", v.Get("step"), err)
+			return
+		}
+		var points []string
+		for at := gotStart; at <= gotEnd; at += gotStep {
+			points = append(points, fmt.Sprintf(`[%d,"%d"]`, at, at-gotStart))
+		}
+		_, _ = w.Write(matrix(strings.Join(points, ",")))
+	}))
+	t.Cleanup(srv.Close)
+
+	end := time.Unix(1796318647, 0)
+	// 59.5 minutes: the step is 59 s, and 3,570 s is not a multiple of it.
+	w := evidence.Window{Start: end.Add(-3570 * time.Second), End: end}
+	q := query("last")
+	q.MaxAge = 15 * time.Second
+	ev := (&Source{URL: srv.URL}).Collect(context.Background(), q, target, w)
+
+	if gotStep != 59 || gotEnd != end.Unix() {
+		t.Fatalf("request: start %d end %d step %d; want end %d, step 59", gotStart, gotEnd, gotStep, end.Unix())
+	}
+	if (gotEnd-gotStart)%gotStep != 0 || gotStart < w.Start.Unix() || gotStart-w.Start.Unix() >= gotStep {
+		t.Errorf("request start %d: want the latest grid start not before %d with (end-start) %% step == 0", gotStart, w.Start.Unix())
+	}
+	if ev.State != evidence.StateAvailable || !ev.ObservedAt.Equal(end) {
+		t.Errorf("got %+v, want available, observed at the window end %v", ev, end)
+	}
+	if !ev.Start.Equal(w.Start) || !ev.End.Equal(w.End) {
+		t.Errorf("evidence window [%v, %v], want the investigation's [%v, %v]", ev.Start, ev.End, w.Start, w.End)
+	}
+}
+
+// TestConstructedPointsBeforeTheGridDropped: points are kept only inside the
+// window actually requested, [start', end].
+func TestConstructedPointsBeforeTheGridDropped(t *testing.T) {
+	end := time.Unix(1796318647, 0)
+	w := evidence.Window{Start: end.Add(-3570 * time.Second), End: end} // start' = end - 3540 s
+	inside := end.Add(-3540 * time.Second).Unix()
+	srv := serve(t, 200, matrix(fmt.Sprintf(`[%d,"1"],[%d,"2"],[%d,"3"]`, w.Start.Unix()+10, inside, end.Unix())))
+	ev := (&Source{URL: srv.URL}).Collect(context.Background(), query("first"), target, w)
+	if ev.State != evidence.StateAvailable || ev.Value != 2 || ev.ObservedAt.Unix() != inside {
+		t.Errorf("first = %+v, want 2 observed at %d (the point before the requested start dropped)", ev, inside)
 	}
 }
 

@@ -242,8 +242,12 @@ loaded.
 
 - **Prometheus**: `query_range` at the configured address, one query at a time.
   The window ends when the investigation starts and begins at the later of
-  15 minutes before the alert started and one hour before the end; the step is
-  the larger of 15 s and window / 60. A result must be exactly one series.
+  15 minutes before the alert started and one hour before the end, both in
+  whole seconds; the step is the larger of 15 s and window / 60. The start sent
+  to Prometheus is moved forward by less than one step so that the window is a
+  whole number of steps: Prometheus evaluates at start, start + step, …, so the
+  last evaluation falls exactly at the window's end. A result must be exactly
+  one series.
   A response larger than 1 MiB is a `bad_response` error.
 - **Kubernetes**: the target Deployment (`get`) and the events of the target's
   namespace (`list`), in the namespace of the service named in the

@@ -334,9 +334,11 @@ func decisionRecord(d playbook.Decision) v1alpha1.DecisionRecord {
 }
 
 // Window is the time range an investigation reads: from 15 minutes before the
-// alert started, but no more than an hour back, to now.
+// alert started, but no more than an hour back, to now. Both ends are whole
+// seconds, as Prometheus is asked and as status stores them.
 func Window(startsAt, now time.Time) evidence.Window {
-	start := startsAt.Add(-lookBack)
+	now = now.Truncate(time.Second)
+	start := startsAt.Truncate(time.Second).Add(-lookBack)
 	if earliest := now.Add(-maxWindow); start.Before(earliest) {
 		start = earliest
 	}

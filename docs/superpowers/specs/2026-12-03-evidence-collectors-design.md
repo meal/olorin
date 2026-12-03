@@ -174,8 +174,12 @@ query's `maxAge`, default two minutes. Replay output must not change.
 - Address and an optional bearer-token file come from configuration. The
   operator never contacts an address taken from an alert.
 - Window: end = the moment the investigation starts; start = the later of
-  (alert start − 15 min) and (end − 1 h). Step = the larger of 15 s and
-  window ÷ 60.
+  (alert start − 15 min) and (end − 1 h); both truncated to whole seconds.
+  Step = the larger of 15 s and window ÷ 60. Prometheus evaluates at start,
+  start + step, … ≤ end, so the request's start is
+  `end − ⌊(end − start) ÷ step⌋ · step`: the last evaluation is exactly at the
+  window's end, and a short `maxAge` cannot call a healthy series missing.
+  Points are kept inside that requested range.
 - Per query: 5 s timeout (also sent as the server-side `timeout`), response
   body capped at 1 MiB.
 - Exactly one series that passes the shared freshness rule → `available`.

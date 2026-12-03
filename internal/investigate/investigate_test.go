@@ -1333,6 +1333,12 @@ func TestWindow(t *testing.T) {
 			}
 		})
 	}
+	t.Run("sub-second times are truncated to whole seconds", func(t *testing.T) {
+		w := Window(now.Add(-10*time.Minute+300*time.Millisecond), now.Add(700*time.Millisecond))
+		if !w.Start.Equal(now.Add(-25*time.Minute)) || !w.End.Equal(now) {
+			t.Errorf("Window = [%v, %v], want [%v, %v]", w.Start, w.End, now.Add(-25*time.Minute), now)
+		}
+	})
 }
 
 func TestMetrics(t *testing.T) {

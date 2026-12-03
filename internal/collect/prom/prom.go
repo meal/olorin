@@ -47,6 +47,15 @@ func Step(w evidence.Window) time.Duration {
 	return max(step, minStep)
 }
 
+// gridStart is the start sent to Prometheus: the latest time not before
+// w.Start from which whole steps reach w.End exactly. Prometheus evaluates at
+// start, start+step, … ≤ end, so the last evaluation is then at the window's
+// end and no newer state can fall between it and the end.
+func gridStart(w evidence.Window, step time.Duration) time.Time {
+	steps := w.End.Sub(w.Start) / step
+	return w.End.Add(-steps * step)
+}
+
 // defaultClient has dial and TLS timeouts; the per-query context bounds the rest.
 var defaultClient = &http.Client{Transport: &http.Transport{
 	Proxy:               http.ProxyFromEnvironment,
@@ -104,7 +113,8 @@ func cut(s string) string {
 	return s[:n]
 }
 
-// fetch returns the single series' points inside the window, or a failure.
+// fetch returns the single series' points inside the requested grid
+// [gridStart, w.End], or a failure. w is in whole seconds.
 func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]evidence.Sample, *readError) {
 	timeout := s.QueryTimeout
 	if timeout <= 0 {
@@ -124,12 +134,14 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	if err != nil {
 		return nil, fail(evidence.ClassUnreachable, "parse address: %v", err)
 	}
+	step := Step(w)
+	grid := evidence.Window{Start: gridStart(w, step), End: w.End}
 	u = u.JoinPath("api", "v1", "query_range")
 	u.RawQuery = url.Values{
 		"query":   {expr},
-		"start":   {strconv.FormatInt(w.Start.Unix(), 10)},
-		"end":     {strconv.FormatInt(w.End.Unix(), 10)},
-		"step":    {strconv.FormatInt(int64(Step(w)/time.Second), 10)},
+		"start":   {strconv.FormatInt(grid.Start.Unix(), 10)},
+		"end":     {strconv.FormatInt(grid.End.Unix(), 10)},
+		"step":    {strconv.FormatInt(int64(step/time.Second), 10)},
 		"timeout": {timeout.String()},
 	}.Encode()
 
@@ -176,7 +188,7 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	case len(body) > maxBody:
 		return nil, fail(evidence.ClassBadResponse, "response body is larger than %d bytes", maxBody)
 	}
-	return parse(body, w)
+	return parse(body, grid)
 }
 
 // transportClass maps a failed request to timeout (deadline, cancellation) or unreachable.
