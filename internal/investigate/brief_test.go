@@ -372,6 +372,20 @@ func TestBriefTamperedRecordIsRefused(t *testing.T) {
 		{"evidence without a window", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Window = nil }},
 		{"complete without a decision", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Decision = nil }},
 		{"complete without a playbook", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Playbook = nil }},
+		{"condition no longer holds but the decision stays action", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Evidence[5].Value = "0.1"
+		}},
+		{"query decision flipped to action", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Evidence[6].Value = "100"
+		}},
+		{"query ID changed to another catalogue query", func(inc *v1alpha1.Incident) {
+			*inc.Status.Investigation = *partialIncident(k).Status.Investigation
+			inc.Status.Investigation.Decision.QueryID = "queue.enqueue_rate"
+		}},
+		{"hypothesis text changed", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Decision.Hypothesis = "The database is the cause."
+		}},
+		{"available without observedAt", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].ObservedAt = nil }},
 		{"unknown outcome", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Outcome = "Done" }},
 	}
 	for _, tt := range tests {
@@ -386,4 +400,19 @@ func TestBriefTamperedRecordIsRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A record that is consistent with its evidence renders even when the
+// decision is not the action.
+func TestBriefConsistentQueryDecisionRenders(t *testing.T) {
+	k := knowledge(t)
+	inc := storedIncident(k)
+	inc.Status.Investigation.Evidence[6].Value = "100"
+	inc.Status.Investigation.Decision = &v1alpha1.DecisionRecord{
+		Kind: "query", QueryID: "database.pool_connections_by_client", FailedCondition: "database.connection_wait_p95",
+		Hypothesis: "Workers are waiting for database connections; adding workers would add contention.",
+	}
+	out := renderBrief(t, inc, k)
+	mustContain(t, out, "Next step: Read: Database pool connections by client")
+	mustNotContain(t, out, "SetDeploymentReplicas")
 }

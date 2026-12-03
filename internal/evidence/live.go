@@ -26,6 +26,16 @@ const (
 	ClassForbidden      = "forbidden"
 )
 
+// IsClass reports whether c is one of the error classes above.
+func IsClass(c string) bool {
+	switch c {
+	case ClassUnreachable, ClassTimeout, ClassBadQuery, ClassMultipleSeries,
+		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden:
+		return true
+	}
+	return false
+}
+
 // DisabledSource stands in for a source the installation has not configured.
 type DisabledSource struct{ Name string }
 

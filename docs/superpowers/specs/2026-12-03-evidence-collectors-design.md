@@ -272,7 +272,9 @@ A print column shows the decision kind.
 
 - Reads the Incident through the Kubernetes API and the knowledge directory
   from disk, and prints the brief with the existing renderer. The stored
-  decision is used as recorded; it is not evaluated again.
+  decision is used as recorded and is not evaluated again; when the revisions
+  match it is cross-checked against the recorded evidence, and a record whose
+  decision does not follow from its evidence is refused.
 - Runs in the operator pod (`kubectl exec deploy/olorin -- /olorin brief
   <name>`), where namespace and knowledge path default to the operator's own,
   or on a workstation with `--kubeconfig`, `--namespace` and `--knowledge`.

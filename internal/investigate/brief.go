@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/meal/olorin/api/v1alpha1"
@@ -18,13 +19,6 @@ var ErrNoInvestigation = errors.New("incident has no investigation yet")
 
 // LiveExecutionNote words the line saying a proposed change is not executed.
 const LiveExecutionNote = "Olorin does not execute it"
-
-// errorClasses are the only error texts a stored record may carry.
-var errorClasses = map[string]bool{
-	evidence.ClassUnreachable: true, evidence.ClassTimeout: true, evidence.ClassBadQuery: true,
-	evidence.ClassMultipleSeries: true, evidence.ClassBadResponse: true, evidence.ClassNotANumber: true,
-	evidence.ClassSourceDisabled: true, evidence.ClassForbidden: true,
-}
 
 // Brief rebuilds the brief from the stored record. The stored decision is
 // used as recorded and never evaluated again. When the playbook or the
@@ -108,6 +102,9 @@ func recorded(inc *v1alpha1.Incident, inv *v1alpha1.Investigation, alert brief.A
 		}
 	}
 	if current != nil && current.Revision == inv.Playbook.Revision && inv.CatalogRevision == k.Catalog.Revision() {
+		if err := checkDecision(current, ev, inv.Decision); err != nil {
+			return brief.Brief{}, err
+		}
 		pb := *current
 		pb.Path = filepath.ToSlash(pb.Path)
 		if inv.Decision.FailedCondition != "" {
@@ -192,13 +189,13 @@ func evidenceOf(inv *v1alpha1.Investigation) ([]evidence.Evidence, error) {
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 				return nil, fmt.Errorf("evidence %s has value %q, which is not a finite number", r.ID, r.Value)
 			}
-			e.Value = v
-			if r.ObservedAt != nil {
-				e.ObservedAt = r.ObservedAt.Time
+			if r.ObservedAt == nil {
+				return nil, fmt.Errorf("evidence %s is available but has no observation time", r.ID)
 			}
+			e.Value, e.ObservedAt = v, r.ObservedAt.Time
 		case evidence.StateMissing:
 		case evidence.StateError:
-			if !errorClasses[r.ErrorClass] {
+			if !evidence.IsClass(r.ErrorClass) {
 				return nil, fmt.Errorf("evidence %s has unknown error class %q", r.ID, r.ErrorClass)
 			}
 			e.ErrorClass = r.ErrorClass
@@ -208,4 +205,18 @@ func evidenceOf(inv *v1alpha1.Investigation) ([]evidence.Evidence, error) {
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// checkDecision refuses a record whose decision the playbook, evaluated on
+// the recorded evidence, would not have produced. The result is only compared;
+// what is rendered is the stored decision.
+func checkDecision(pb *playbook.Playbook, ev []evidence.Evidence, stored *v1alpha1.DecisionRecord) error {
+	want := decisionRecord(playbook.Evaluate(pb, ev))
+	if want.Kind != stored.Kind || want.ActionID != stored.ActionID || want.QueryID != stored.QueryID ||
+		want.FailedCondition != stored.FailedCondition || want.Hypothesis != stored.Hypothesis ||
+		!slices.Equal(want.Missing, stored.Missing) {
+		return fmt.Errorf("stored decision (%s %s%s) does not follow from the stored evidence (playbook %s gives %s %s%s)",
+			stored.Kind, stored.ActionID, stored.QueryID, pb.ID, want.Kind, want.ActionID, want.QueryID)
+	}
+	return nil
 }
