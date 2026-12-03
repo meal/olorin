@@ -1,0 +1,3 @@
+retention: 168h
+maxOpenIncidents: 500
+sources: []

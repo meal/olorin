@@ -1,0 +1,11 @@
+retention: 168h
+maxOpenIncidents: 500
+sources:
+  - name: Bad_Name
+    type: grafana
+    tokenFile: /etc/olorin/tokens/grafana-staging
+    cluster: demo
+    environment: staging
+    serviceLabel: service
+    services: [demo-worker]
+    storedLabels: [alertname, service, severity]

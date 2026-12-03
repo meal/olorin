@@ -1,0 +1,11 @@
+retention: 0s
+maxOpenIncidents: 500
+sources:
+  - name: grafana-staging
+    type: grafana
+    tokenFile: /etc/olorin/tokens/grafana-staging
+    cluster: demo
+    environment: staging
+    serviceLabel: service
+    services: [demo-worker]
+    storedLabels: [alertname, service, severity]
