@@ -128,6 +128,35 @@ var placeholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 
 var knownPlaceholders = map[string]bool{"{{namespace}}": true, "{{service}}": true, "{{deployment}}": true}
 
+// strayBraces returns the offset of the first "{{" that does not start a
+// known placeholder or "}}" that does not end one, or -1. Overlapping pairs
+// count, so "{{namespace}}}" and "{{{namespace}}" are both refused.
+func strayBraces(expr string) int {
+	for i := 0; i+1 < len(expr); i++ {
+		switch expr[i : i+2] {
+		case "{{":
+			if !knownAt(expr[i:], strings.HasPrefix) {
+				return i
+			}
+		case "}}":
+			if !knownAt(expr[:i+2], strings.HasSuffix) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// knownAt reports whether at(s, p) holds for one of the known placeholders p.
+func knownAt(s string, at func(s, p string) bool) bool {
+	for p := range knownPlaceholders {
+		if at(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckLive applies the rules only the operator needs: every query names a
 // source, carries what that source reads and has a description. The error
 // names the query.
@@ -146,6 +175,9 @@ func (c *Catalog) CheckLive() error {
 				if !knownPlaceholders[p] {
 					return fmt.Errorf("query %q: unknown placeholder %s", id, p)
 				}
+			}
+			if i := strayBraces(q.Expr); i >= 0 {
+				return fmt.Errorf("query %q: %q at byte %d of expr is not part of {{namespace}}, {{service}} or {{deployment}}", id, q.Expr[i:i+2], i)
 			}
 		case SourceKubernetes:
 			if q.Read == "" {

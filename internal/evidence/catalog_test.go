@@ -2,6 +2,8 @@ package evidence
 
 import (
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,50 @@ func TestCheckLive(t *testing.T) {
 	}
 	if err := c.CheckLive(); err != nil {
 		t.Errorf("valid file: CheckLive = %v", err)
+	}
+}
+
+// TestCheckLiveRejectsStrayBraces: after the three known placeholders, no
+// "{{" or "}}" may be left in an expr, so a malformed placeholder can never
+// reach Prometheus half-replaced.
+func TestCheckLiveRejectsStrayBraces(t *testing.T) {
+	catalogWith := func(t *testing.T, expr string) *Catalog {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "queries.yaml")
+		doc := "queries:\n  - id: q\n    unit: s\n    aggregate: last\n    description: Q\n    source: prometheus\n    expr: " + strconv.Quote(expr) + "\n"
+		if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadCatalog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, expr := range []string{
+		`x{namespace="{{pod}"}`,
+		`x{namespace="{{namespace}}}"}`,
+		`x{namespace="{{{namespace}}"}`,
+		`x{namespace="{{"}`,
+		`x{namespace="}}"}`,
+		`x{a="{{ namespace }}"}`,
+	} {
+		t.Run(expr, func(t *testing.T) {
+			if err := catalogWith(t, expr).CheckLive(); err == nil || !strings.Contains(err.Error(), `"q"`) {
+				t.Errorf("CheckLive = %v, want an error naming the query", err)
+			}
+		})
+	}
+	for _, expr := range []string{
+		`max(x{namespace="{{namespace}}"})`,
+		`sum by (le) (rate(x{a="{{namespace}}",b="{{service}}",c="{{deployment}}"}[1m]))`,
+		`x{a=~"a{2}"}`,
+	} {
+		t.Run("accepts "+expr, func(t *testing.T) {
+			if err := catalogWith(t, expr).CheckLive(); err != nil {
+				t.Errorf("CheckLive = %v", err)
+			}
+		})
 	}
 }
 

@@ -203,7 +203,8 @@ Each catalogue entry has:
 
 `expr` may use exactly `{{namespace}}`, `{{service}}` and `{{deployment}}`,
 replaced as plain text with the values from the configuration (validated there,
-see above). Any other `{{...}}` fails loading. Query text is built from the
+see above). Any other `{{...}}`, and any `{{` or `}}` that is not part of one of
+the three (such as `{{pod}` or `{{namespace}}}`), fails loading. Query text is built from the
 catalogue and the configuration only; nothing from an alert enters a query. A
 catalogue query must not turn absence into zero (no `or vector(0)`): a metric
 without a value must show as missing.

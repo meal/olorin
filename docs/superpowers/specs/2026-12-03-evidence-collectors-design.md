@@ -119,7 +119,8 @@ queries:
 - Placeholders are exactly `{{namespace}}`, `{{service}}` and
   `{{deployment}}`, replaced as plain text. Their values come from the
   operator configuration and are validated there as DNS labels, so they cannot
-  change the meaning of a query. Any other `{{…}}` fails loading.
+  change the meaning of a query. Any other `{{…}}` fails loading, and so
+  does any `{{` or `}}` that is not part of a known placeholder.
 - Kubernetes reads are a closed list: `deployment.readyReplicas`,
   `deployment.desiredReplicas`, `deployment.updatedReplicas`,
   `deployment.unavailableReplicas`.
