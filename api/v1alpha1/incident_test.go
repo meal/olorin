@@ -296,6 +296,7 @@ func fullInvestigation() *v1alpha1.Investigation {
 		Timeline: []v1alpha1.TimelineEvent{
 			{Time: at(5), Type: "Normal", Object: "Deployment/demo-worker", Reason: "ScalingReplicaSet", Message: "Scaled up"},
 		},
+		TimelineState: v1alpha1.TimelineTruncated,
 	}
 }
 
@@ -353,6 +354,7 @@ func TestInvestigationIsBounded(t *testing.T) {
 		{"unknown outcome", func(inv *v1alpha1.Investigation) { inv.Outcome = "Done" }},
 		{"unknown state", func(inv *v1alpha1.Investigation) { inv.Evidence[0].State = "stale" }},
 		{"unknown kind", func(inv *v1alpha1.Investigation) { inv.Decision.Kind = "scale" }},
+		{"unknown timeline state", func(inv *v1alpha1.Investigation) { inv.TimelineState = "Lost" }},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

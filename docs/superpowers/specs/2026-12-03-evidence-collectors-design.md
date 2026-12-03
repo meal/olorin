@@ -208,7 +208,11 @@ query's `maxAge`, default two minutes. Replay output must not change.
   object and message are stored; control characters in the message become
   spaces and it is cut to 256 bytes. Event text is untrusted and is rendered under the existing "not verified against
   evidence" heading. A failed event list leaves the timeline empty and is
-  counted; it does not fail the investigation.
+  counted; it does not fail the investigation. When the run's deadline has
+  already passed the list is not called (and nothing is counted).
+  `timelineState` records `Complete`, `Truncated` or `Unavailable`, and the
+  brief says under its timeline heading when the timeline could not be read
+  or may be incomplete, so a missing timeline never reads as "none".
 
 Evidence IDs are `E1`, `E2`, … in the playbook's order, so later stages can
 append further records without renumbering.
@@ -295,6 +299,7 @@ investigation:
   timeline:            # at most 10
     - {time: …, type: Normal, object: Deployment/demo-worker,
        reason: ScalingReplicaSet, message: …}
+  timelineState: Complete | Truncated | Unavailable   # absent without evidence
 ```
 
 `Partial` means at least one evidence record is not `available`. Values are

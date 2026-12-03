@@ -197,6 +197,31 @@ func TestBriefCompleteRecord(t *testing.T) {
 	mustContain(t, out, "Timeline: recorded event text, not verified against evidence\n")
 }
 
+// TestBriefTimelineState: a record states whether its timeline is complete;
+// one written before the field existed renders as a complete one.
+func TestBriefTimelineState(t *testing.T) {
+	k := knowledge(t)
+	withState := func(state v1alpha1.TimelineState, events bool) *v1alpha1.Incident {
+		inc := storedIncident(k)
+		inc.Status.Investigation.TimelineState = state
+		if !events {
+			inc.Status.Investigation.Timeline = nil
+		}
+		return inc
+	}
+	old := renderBrief(t, storedIncident(k), k)
+	if got := renderBrief(t, withState(v1alpha1.TimelineComplete, true), k); got != old {
+		t.Errorf("Complete renders differently from a record without the field:\n%s\n---\n%s", got, old)
+	}
+	unavailable := renderBrief(t, withState(v1alpha1.TimelineUnavailable, false), k)
+	checkGolden(t, "unavailable", unavailable)
+	mustContain(t, unavailable, "Timeline: not available\nThe Kubernetes event list could not be read")
+	mustNotContain(t, unavailable, "Timeline: none")
+	truncated := renderBrief(t, withState(v1alpha1.TimelineTruncated, true), k)
+	checkGolden(t, "truncated", truncated)
+	mustContain(t, truncated, "may be incomplete", "Started container producer")
+}
+
 func TestBriefPrintsStoredValuesExactly(t *testing.T) {
 	k := knowledge(t)
 	inc := storedIncident(k)
@@ -368,6 +393,10 @@ func TestBriefTamperedRecordIsRefused(t *testing.T) {
 		}},
 		{"available without observedAt", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].ObservedAt = nil }},
 		{"unknown outcome", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Outcome = "Done" }},
+		{"unknown timeline state", func(inc *v1alpha1.Incident) { inc.Status.Investigation.TimelineState = "Lost" }},
+		{"unavailable timeline with events", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.TimelineState = v1alpha1.TimelineUnavailable
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

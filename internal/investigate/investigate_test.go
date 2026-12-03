@@ -515,6 +515,13 @@ func TestInvestigatesOnce(t *testing.T) {
 	if got := h.prom.firstTarget(); got != (evidence.Target{Namespace: "staging-demo", Service: "demo-worker", Deployment: "demo-worker"}) {
 		t.Errorf("source target = %+v", got)
 	}
+	// The harness configures no event list, so no event was read.
+	if inv.TimelineState != v1alpha1.TimelineUnavailable || inv.Timeline != nil {
+		t.Errorf("timeline %+v, state %q; want none, Unavailable", inv.Timeline, inv.TimelineState)
+	}
+	if got := testutil.ToFloat64(h.metrics.eventListFailures); got != 0 {
+		t.Errorf("event list failures = %v, want 0 (no list was attempted)", got)
+	}
 
 	// A repeat delivery changes the spec; the investigation is not run again.
 	promCalls, kubeCalls := h.prom.callCount(), h.kube.callCount()
@@ -637,8 +644,8 @@ func TestNoProcedure(t *testing.T) {
 	if inv.Outcome != v1alpha1.OutcomeNoProcedure {
 		t.Errorf("outcome = %s, want NoProcedure", inv.Outcome)
 	}
-	if inv.Evidence != nil || inv.Decision != nil || inv.Playbook != nil || inv.Timeline != nil {
-		t.Errorf("investigation = %+v, want no evidence, decision or playbook", inv)
+	if inv.Evidence != nil || inv.Decision != nil || inv.Playbook != nil || inv.Timeline != nil || inv.TimelineState != "" {
+		t.Errorf("investigation = %+v, want no evidence, decision, playbook or timeline", inv)
 	}
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
@@ -731,8 +738,8 @@ func TestNoTarget(t *testing.T) {
 	if inv.Outcome != v1alpha1.OutcomeNoTarget {
 		t.Errorf("outcome = %s, want NoTarget", inv.Outcome)
 	}
-	if inv.Evidence != nil || inv.Target != nil || inv.Decision != nil {
-		t.Errorf("investigation = %+v, want no evidence or target", inv)
+	if inv.Evidence != nil || inv.Target != nil || inv.Decision != nil || inv.TimelineState != "" {
+		t.Errorf("investigation = %+v, want no evidence, target or timeline state", inv)
 	}
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
@@ -932,8 +939,8 @@ func TestTimelineStored(t *testing.T) {
 		{Time: metav1.NewTime(at), Type: "Normal", Object: "Deployment/demo-worker", Reason: "ScalingReplicaSet", Message: "Scaled up replica set demo-worker-6d4 to 2"},
 		{Time: metav1.NewTime(at.Add(time.Minute)), Type: "Warning", Object: "Pod/demo-worker-6d4-x", Reason: "BackOff", Message: "Back-off restarting"},
 	}
-	if len(inv.Timeline) != len(want) {
-		t.Fatalf("timeline = %+v, want %+v", inv.Timeline, want)
+	if len(inv.Timeline) != len(want) || inv.TimelineState != v1alpha1.TimelineComplete {
+		t.Fatalf("timeline = %+v (%q), want %+v (Complete)", inv.Timeline, inv.TimelineState, want)
 	}
 	for i := range want {
 		g, w := inv.Timeline[i], want[i]
@@ -963,8 +970,8 @@ func TestTimelineFailureIsNotFatal(t *testing.T) {
 	h.create("inc-events-fail")
 	inv := h.await("inc-events-fail").Status.Investigation
 
-	if inv.Timeline != nil {
-		t.Errorf("timeline = %+v, want none", inv.Timeline)
+	if inv.Timeline != nil || inv.TimelineState != v1alpha1.TimelineUnavailable {
+		t.Errorf("timeline = %+v (%q), want none, Unavailable", inv.Timeline, inv.TimelineState)
 	}
 	if inv.Outcome != v1alpha1.OutcomeComplete || inv.Decision == nil || inv.Decision.Kind != "action" {
 		t.Errorf("outcome %s, decision %+v; want Complete with the action", inv.Outcome, inv.Decision)
@@ -987,14 +994,46 @@ func TestTimelineTruncatedIsStored(t *testing.T) {
 	h.create("inc-events-truncated")
 	inv := h.await("inc-events-truncated").Status.Investigation
 
-	if len(inv.Timeline) != 1 || inv.Timeline[0].Reason != "ScalingReplicaSet" {
-		t.Errorf("timeline = %+v, want the one event returned", inv.Timeline)
+	if len(inv.Timeline) != 1 || inv.Timeline[0].Reason != "ScalingReplicaSet" || inv.TimelineState != v1alpha1.TimelineTruncated {
+		t.Errorf("timeline = %+v (%q), want the one event returned, Truncated", inv.Timeline, inv.TimelineState)
 	}
 	if inv.Outcome != v1alpha1.OutcomeComplete {
 		t.Errorf("outcome = %s, want Complete", inv.Outcome)
 	}
 	if got := testutil.ToFloat64(h.metrics.eventListTruncations); got != 1 {
 		t.Errorf("event list truncations = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(h.metrics.eventListFailures); got != 0 {
+		t.Errorf("event list failures = %v, want 0", got)
+	}
+}
+
+// TestTimelineNotReadAfterDeadline: once the run's deadline has passed the
+// event list is not called; the timeline is Unavailable and no failure is
+// counted.
+func TestTimelineNotReadAfterDeadline(t *testing.T) {
+	h := newHarness(t)
+	h.prom.delay, h.kube.delay = 150*time.Millisecond, 150*time.Millisecond
+	h.deadline = 300 * time.Millisecond
+	var mu sync.Mutex
+	listed := 0
+	h.timeline = func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		listed++
+		return nil, nil
+	}
+	h.start()
+	h.create("inc-late-events")
+	inv := h.await("inc-late-events").Status.Investigation
+
+	mu.Lock()
+	defer mu.Unlock()
+	if listed != 0 {
+		t.Errorf("event list called %d times after the deadline, want 0", listed)
+	}
+	if inv.TimelineState != v1alpha1.TimelineUnavailable || inv.Timeline != nil {
+		t.Errorf("timeline %+v, state %q; want none, Unavailable", inv.Timeline, inv.TimelineState)
 	}
 	if got := testutil.ToFloat64(h.metrics.eventListFailures); got != 0 {
 		t.Errorf("event list failures = %v, want 0", got)

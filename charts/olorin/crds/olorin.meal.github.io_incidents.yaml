@@ -362,6 +362,16 @@ spec:
                       type: object
                     maxItems: 10
                     type: array
+                  timelineState:
+                    description: |-
+                      TimelineState says whether the timeline is complete. Set when the
+                      investigation read evidence; absent for NoProcedure and NoTarget and in
+                      records written before the field existed.
+                    enum:
+                    - Complete
+                    - Truncated
+                    - Unavailable
+                    type: string
                   window:
                     description: Window is the time range the evidence covers.
                     properties:

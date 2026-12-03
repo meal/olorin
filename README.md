@@ -262,7 +262,10 @@ loaded.
   those and the cut is counted in `olorin_investigation_event_list_truncations_total`.
   A failed list leaves the timeline empty and is counted in
   `olorin_investigation_event_list_failures_total`; the investigation still
-  completes.
+  completes. When the run's deadline has passed before the events are read,
+  they are not read at all (and no failure is counted). `timelineState`
+  records which of these happened, and the brief says so under its timeline
+  heading: an unreadable timeline is never shown as "none".
 
 ### Running an investigation
 
@@ -296,7 +299,12 @@ result, which describes the system at alert time.
   not available and the condition that blocked an action. An action is
   proposed only when all of the playbook's evidence is available and every
   condition holds.
-- `timeline`: see above.
+- `timeline`: see above, and `timelineState`: `Complete` (every event in the
+  namespace was listed), `Truncated` (more than 2,000 events; the timeline
+  holds those found and may be incomplete) or `Unavailable` (the list failed,
+  or the deadline had passed). Set whenever evidence was read; absent for
+  `NoProcedure` and `NoTarget`. A record written before this field existed
+  renders as `Complete`; `olorin brief` refuses an unknown state.
 
 A value is current only if its newest point is not older than `maxAge`; an
 older series is `missing`, except for `aggregate: first`, which may be old.

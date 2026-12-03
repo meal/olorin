@@ -32,6 +32,10 @@ func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 	}
 	alert := alertOf(inc, inv)
 	tl := timelineOf(inv)
+	tlState, err := timelineStateOf(inv.TimelineState)
+	if err != nil {
+		return brief.Brief{}, err
+	}
 	cat := k.Catalog
 
 	var b brief.Brief
@@ -51,7 +55,22 @@ func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 		return brief.Brief{}, fmt.Errorf("stored investigation has unknown outcome %q", inv.Outcome)
 	}
 	b.ExecutionNote = LiveExecutionNote
+	b.TimelineState = tlState
 	return b, nil
+}
+
+// timelineStateOf maps a stored timeline state to the brief's. A record
+// written before the field existed has none and renders as complete.
+func timelineStateOf(s v1alpha1.TimelineState) (string, error) {
+	switch s {
+	case "", v1alpha1.TimelineComplete:
+		return "", nil
+	case v1alpha1.TimelineTruncated:
+		return brief.TimelineTruncated, nil
+	case v1alpha1.TimelineUnavailable:
+		return brief.TimelineUnavailable, nil
+	}
+	return "", fmt.Errorf("stored investigation has unknown timeline state %q", s)
 }
 
 func alertOf(inc *v1alpha1.Incident, inv *v1alpha1.Investigation) brief.Alert {

@@ -209,7 +209,8 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	d := decisionRecord(playbook.Evaluate(pb, evs))
 	inv.Decision = &d
 	var listErr error
-	inv.Timeline, listErr, n.eventsTruncated = r.timeline(ctx, target, w)
+	inv.Timeline, inv.TimelineState, listErr = r.timeline(ctx, target, w)
+	n.eventsTruncated = inv.TimelineState == v1alpha1.TimelineTruncated
 	if n.eventsFailed = listErr != nil; n.eventsFailed {
 		log.Info("event list failed; the timeline is left empty", "namespace", target.Namespace, "error", listErr.Error())
 	}
@@ -236,9 +237,7 @@ func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.T
 			State: evidence.StateError, ErrorClass: class,
 		}
 	}
-	// ctx.Err() turns non-nil only once the deadline's timer has fired; the
-	// clock decides first.
-	if dl, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(dl)) {
+	if expired(ctx) {
 		return unsent(evidence.ClassTimeout)
 	}
 	if class, ok := down[q.Source]; ok {
@@ -268,26 +267,37 @@ func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.T
 	return ev
 }
 
+// expired reports whether ctx's deadline has passed. ctx.Err() turns
+// non-nil only once the deadline's timer has fired; the clock decides first.
+func expired(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return ctx.Err() != nil || (ok && !time.Now().Before(dl))
+}
+
 // timeline lists the events about the target. A truncated list is stored as
-// found; any other failure leaves the timeline empty and is returned.
-func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence.Window) (out []v1alpha1.TimelineEvent, failed error, truncated bool) {
-	if r.Timeline == nil {
-		return nil, nil, false
+// found. Any other failure leaves the timeline empty, Unavailable, and is
+// returned. Past the run's deadline, or without an event lister, nothing is
+// listed: the timeline is Unavailable and no failure is returned.
+func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence.Window) ([]v1alpha1.TimelineEvent, v1alpha1.TimelineState, error) {
+	if r.Timeline == nil || expired(ctx) {
+		return nil, v1alpha1.TimelineUnavailable, nil
 	}
+	state := v1alpha1.TimelineComplete
 	events, err := r.Timeline(ctx, t, w)
 	switch {
 	case errors.Is(err, kube.ErrTruncated):
-		truncated = true
+		state = v1alpha1.TimelineTruncated
 	case err != nil:
-		return nil, err, false
+		return nil, v1alpha1.TimelineUnavailable, err
 	}
+	var out []v1alpha1.TimelineEvent
 	events = events[max(0, len(events)-v1alpha1.MaxTimelineEvents):]
 	for _, e := range events {
 		out = append(out, v1alpha1.TimelineEvent{
 			Time: metav1.NewTime(e.Time), Type: e.Type, Object: e.Object, Reason: e.Reason, Message: e.Message,
 		})
 	}
-	return out, nil, truncated
+	return out, state, nil
 }
 
 // record is the stored form of one measurement. Value and ObservedAt are set

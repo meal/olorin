@@ -134,6 +134,15 @@ func Validate(b Brief) error {
 	if len(b.HistoryRefs) > 0 {
 		return fmt.Errorf("history references need a verified outcome record; none are supported yet")
 	}
+	switch b.TimelineState {
+	case "", TimelineTruncated:
+	case TimelineUnavailable:
+		if len(b.Timeline) > 0 {
+			return fmt.Errorf("a timeline that could not be read holds %d events", len(b.Timeline))
+		}
+	default:
+		return fmt.Errorf("unknown timeline state %q", b.TimelineState)
+	}
 	return nil
 }
 
@@ -210,10 +219,18 @@ func Render(b Brief) (string, error) {
 
 	// Event text comes from the cluster as written; it is not measured data.
 	w.WriteString("\nTimeline:")
-	if len(b.Timeline) == 0 {
-		w.WriteString(" none")
-	} else {
+	switch {
+	case b.TimelineState == TimelineUnavailable:
+		w.WriteString(" not available\nThe Kubernetes event list could not be read, so events are not shown.")
+	case len(b.Timeline) > 0:
 		w.WriteString(" recorded event text, not verified against evidence")
+	case b.TimelineState == TimelineTruncated:
+		w.WriteString(" none found")
+	default:
+		w.WriteString(" none")
+	}
+	if b.TimelineState == TimelineTruncated {
+		w.WriteString("\nThe timeline may be incomplete: the namespace held more than 2,000 events; the events found are shown.")
 	}
 	w.WriteString("\n")
 	for _, e := range b.Timeline {

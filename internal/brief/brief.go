@@ -69,8 +69,19 @@ type Brief struct {
 	HistoryRefs     []string // verified outcome records; none exist yet
 	NextStep        NextStep
 	Timeline        []Event
-	Evidence        []evidence.Evidence
+	// TimelineState is "" for a timeline that holds every event found (the
+	// replay's), TimelineTruncated or TimelineUnavailable.
+	TimelineState string
+	Evidence      []evidence.Evidence
 }
+
+// Timeline states other than complete.
+const (
+	// TimelineTruncated: more events existed than were listed.
+	TimelineTruncated = "truncated"
+	// TimelineUnavailable: the events could not be read; Timeline is empty.
+	TimelineUnavailable = "unavailable"
+)
 
 // ImpactNotAssessed is the impact statement used when no procedure matches.
 const ImpactNotAssessed = "No procedure matches this alert, so its impact has not been assessed."

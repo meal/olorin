@@ -129,6 +129,21 @@ const (
 	OutcomeNoTarget InvestigationOutcome = "NoTarget"
 )
 
+// TimelineState says how much of the event timeline could be read.
+// +kubebuilder:validation:Enum=Complete;Truncated;Unavailable
+type TimelineState string
+
+const (
+	// TimelineComplete means every event in the namespace was listed.
+	TimelineComplete TimelineState = "Complete"
+	// TimelineTruncated means the namespace held more events than were
+	// listed (2,000); the timeline holds those found and may be incomplete.
+	TimelineTruncated TimelineState = "Truncated"
+	// TimelineUnavailable means the events were not read: the list failed or
+	// the run's deadline had passed.
+	TimelineUnavailable TimelineState = "Unavailable"
+)
+
 // Investigation is the evidence read for one episode and the decision taken
 // from it.
 type Investigation struct {
@@ -161,6 +176,11 @@ type Investigation struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=10
 	Timeline []TimelineEvent `json:"timeline,omitempty"`
+	// TimelineState says whether the timeline is complete. Set when the
+	// investigation read evidence; absent for NoProcedure and NoTarget and in
+	// records written before the field existed.
+	// +optional
+	TimelineState TimelineState `json:"timelineState,omitempty"`
 }
 
 // TimeWindow is the closed range [start, end].
