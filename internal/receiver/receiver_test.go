@@ -454,6 +454,18 @@ func TestTokenFileProblems(t *testing.T) {
 		t.Errorf("blank token file, empty bearer: status = %d, want 401", code)
 	}
 
+	if os.Geteuid() != 0 {
+		h.writeToken(token)
+		if err := os.Chmod(h.tokenFile, 0); err != nil {
+			t.Fatal(err)
+		}
+		for _, auth := range []string{"Bearer " + token, "Bearer "} {
+			if code := h.do(http.MethodPost, path, auth, fixture(t, "firing")); code != http.StatusUnauthorized {
+				t.Errorf("unreadable token file, auth %q: status = %d, want 401", auth, code)
+			}
+		}
+	}
+
 	if err := os.Remove(h.tokenFile); err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +665,63 @@ func TestConflictRetriesExhausted(t *testing.T) {
 	if code := h.post(fixture(t, "firing-repeat")); code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", code)
 	}
-	if got := updates.Load(); got != ConflictRetries {
-		t.Errorf("update attempts = %d, want %d", got, ConflictRetries)
+	if got := updates.Load(); got != ConflictRetries+1 {
+		t.Errorf("update attempts = %d, want %d (one attempt plus %d retries)", got, ConflictRetries+1, ConflictRetries)
+	}
+	if got := testutil.ToFloat64(h.metrics.writeFailures); got != 1 {
+		t.Errorf("write-failure counter = %v, want 1", got)
+	}
+}
+
+func TestOpenIncidentLimitIsPerSource(t *testing.T) {
+	h := newHarness(t, 1)
+	otherToken := filepath.Join(t.TempDir(), "token-other")
+	if err := os.WriteFile(otherToken, []byte("other-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := h.cfg.Sources[0]
+	other.Name, other.TokenFile = "grafana-other", otherToken
+	h.cfg.Sources = append(h.cfg.Sources, other)
+
+	h.mustPost(body(t, constructedAlert(t, "fp-a1")))
+	if code := h.post(body(t, constructedAlert(t, "fp-a2"))); code != http.StatusInternalServerError {
+		t.Fatalf("source A over its limit: status = %d, want 500", code)
+	}
+	code := h.do(http.MethodPost, "/v1/webhooks/grafana/grafana-other", "Bearer other-token", body(t, constructedAlert(t, "fp-b1")))
+	if code != http.StatusOK {
+		t.Fatalf("source B under its own limit: status = %d, want 200", code)
+	}
+	if n := len(h.incidents()); n != 2 {
+		t.Errorf("got %d incidents, want 2", n)
+	}
+}
+
+func TestOpenIncidentLimitHoldsUnderConcurrency(t *testing.T) {
+	h := newHarness(t, 3)
+	const n = 20
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = h.post(body(t, constructedAlert(t, fmt.Sprintf("fp-%02d", i))))
+		}()
+	}
+	wg.Wait()
+	ok, refused := 0, 0
+	for _, c := range codes {
+		switch c {
+		case http.StatusOK:
+			ok++
+		case http.StatusInternalServerError:
+			refused++
+		}
+	}
+	if ok != 3 || refused != n-3 {
+		t.Errorf("200s = %d, 500s = %d, want 3 and %d", ok, refused, n-3)
+	}
+	if got := len(h.incidents()); got != 3 {
+		t.Errorf("got %d incidents, want exactly 3", got)
 	}
 }

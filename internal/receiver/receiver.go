@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,8 +30,9 @@ const (
 	MaxBodyBytes = 1 << 20
 	// MaxAlerts is how many alerts of one request are processed.
 	MaxAlerts = 200
-	// ConflictRetries is how often one alert's write is retried after a
-	// conflict or a concurrent create before it counts as failed.
+	// ConflictRetries is how often one alert's write is retried, after the
+	// first attempt, following a conflict or a vanished object before it
+	// counts as failed.
 	ConflictRetries = 5
 
 	routePrefix = "/v1/webhooks/grafana/"
@@ -48,6 +50,9 @@ type Receiver struct {
 	Config    *config.Config
 	Now       func() time.Time
 	Metrics   *Metrics
+
+	// mu serializes counting and creating new firing incidents.
+	mu sync.Mutex
 }
 
 // ServeHTTP implements http.Handler.
@@ -161,21 +166,15 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 
 // store creates the Incident of an episode, or merges the delivery into the
 // existing one. Concurrent deliveries for one episode converge: a lost create
-// becomes a merge, and a lost update is read and merged again.
+// becomes a merge, and a lost update is read and merged again, up to
+// ConflictRetries times after the first attempt.
 func (r *Receiver) store(ctx context.Context, ep episode) error {
 	key := client.ObjectKey{
 		Namespace: r.Namespace,
 		Name:      incident.Name(ep.id.Source, ep.id.Fingerprint, ep.id.StartsAt),
 	}
-	if ep.obs.State == v1alpha1.StateFiring {
-		if err := r.checkLimit(ctx, key); err != nil {
-			return err
-		}
-	}
-
-	var lastErr error
-	for range ConflictRetries {
-		inc := &v1alpha1.Incident{
+	newIncident := func() *v1alpha1.Incident {
+		return &v1alpha1.Incident{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: key.Namespace,
 				Name:      key.Name,
@@ -186,13 +185,31 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 			},
 			Spec: incident.New(ep.id, ep.obs),
 		}
-		err := r.Client.Create(ctx, inc)
-		if err == nil {
-			return nil
+	}
+
+	// A new firing incident is counted against the limit and created in one
+	// serialized step. Everything else bypasses the lock.
+	tryCreate := true
+	if ep.obs.State == v1alpha1.StateFiring {
+		created, err := r.createFiring(ctx, key, newIncident())
+		if err != nil || created {
+			return err
 		}
-		if !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create %s: %w", key.Name, err)
+		tryCreate = false // it exists: merge
+	}
+
+	var lastErr error
+	for range ConflictRetries + 1 {
+		if tryCreate {
+			err := r.Client.Create(ctx, newIncident())
+			if err == nil {
+				return nil
+			}
+			if !apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("create %s: %w", key.Name, err)
+			}
 		}
+		tryCreate = true
 
 		var existing v1alpha1.Incident
 		if err := r.Client.Get(ctx, key, &existing); err != nil {
@@ -207,7 +224,7 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 			return nil
 		}
 		existing.Spec = merged
-		err = r.Client.Update(ctx, &existing)
+		err := r.Client.Update(ctx, &existing)
 		if err == nil {
 			return nil
 		}
@@ -216,25 +233,30 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("store %s: gave up after %d attempts: %w", key.Name, ConflictRetries, lastErr)
+	return fmt.Errorf("store %s: gave up after %d retries: %w", key.Name, ConflictRetries, lastErr)
 }
 
-// checkLimit refuses a new firing incident while maxOpenIncidents objects are
-// firing. An incident that already exists is never refused: repeats and updates
-// always go through. The count is read from the API server, not from a cache.
-func (r *Receiver) checkLimit(ctx context.Context, key client.ObjectKey) error {
+// createFiring creates inc unless it already exists (created is false then) or
+// the source is at maxOpenIncidents (errLimit). The existence check, the count
+// and the create happen under one lock, so within a process the limit is exact.
+// The count is read from the API server, not from a cache, and covers only the
+// incidents of this source.
+func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *v1alpha1.Incident) (created bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	var existing v1alpha1.Incident
-	err := r.Client.Get(ctx, key, &existing)
-	if err == nil {
-		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("get %s: %w", key.Name, err)
+	switch err := r.Client.Get(ctx, key, &existing); {
+	case err == nil:
+		return false, nil
+	case !apierrors.IsNotFound(err):
+		return false, fmt.Errorf("get %s: %w", key.Name, err)
 	}
 
 	var list v1alpha1.IncidentList
-	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace)); err != nil {
-		return fmt.Errorf("count open incidents: %w", err)
+	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace),
+		client.MatchingLabels{v1alpha1.LabelSource: inc.Spec.Source}); err != nil {
+		return false, fmt.Errorf("count open incidents: %w", err)
 	}
 	open := 0
 	for i := range list.Items {
@@ -243,7 +265,15 @@ func (r *Receiver) checkLimit(ctx context.Context, key client.ObjectKey) error {
 		}
 	}
 	if open >= r.Config.MaxOpenIncidents {
-		return errLimit
+		return false, errLimit
 	}
-	return nil
+
+	switch err := r.Client.Create(ctx, inc); {
+	case err == nil:
+		return true, nil
+	case apierrors.IsAlreadyExists(err): // another replica won; merge instead
+		return false, nil
+	default:
+		return false, fmt.Errorf("create %s: %w", key.Name, err)
+	}
 }
