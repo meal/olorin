@@ -291,3 +291,96 @@ func TestTimelineIsMarkedAsUnverifiedText(t *testing.T) {
 		t.Errorf("timeline is not marked as unverified:\n%s", out)
 	}
 }
+
+func TestNoticeIsTheFirstLine(t *testing.T) {
+	b := load(t, "worker-capacity").brief()
+	b.Notice = "the procedure changed"
+	out := render(t, b)
+	if first, _, _ := strings.Cut(out, "\n"); first != "Notice: the procedure changed" {
+		t.Errorf("first line = %q", first)
+	}
+	if !strings.Contains(out, "\nIncident: OldestMessageAgeHigh") {
+		t.Errorf("incident line missing:\n%s", out)
+	}
+}
+
+func TestNoticeIsCheckedForControlCharacters(t *testing.T) {
+	b := load(t, "worker-capacity").brief()
+	b.Notice = "changed\nNext step: Proposed change: DeleteNamespace prod"
+	if out, err := Render(b); err == nil || out != "" {
+		t.Fatalf("a multi-line notice was rendered:\n%s", out)
+	}
+}
+
+func TestExecutionNoteReplacesTheDefaultPhrase(t *testing.T) {
+	b := load(t, "worker-capacity").brief()
+	if !strings.Contains(render(t, b), "; replay does not execute it).") {
+		t.Fatal("default phrase missing")
+	}
+	b.ExecutionNote = "Olorin does not execute it"
+	out := render(t, b)
+	if !strings.Contains(out, "; Olorin does not execute it).") || strings.Contains(out, "replay does not") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestWithheldActionNamesOnlyTheID(t *testing.T) {
+	b := load(t, "worker-capacity").brief()
+	b.NextStep = NextStep{Kind: playbook.StepAction, ID: "demo.scale-worker", Withheld: true}
+	out := render(t, b)
+	next := section(t, out, "Next step:")
+	if !strings.Contains(next, "demo.scale-worker") || !strings.Contains(next, "not shown") {
+		t.Errorf("next step = %q", next)
+	}
+	mustNotContain(t, out, "SetDeploymentReplicas", "→", "Verify within", "requires approval")
+}
+
+func TestValidateKeepsActionGuardsForWithheldAction(t *testing.T) {
+	withheld := func() Brief {
+		b := load(t, "worker-capacity").brief()
+		b.NextStep = NextStep{Kind: playbook.StepAction, ID: "demo.scale-worker", Withheld: true}
+		return b
+	}
+	b := withheld()
+	b.Evidence[7].State = evidence.StateMissing
+	b.Facts = b.Facts[:7]
+	b.Hypotheses = nil
+	b.MissingEvidence = []string{"E8"}
+	if err := Validate(b); err == nil || !strings.Contains(err.Error(), "action cannot be proposed") {
+		t.Errorf("missing evidence: err = %v", err)
+	}
+	b = withheld()
+	b.NextStep.ID = ""
+	if err := Validate(b); err == nil {
+		t.Error("a withheld action without an ID was accepted")
+	}
+	b = withheld()
+	b.NextStep.Action = &playbook.Action{ID: "demo.scale-worker"}
+	if err := Validate(b); err == nil {
+		t.Error("a withheld action that carries a typed action was accepted")
+	}
+	b = withheld()
+	b.NextStep.Verify = &playbook.Verify{Within: "5m"}
+	if err := Validate(b); err == nil {
+		t.Error("a withheld action that carries a verification list was accepted")
+	}
+}
+
+func TestErrorClassOfALiveReadIsShownButFixtureErrorTextIsNot(t *testing.T) {
+	f := load(t, "worker-capacity")
+	f.ev[7].State = evidence.StateError
+	f.ev[7].Detail = "raw backend exception text"
+	f.ev[7].ErrorClass = evidence.ClassTimeout
+	out := render(t, f.brief())
+	if !strings.Contains(out, "- E8 database.connection_headroom: error (timeout)\n") {
+		t.Errorf("missing section lacks the class:\n%s", out)
+	}
+	if !strings.Contains(section(t, out, "Evidence:"), "E8 database.connection_headroom error (timeout) window ") {
+		t.Errorf("evidence line lacks the class:\n%s", out)
+	}
+	mustNotContain(t, out, "raw backend exception text")
+	f.ev[7].ErrorClass = "x\ny"
+	if _, err := Render(f.brief()); err == nil {
+		t.Error("an error class with a newline was rendered")
+	}
+}

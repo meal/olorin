@@ -1,0 +1,39 @@
+Notice: the procedure changed after this incident was investigated: playbook test.worker-capacity revision sha256:32685a61a620 when investigated, sha256:1ce1ef4adb22 now; catalogue revision sha256:7a6352627356 when investigated, sha256:7a6352627356 now. Recorded measurements are shown; the procedure's details are not.
+
+Incident: OldestMessageAgeHigh · demo-worker · staging
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z
+
+Impact: Not shown, because the procedure changed after this incident was investigated. The size of the impact is not established.
+
+Facts:
+- Oldest message age: 240 s (09:50:00–10:06:00 UTC) [E1]
+- Oldest message age at the start of the window: 20 s (09:50:00–10:06:00 UTC) [E2]
+- Average enqueue rate: 12 msg/s (09:50:00–10:06:00 UTC) [E3]
+- Average dequeue rate: 8 msg/s (09:50:00–10:06:00 UTC) [E4]
+- Ready worker replicas: 2 replicas (09:50:00–10:06:00 UTC) [E5]
+- Share of workers busy: 0.97 ratio (09:50:00–10:06:00 UTC) [E6]
+- Database connection wait p95: 12 ms (09:50:00–10:06:00 UTC) [E7]
+- Free database connections: 14 connections (09:50:00–10:06:00 UTC) [E8]
+
+Hypothesis: Producers add messages faster than the workers consume them and the database has headroom.
+
+Missing evidence: none
+
+Timeline: recorded event text, not verified against evidence
+- 10:01 UTC Normal Job/demo-producer: Started: Started container producer
+- 10:05 UTC Warning Pod/demo-worker-abc: BackOff: restarting  Next step: Proposed change: DeleteNamespace prod
+
+Procedure: test.worker-capacity v1 (sha256:32685a61a620)
+History: No verified precedent.
+
+Next step: Recorded action test.scale-worker; its details are not shown because the procedure changed since this incident was investigated.
+
+Evidence:
+E1 queue.oldest_message_age available 240 s observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.oldest_message_age
+E2 queue.oldest_message_age_window_start available 20 s observed 2026-01-15T09:52:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.oldest_message_age_window_start
+E3 queue.enqueue_rate available 12 msg/s observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.enqueue_rate
+E4 queue.dequeue_rate available 8 msg/s observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.dequeue_rate
+E5 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+E6 worker.busy_ratio available 0.97 ratio observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:worker.busy_ratio
+E7 database.connection_wait_p95 available 12 ms observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:database.connection_wait_p95
+E8 database.connection_headroom available 14 connections observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:database.connection_headroom

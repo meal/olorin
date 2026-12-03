@@ -45,16 +45,21 @@ type RunbookRef struct {
 // NextStep is the single recommended step: a catalogue read or an allowed
 // action. Action and Verify are the typed structures an executor would use;
 // they are set only for an action step and are never executed by a brief.
+// Withheld marks an action step recorded by a procedure that has since
+// changed: it names the action ID only and carries no typed action.
 type NextStep struct {
-	Kind    playbook.StepKind
-	ID      string
-	Summary string
-	Action  *playbook.Action
-	Verify  *playbook.Verify
+	Kind     playbook.StepKind
+	ID       string
+	Summary  string
+	Action   *playbook.Action
+	Verify   *playbook.Verify
+	Withheld bool
 }
 
 // Brief is everything an on-call engineer is shown for one incident.
 type Brief struct {
+	Notice          string // printed as the first line when set
+	ExecutionNote   string // "" → "replay does not execute it"
 	Alert           Alert
 	Impact          Fact // statement; refs are [baseline, symptom] when both are available
 	Facts           []Fact
@@ -69,6 +74,12 @@ type Brief struct {
 
 // ImpactNotAssessed is the impact statement used when no procedure matches.
 const ImpactNotAssessed = "No procedure matches this alert, so its impact has not been assessed."
+
+// ImpactNothingMeasured is the impact statement when the service is not configured.
+const ImpactNothingMeasured = "Impact has not been assessed because nothing was measured."
+
+// ImpactWithheld is the impact statement when the procedure changed since the investigation.
+const ImpactWithheld = "Not shown, because the procedure changed after this incident was investigated."
 
 // Build assembles a brief from a decision and the evidence behind it.
 // pb may be nil when no procedure matches; the brief then recommends nothing.
@@ -88,7 +99,7 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 			continue
 		}
 		available[e.QueryID] = e.ID
-		b.Facts = append(b.Facts, Fact{Label: describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
+		b.Facts = append(b.Facts, Fact{Label: Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
 	}
 
 	if pb == nil {
@@ -114,7 +125,7 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 		if d.FailedCondition != nil {
 			h.EvidenceRefs = appendRef(h.EvidenceRefs, available[d.FailedCondition.Evidence])
 		}
-		b.NextStep = NextStep{Kind: d.Kind, ID: d.QueryID, Summary: "Read: " + describe(cat, d.QueryID)}
+		b.NextStep = NextStep{Kind: d.Kind, ID: d.QueryID, Summary: "Read: " + Describe(cat, d.QueryID)}
 	}
 	if h.Text != "" {
 		b.Hypotheses = []Hypothesis{h}
@@ -129,7 +140,9 @@ func appendRef(refs []string, id string) []string {
 	return append(refs, id)
 }
 
-func describe(cat *evidence.Catalog, queryID string) string {
+// Describe is the catalogue's description of a query, or its ID when the
+// catalogue has none.
+func Describe(cat *evidence.Catalog, queryID string) string {
 	if q, ok := cat.Query(queryID); ok && q.Description != "" {
 		return q.Description
 	}

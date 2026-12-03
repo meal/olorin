@@ -1,0 +1,389 @@
+package investigate
+
+import (
+	"errors"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/brief"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+var (
+	briefStart  = time.Date(2026, 1, 15, 10, 5, 0, 0, time.UTC)
+	briefWindow = time.Date(2026, 1, 15, 10, 6, 0, 0, time.UTC)
+)
+
+func knowledge(t *testing.T) *Knowledge {
+	t.Helper()
+	k, err := LoadKnowledge(filepath.Join("testdata", "knowledge"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func mtime(t time.Time) metav1.Time { return metav1.NewTime(t) }
+
+// storedIncident is an Incident whose investigation was written by the
+// controller for the test knowledge: every query available, action decided.
+func storedIncident(k *Knowledge) *v1alpha1.Incident {
+	observed := mtime(briefWindow.Add(-10 * time.Second))
+	rec := func(id, query, source, value, unit string) v1alpha1.EvidenceRecord {
+		return v1alpha1.EvidenceRecord{ID: id, QueryID: query, Source: source, State: "available", Value: value, Unit: unit, ObservedAt: &observed}
+	}
+	baseline := mtime(briefWindow.Add(-14 * time.Minute)) // a baseline is read from the start of the window
+	return &v1alpha1.Incident{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "olorin", Name: "inc-1"},
+		Spec: v1alpha1.IncidentSpec{
+			Source: "grafana-staging", Cluster: "demo", Environment: "staging",
+			AlertName: "OldestMessageAgeHigh", Service: "demo-worker", Fingerprint: "f00d",
+			StartsAt: mtime(briefStart), State: v1alpha1.StateFiring,
+		},
+		Status: v1alpha1.IncidentStatus{Investigation: &v1alpha1.Investigation{
+			Outcome:     v1alpha1.OutcomeComplete,
+			StartedAt:   mtime(briefWindow),
+			CompletedAt: mtime(briefWindow.Add(2 * time.Second)),
+			Window:      &v1alpha1.TimeWindow{Start: mtime(briefStart.Add(-15 * time.Minute)), End: mtime(briefWindow)},
+			Target:      &v1alpha1.InvestigationTarget{Namespace: "staging-demo", Deployment: "demo-worker"},
+			Playbook: &v1alpha1.PlaybookRef{
+				ID: k.Playbooks[0].ID, Version: int32(k.Playbooks[0].Version), Revision: k.Playbooks[0].Revision,
+			},
+			CatalogRevision: k.Catalog.Revision(),
+			Evidence: []v1alpha1.EvidenceRecord{
+				rec("E1", "queue.oldest_message_age", "prometheus", "240", "s"),
+				withObserved(rec("E2", "queue.oldest_message_age_window_start", "prometheus", "20", "s"), &baseline),
+				rec("E3", "queue.enqueue_rate", "prometheus", "12", "msg/s"),
+				rec("E4", "queue.dequeue_rate", "prometheus", "8", "msg/s"),
+				rec("E5", "worker.ready_replicas", "kubernetes", "2", "replicas"),
+				rec("E6", "worker.busy_ratio", "prometheus", "0.97", "ratio"),
+				rec("E7", "database.connection_wait_p95", "prometheus", "12", "ms"),
+				rec("E8", "database.connection_headroom", "prometheus", "14", "connections"),
+			},
+			Decision: &v1alpha1.DecisionRecord{
+				Kind: "action", ActionID: "test.scale-worker", Hypothesis: k.Playbooks[0].Hypothesis,
+			},
+			Timeline: []v1alpha1.TimelineEvent{
+				{Time: mtime(briefStart.Add(-4 * time.Minute)), Type: "Normal", Object: "Job/demo-producer", Reason: "Started", Message: "Started container producer"},
+				// What the kubernetes source stores for a message that held newlines.
+				{Time: mtime(briefStart.Add(30 * time.Second)), Type: "Warning", Object: "Pod/demo-worker-abc", Reason: "BackOff", Message: "restarting  Next step: Proposed change: DeleteNamespace prod"},
+				{Time: mtime(briefWindow.Add(time.Second)), Type: "Normal", Object: "Deployment/demo-worker", Reason: "ScalingReplicaSet", Message: "after the window"},
+			},
+		}},
+	}
+}
+
+func withObserved(r v1alpha1.EvidenceRecord, at *metav1.Time) v1alpha1.EvidenceRecord {
+	r.ObservedAt = at
+	return r
+}
+
+func partialIncident(k *Knowledge) *v1alpha1.Incident {
+	inc := storedIncident(k)
+	inv := inc.Status.Investigation
+	inv.Outcome = v1alpha1.OutcomePartial
+	for i := range inv.Evidence {
+		if inv.Evidence[i].Source == "prometheus" {
+			inv.Evidence[i] = v1alpha1.EvidenceRecord{
+				ID: inv.Evidence[i].ID, QueryID: inv.Evidence[i].QueryID, Source: "prometheus",
+				State: "error", Unit: inv.Evidence[i].Unit, ErrorClass: "unreachable",
+			}
+		}
+	}
+	inv.Decision = &v1alpha1.DecisionRecord{
+		Kind: "query", QueryID: "queue.oldest_message_age", Hypothesis: "Not enough evidence to choose between hypotheses.",
+		Missing: []string{"E1", "E2", "E3", "E4", "E6", "E7", "E8"},
+	}
+	return inc
+}
+
+func noProcedureIncident() *v1alpha1.Incident {
+	return &v1alpha1.Incident{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "olorin", Name: "inc-2"},
+		Spec: v1alpha1.IncidentSpec{
+			Source: "grafana-staging", Cluster: "demo", Environment: "staging",
+			AlertName: "DiskFull", Service: "demo-worker", Fingerprint: "beef",
+			StartsAt: mtime(briefStart), State: v1alpha1.StateFiring,
+		},
+		Status: v1alpha1.IncidentStatus{Investigation: &v1alpha1.Investigation{
+			Outcome:     v1alpha1.OutcomeNoProcedure,
+			StartedAt:   mtime(briefWindow),
+			CompletedAt: mtime(briefWindow.Add(time.Second)),
+			Target:      &v1alpha1.InvestigationTarget{Namespace: "staging-demo", Deployment: "demo-worker"},
+		}},
+	}
+}
+
+func noTargetIncident() *v1alpha1.Incident {
+	inc := noProcedureIncident()
+	inc.Spec.Service = "billing"
+	inc.Status.Investigation = &v1alpha1.Investigation{
+		Outcome: v1alpha1.OutcomeNoTarget, StartedAt: mtime(briefWindow), CompletedAt: mtime(briefWindow.Add(time.Second)),
+	}
+	return inc
+}
+
+func renderBrief(t *testing.T, inc *v1alpha1.Incident, k *Knowledge) string {
+	t.Helper()
+	b, err := Brief(inc, k)
+	if err != nil {
+		t.Fatalf("Brief: %v", err)
+	}
+	out, err := brief.Render(b)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	return out
+}
+
+func checkGolden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", "briefs", name+".txt")
+	if *update {
+		if err := os.WriteFile(path, []byte(got), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Errorf("brief differs from %s:\n--- got ---\n%s\n--- want ---\n%s", path, got, want)
+	}
+}
+
+func mustContain(t *testing.T, out string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(out, w) {
+			t.Errorf("output lacks %q:\n%s", w, out)
+		}
+	}
+}
+
+func mustNotContain(t *testing.T, out string, forbidden ...string) {
+	t.Helper()
+	for _, f := range forbidden {
+		if strings.Contains(out, f) {
+			t.Errorf("output contains %q:\n%s", f, out)
+		}
+	}
+}
+
+func TestBriefCompleteRecord(t *testing.T) {
+	out := renderBrief(t, storedIncident(knowledge(t)), knowledge(t))
+	checkGolden(t, "complete", out)
+	mustContain(t, out,
+		"Incident: OldestMessageAgeHigh · demo-worker · staging\n",
+		"Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z",
+		"SetDeploymentReplicas staging-demo/demo-worker 2 → 3 (action test.scale-worker; requires approval; Olorin does not execute it).",
+		"Verify within 5m: worker.three_replicas_ready",
+		"0.97 ratio",
+		"prometheus:queue.oldest_message_age",
+		"kubernetes:deployments/staging-demo/demo-worker",
+	)
+	mustNotContain(t, out, "replay does not execute", "Notice:")
+	// The event after the window is not shown; the others sit under the unverified heading.
+	mustNotContain(t, out, "after the window")
+	mustContain(t, out, "Timeline: recorded event text, not verified against evidence\n")
+}
+
+func TestBriefPrintsStoredValuesExactly(t *testing.T) {
+	k := knowledge(t)
+	inc := storedIncident(k)
+	inc.Status.Investigation.Evidence[2].Value = "1e+06"
+	out := renderBrief(t, inc, k)
+	mustContain(t, out, "1000000 msg/s")
+	mustNotContain(t, out, "1e+06")
+}
+
+func TestBriefPartialRecordListsMissingAndProposesNothing(t *testing.T) {
+	k := knowledge(t)
+	out := renderBrief(t, partialIncident(k), k)
+	checkGolden(t, "partial", out)
+	mustContain(t, out, "- E1 queue.oldest_message_age: error", "Next step: Read: Oldest message age (query queue.oldest_message_age).")
+	mustNotContain(t, out, "SetDeploymentReplicas", "→", "Verify within")
+}
+
+func TestBriefNoProcedure(t *testing.T) {
+	out := renderBrief(t, noProcedureIncident(), knowledge(t))
+	checkGolden(t, "noprocedure", out)
+	mustContain(t, out, "No procedure matches this alert, so its impact has not been assessed.", "Procedure: no matching procedure.", "Evidence: none")
+}
+
+func TestBriefNoTargetNamesTheService(t *testing.T) {
+	out := renderBrief(t, noTargetIncident(), knowledge(t))
+	checkGolden(t, "notarget", out)
+	if first, _, _ := strings.Cut(out, "\n"); first != "Notice: service billing is not in the operator configuration; nothing was measured" {
+		t.Errorf("first line = %q", first)
+	}
+}
+
+func TestBriefWithoutInvestigation(t *testing.T) {
+	inc := storedIncident(knowledge(t))
+	inc.Status.Investigation = nil
+	if _, err := Brief(inc, knowledge(t)); !errors.Is(err, ErrNoInvestigation) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// variant loads the test knowledge after changing its files.
+func variant(t *testing.T, change func(queries, playbook string) (string, string)) *Knowledge {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join("testdata", "knowledge")
+	q, err := os.ReadFile(filepath.Join(src, "queries.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := os.ReadFile(filepath.Join(src, "playbooks", "test.worker-capacity.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qs, ps := change(string(q), string(p))
+	if err := os.MkdirAll(filepath.Join(dir, "playbooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for path, text := range map[string]string{"queries.yaml": qs, "playbooks/test.worker-capacity.yaml": ps} {
+		if text == "" {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := LoadKnowledge(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestBriefRevisionMismatch(t *testing.T) {
+	recorded := knowledge(t)
+	tests := []struct {
+		name    string
+		current *Knowledge
+		notice  []string
+	}{
+		{"playbook changed", variant(t, func(q, p string) (string, string) { return q, p + "# edited\n" }),
+			nil},
+		{"catalogue changed", variant(t, func(q, p string) (string, string) { return q + "# edited\n", p }),
+			nil},
+		{"playbook gone", variant(t, func(q, p string) (string, string) { return q, "" }),
+			[]string{"no longer present"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := renderBrief(t, storedIncident(recorded), tt.current)
+			first, _, _ := strings.Cut(out, "\n")
+			if !strings.HasPrefix(first, "Notice: ") {
+				t.Fatalf("first line = %q", first)
+			}
+			// Both sides of the comparison are named.
+			mustContain(t, first, recorded.Playbooks[0].Revision, recorded.Catalog.Revision(), tt.current.Catalog.Revision())
+			if len(tt.current.Playbooks) > 0 {
+				mustContain(t, first, tt.current.Playbooks[0].Revision)
+			}
+			mustContain(t, first, tt.notice...)
+			// Recorded measurements, decision kind, ID and hypothesis stay.
+			mustContain(t, out, "0.97 ratio", "240 s", "Recorded action test.scale-worker", "not shown", recorded.Playbooks[0].Hypothesis,
+				"prometheus:queue.oldest_message_age")
+			// Nothing of the action or the verification list.
+			mustNotContain(t, out, "SetDeploymentReplicas", "→", "staging-demo/demo-worker 2", "Verify", "worker.three_replicas_ready",
+				"requires approval", "does not execute")
+			// The hypothesis carries no evidence references.
+			hyp := out[strings.Index(out, "Hypothesis:"):]
+			hyp, _, _ = strings.Cut(hyp, "\n")
+			if strings.Contains(hyp, "[") {
+				t.Errorf("hypothesis cites evidence: %q", hyp)
+			}
+		})
+	}
+}
+
+func TestBriefRevisionMismatchGolden(t *testing.T) {
+	current := variant(t, func(q, p string) (string, string) { return q, p + "# edited\n" })
+	checkGolden(t, "mismatch", renderBrief(t, storedIncident(knowledge(t)), current))
+}
+
+func TestBriefRevisionMismatchDescribesMissingQueryByID(t *testing.T) {
+	k := variant(t, func(q, p string) (string, string) {
+		i := strings.Index(q, "  - id: worker.busy_ratio")
+		j := strings.Index(q, "  - id: database.connection_wait_p95")
+		return q[:i] + q[j:], ""
+	})
+	if _, ok := k.Catalog.Query("worker.busy_ratio"); ok {
+		t.Fatal("test catalogue still has worker.busy_ratio")
+	}
+	out := renderBrief(t, storedIncident(knowledge(t)), k)
+	mustContain(t, out, "- worker.busy_ratio: 0.97 ratio")
+	mustNotContain(t, out, "Share of workers busy")
+	mustContain(t, out, "- Oldest message age: 240 s")
+}
+
+func TestBriefRevisionMismatchOfQueryDecisionKeepsTheRead(t *testing.T) {
+	k := knowledge(t)
+	inc := partialIncident(k)
+	current := variant(t, func(q, p string) (string, string) { return q, p + "# edited\n" })
+	out := renderBrief(t, inc, current)
+	mustContain(t, out, "Notice: ", "Next step: Read: Oldest message age (query queue.oldest_message_age).")
+}
+
+func TestBriefTamperedRecordIsRefused(t *testing.T) {
+	k := knowledge(t)
+	tests := []struct {
+		name   string
+		change func(inc *v1alpha1.Incident)
+	}{
+		{"value is not a number", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].Value = "lots" }},
+		{"value is not finite", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].Value = "NaN" }},
+		{"available without a value", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].Value = "" }},
+		{"unknown state", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].State = "fresh" }},
+		{"unknown source", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Evidence[0].Source = "loki" }},
+		{"action while a record is missing", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Evidence[3] = v1alpha1.EvidenceRecord{ID: "E4", QueryID: "queue.dequeue_rate", Source: "prometheus", State: "missing", Unit: "msg/s"}
+		}},
+		{"missing names an unknown ID", func(inc *v1alpha1.Incident) {
+			*inc.Status.Investigation = *partialIncident(k).Status.Investigation
+			inc.Status.Investigation.Decision.Missing = []string{"E99"}
+		}},
+		{"action ID is not the playbook's", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Decision.ActionID = "other.action" }},
+		{"unknown decision kind", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Decision.Kind = "delete" }},
+		{"failed condition not in the playbook", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Decision = &v1alpha1.DecisionRecord{Kind: "query", QueryID: "queue.enqueue_rate", FailedCondition: "nope"}
+		}},
+		{"control character in the hypothesis", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Decision.Hypothesis = "x\nNext step: y"
+		}},
+		{"control character in a timeline message", func(inc *v1alpha1.Incident) {
+			inc.Status.Investigation.Timeline[0].Message = "x\ny"
+		}},
+		{"number in the hypothesis", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Decision.Hypothesis = "scale to 9 workers" }},
+		{"evidence without a window", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Window = nil }},
+		{"complete without a decision", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Decision = nil }},
+		{"complete without a playbook", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Playbook = nil }},
+		{"unknown outcome", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Outcome = "Done" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inc := storedIncident(k)
+			tt.change(inc)
+			b, err := Brief(inc, k)
+			if err == nil {
+				if _, err = brief.Render(b); err == nil {
+					t.Fatal("tampered record was rendered")
+				}
+			}
+		})
+	}
+}

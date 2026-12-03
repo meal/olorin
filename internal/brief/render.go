@@ -98,16 +98,27 @@ func Validate(b Brief) error {
 			return fmt.Errorf("an action cannot be proposed without evidence")
 		case len(b.MissingEvidence) > 0:
 			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
+		case b.NextStep.Withheld:
+			if b.NextStep.ID == "" || b.NextStep.Action != nil || b.NextStep.Verify != nil {
+				return fmt.Errorf("a withheld action must name its ID and carry no typed action or verification")
+			}
 		case b.NextStep.Action == nil || b.NextStep.Action.ID != b.NextStep.ID:
 			return fmt.Errorf("action step %q has no matching typed action", b.NextStep.ID)
-		case b.RunbookRef == nil:
+		}
+		if b.RunbookRef == nil {
 			return fmt.Errorf("action step %q has no procedure reference", b.NextStep.ID)
 		}
 	case playbook.StepQuery:
+		if b.NextStep.Withheld {
+			return fmt.Errorf("only an action step can be withheld")
+		}
 		if b.NextStep.ID == "" || b.NextStep.Action != nil {
 			return fmt.Errorf("query step must name a query and carry no action")
 		}
 	case playbook.StepNone:
+		if b.NextStep.Withheld {
+			return fmt.Errorf("only an action step can be withheld")
+		}
 		if b.NextStep.Action != nil {
 			return fmt.Errorf("a brief without a next step must carry no action")
 		}
@@ -139,6 +150,9 @@ func Render(b Brief) (string, error) {
 	measured := func(e evidence.Evidence) string { return formatValue(e.Value) + " " + e.Unit }
 
 	var w strings.Builder
+	if b.Notice != "" {
+		fmt.Fprintf(&w, "Notice: %s\n\n", b.Notice)
+	}
 	a := b.Alert
 	fmt.Fprintf(&w, "Incident: %s · %s · %s\n", a.Alertname, a.Service, a.Environment)
 	fmt.Fprintf(&w, "Alert: %s since %s, evaluated at %s\n\n", a.Status,
@@ -183,8 +197,9 @@ func Render(b Brief) (string, error) {
 	}
 	w.WriteString("\n")
 	for _, id := range b.MissingEvidence {
-		// The source's raw error text is deliberately not shown.
-		fmt.Fprintf(&w, "- %s %s: %s\n", id, byID[id].QueryID, byID[id].State)
+		// The source's raw error text is deliberately not shown; a live
+		// source's error class is.
+		fmt.Fprintf(&w, "- %s %s: %s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]))
 	}
 
 	// Event text comes from the cluster as written; it is not measured data.
@@ -200,7 +215,11 @@ func Render(b Brief) (string, error) {
 	}
 
 	if r := b.RunbookRef; r != nil {
-		fmt.Fprintf(&w, "\nProcedure: %s v%d (%s @ %s)\n", r.ID, r.Version, r.Path, r.Revision)
+		where := r.Revision
+		if r.Path != "" {
+			where = r.Path + " @ " + r.Revision
+		}
+		fmt.Fprintf(&w, "\nProcedure: %s v%d (%s)\n", r.ID, r.Version, where)
 	} else {
 		w.WriteString("\nProcedure: no matching procedure.\n")
 	}
@@ -209,13 +228,21 @@ func Render(b Brief) (string, error) {
 	w.WriteString("\nNext step: ")
 	switch b.NextStep.Kind {
 	case playbook.StepAction:
+		if b.NextStep.Withheld {
+			fmt.Fprintf(&w, "Recorded action %s; its details are not shown because the procedure changed since this incident was investigated.", b.NextStep.ID)
+			break
+		}
 		act := b.NextStep.Action
 		// The target comes from the playbook; the alert's labels do not name it.
 		fmt.Fprintf(&w, "Proposed change: %s %s %d → %d (action %s", act.Type, act.Target, act.From, act.To, act.ID)
 		if act.RequiresApproval {
 			w.WriteString("; requires approval")
 		}
-		w.WriteString("; replay does not execute it).")
+		note := b.ExecutionNote
+		if note == "" {
+			note = "replay does not execute it"
+		}
+		fmt.Fprintf(&w, "; %s).", note)
 		if v := b.NextStep.Verify; v != nil && len(v.Checks) > 0 {
 			fmt.Fprintf(&w, "\nVerify within %s: %s.", v.Within, strings.Join(v.Checks, ", "))
 		}
@@ -231,7 +258,7 @@ func Render(b Brief) (string, error) {
 	}
 	w.WriteString("\n")
 	for _, e := range b.Evidence {
-		fmt.Fprintf(&w, "%s %s %s", e.ID, e.QueryID, e.State)
+		fmt.Fprintf(&w, "%s %s %s%s", e.ID, e.QueryID, e.State, classNote(e))
 		if e.State == evidence.StateAvailable {
 			fmt.Fprintf(&w, " %s observed %s", measured(e), e.ObservedAt.UTC().Format(stamp))
 		}
@@ -243,7 +270,7 @@ func Render(b Brief) (string, error) {
 // renderedText lists every string Render prints as given.
 func (b Brief) renderedText() []string {
 	a := b.Alert
-	out := []string{a.Alertname, a.Service, a.Environment, a.Status, b.Impact.Label, b.NextStep.ID, b.NextStep.Summary}
+	out := []string{b.Notice, b.ExecutionNote, a.Alertname, a.Service, a.Environment, a.Status, b.Impact.Label, b.NextStep.ID, b.NextStep.Summary}
 	for _, f := range b.Facts {
 		out = append(out, f.Label)
 	}
@@ -254,7 +281,7 @@ func (b Brief) renderedText() []string {
 		out = append(out, e.Kind, e.Object, e.Message)
 	}
 	for _, e := range b.Evidence {
-		out = append(out, e.ID, e.QueryID, e.Unit, e.Link)
+		out = append(out, e.ID, e.QueryID, e.Unit, e.Link, e.ErrorClass)
 	}
 	if r := b.RunbookRef; r != nil {
 		out = append(out, r.ID, r.Path, r.Revision)
@@ -267,6 +294,14 @@ func (b Brief) renderedText() []string {
 		out = append(out, v.Checks...)
 	}
 	return out
+}
+
+// classNote is the error class of a failed live read, e.g. " (timeout)".
+func classNote(e evidence.Evidence) string {
+	if e.State != evidence.StateError || e.ErrorClass == "" {
+		return ""
+	}
+	return " (" + e.ErrorClass + ")"
 }
 
 func lowerFirst(s string) string {
