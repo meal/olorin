@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/meal/olorin/api/v1alpha1"
@@ -597,4 +599,61 @@ func TestResolvedBeatsStickySuperseded(t *testing.T) {
 
 	h.mustPost(fixture(t, "resolved"))
 	h.awaitPhase(older, v1alpha1.PhaseResolved)
+}
+
+// The mapper enqueues the object itself and only the siblings that are not
+// resolved: a resolved incident's phase does not depend on its series.
+func TestSiblingsSkipsResolvedEpisodes(t *testing.T) {
+	h := newHarness(t, time.Hour)
+	const startsMid = "2026-11-30T12:31:40Z"
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "resolved"))
+	h.mustPost(constructedFiring(t, fpDemo, startsMid))
+	h.mustPost(fixture(t, "refire"))
+	resolved, mid, late := nameOf(fpDemo, startsDemo), nameOf(fpDemo, startsMid), nameOf(fpDemo, startsLate)
+
+	r := &IncidentReconciler{Client: h.c, Retention: time.Hour, Now: h.clock.Now}
+	names := func(of string) []string {
+		inc, err := h.get(of)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, req := range r.siblings(context.Background(), &inc) {
+			out = append(out, req.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	sorted := func(s ...string) []string { slices.Sort(s); return s }
+
+	if got, want := names(late), sorted(late, mid); !slices.Equal(got, want) {
+		t.Errorf("siblings of the latest episode = %v, want %v (no resolved sibling)", got, want)
+	}
+	if got, want := names(resolved), sorted(resolved, mid, late); !slices.Equal(got, want) {
+		t.Errorf("siblings of the resolved episode = %v, want %v (itself and the open ones)", got, want)
+	}
+}
+
+// Updates fan out only when the spec changed (generation); a status write does
+// not. Creates and deletes always do.
+func TestSeriesEventsFilter(t *testing.T) {
+	p := seriesEvents()
+	obj := func(gen int64, phase v1alpha1.IncidentPhase) *v1alpha1.Incident {
+		inc := &v1alpha1.Incident{}
+		inc.Name, inc.Generation, inc.Status.Phase = "inc-x", gen, phase
+		return inc
+	}
+	if p.Update(event.UpdateEvent{ObjectOld: obj(1, ""), ObjectNew: obj(1, v1alpha1.PhaseFiring)}) {
+		t.Error("a status-only update passes the filter")
+	}
+	if !p.Update(event.UpdateEvent{ObjectOld: obj(1, v1alpha1.PhaseFiring), ObjectNew: obj(2, v1alpha1.PhaseFiring)}) {
+		t.Error("a spec update (new generation) is filtered out")
+	}
+	if !p.Create(event.CreateEvent{Object: obj(1, "")}) {
+		t.Error("a create is filtered out")
+	}
+	if !p.Delete(event.DeleteEvent{Object: obj(1, v1alpha1.PhaseFiring)}) {
+		t.Error("a delete is filtered out")
+	}
 }

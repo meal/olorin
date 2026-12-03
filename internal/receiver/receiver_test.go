@@ -1023,7 +1023,7 @@ func TestLimitHoldsWhenIncidentVanishesMidStore(t *testing.T) {
 					Service: "demo-worker", Fingerprint: "fp-x", StartsAt: clockStart,
 				}, incident.Observation{State: v1alpha1.StateFiring, ReceivedAt: clockStart})}
 				other.Namespace, other.Name = h.ns, "inc-x"
-				other.Labels = map[string]string{v1alpha1.LabelSource: sourceName}
+				other.Labels = map[string]string{v1alpha1.LabelSource: sourceName, v1alpha1.LabelState: "firing"}
 				if err = c.Create(ctx, other); err != nil {
 					return
 				}
@@ -1058,9 +1058,80 @@ func TestLimitIgnoresMislabelledIncidents(t *testing.T) {
 	}, incident.Observation{State: v1alpha1.StateFiring, ReceivedAt: clockStart})
 	obj := &v1alpha1.Incident{Spec: foreign}
 	obj.Namespace, obj.Name = h.ns, "inc-foreign"
-	obj.Labels = map[string]string{v1alpha1.LabelSource: sourceName}
+	obj.Labels = map[string]string{v1alpha1.LabelSource: sourceName, v1alpha1.LabelState: "firing"}
 	if err := h.c.Create(context.Background(), obj); err != nil {
 		t.Fatal(err)
 	}
 	h.mustPost(body(t, constructedAlert(t, "fp-a")))
+}
+
+// The object's state label follows spec.state.
+func TestStateLabelFollowsSpec(t *testing.T) {
+	h := newHarness(t, 10)
+	stateLabel := func(fp string) string {
+		return h.get(nameOf(fp, startsDemo)).Labels[v1alpha1.LabelState]
+	}
+	h.mustPost(fixture(t, "firing"))
+	if got := stateLabel(fpDemo); got != "firing" {
+		t.Errorf("after firing: state label = %q, want firing", got)
+	}
+	h.mustPost(fixture(t, "resolved"))
+	if got := stateLabel(fpDemo); got != "resolved" {
+		t.Errorf("after resolved: state label = %q, want resolved", got)
+	}
+	h.mustPost(fixture(t, "firing-repeat")) // late firing: stays resolved
+	if got := stateLabel(fpDemo); got != "resolved" {
+		t.Errorf("after a late firing: state label = %q, want resolved", got)
+	}
+
+	first := constructedAlert(t, "fp-resolved-first")
+	first["status"], first["endsAt"] = "resolved", "2026-11-30T12:40:00Z"
+	h.mustPost(body(t, first))
+	if got := stateLabel("fp-resolved-first"); got != "resolved" {
+		t.Errorf("created resolved: state label = %q, want resolved", got)
+	}
+}
+
+// The open-incident count reads only the source's firing incidents, however
+// many resolved ones retention still keeps.
+func TestLimitCountListsOnlyFiring(t *testing.T) {
+	h := newHarness(t, 3)
+	for i := range 6 {
+		a := constructedAlert(t, fmt.Sprintf("fp-resolved-%d", i))
+		a["status"], a["endsAt"] = "resolved", "2026-11-30T12:40:00Z"
+		h.mustPost(body(t, a))
+	}
+	h.mustPost(body(t, constructedAlert(t, "fp-open")))
+
+	var mu sync.Mutex
+	var selectors []string
+	var returned []int
+	h.useClient(interceptor.NewClient(h.watch, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			var lo client.ListOptions
+			lo.ApplyOptions(opts)
+			mu.Lock()
+			defer mu.Unlock()
+			if lo.LabelSelector != nil {
+				selectors = append(selectors, lo.LabelSelector.String())
+			}
+			if l, ok := list.(*v1alpha1.IncidentList); ok {
+				returned = append(returned, len(l.Items))
+			}
+			return err
+		},
+	}))
+	h.mustPost(body(t, constructedAlert(t, "fp-new")))
+
+	if len(returned) != 1 || returned[0] != 1 {
+		t.Errorf("count List returned %v items, want one List returning 1 (fp-open)", returned)
+	}
+	want := v1alpha1.LabelState + "=firing"
+	if len(selectors) != 1 || !strings.Contains(selectors[0], want) || !strings.Contains(selectors[0], v1alpha1.LabelSource+"="+sourceName) {
+		t.Errorf("count List selectors = %v, want source and %s", selectors, want)
+	}
+	if n := len(h.incidents()); n != 8 {
+		t.Errorf("got %d incidents, want 8", n)
+	}
 }

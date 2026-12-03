@@ -201,6 +201,7 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 				Labels: map[string]string{
 					v1alpha1.LabelSource:      ep.id.Source,
 					v1alpha1.LabelFingerprint: ep.id.Fingerprint,
+					v1alpha1.LabelState:       string(ep.obs.State),
 				},
 			},
 			Spec: incident.New(ep.id, ep.obs),
@@ -240,6 +241,11 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 			return nil
 		}
 		existing.Spec = merged
+		// The state label changes in the same write as spec.state.
+		if existing.Labels == nil {
+			existing.Labels = map[string]string{}
+		}
+		existing.Labels[v1alpha1.LabelState] = string(merged.State)
 		err = r.Client.Update(ctx, &existing)
 		if err == nil {
 			return nil
@@ -280,9 +286,10 @@ func (r *Receiver) lockFor(ctx context.Context, source string) (func(), error) {
 // createFiring creates inc unless it already exists (errExists) or its source
 // is at maxOpenIncidents (errLimit). The existence check, the count and the
 // create happen under the source's lock, so within a process the limit is
-// exact. The count is read from the API server, not from a cache. It covers
-// the source's incidents by label selector and by spec.source, because labels
-// are mutable.
+// exact. The count is read from the API server, not from a cache. It lists
+// only the source's firing incidents by label selector, so resolved incidents
+// kept for retention cost nothing, and re-checks spec.source and spec.state on
+// what it gets, because labels are mutable.
 func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *v1alpha1.Incident) error {
 	source := inc.Spec.Source
 	unlock, err := r.lockFor(ctx, source)
@@ -301,7 +308,10 @@ func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *
 
 	var list v1alpha1.IncidentList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace),
-		client.MatchingLabels{v1alpha1.LabelSource: source}); err != nil {
+		client.MatchingLabels{
+			v1alpha1.LabelSource: source,
+			v1alpha1.LabelState:  string(v1alpha1.StateFiring),
+		}); err != nil {
 		return fmt.Errorf("count open incidents: %w", err)
 	}
 	open := 0

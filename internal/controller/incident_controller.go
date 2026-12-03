@@ -11,8 +11,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/meal/olorin/api/v1alpha1"
@@ -31,28 +33,36 @@ type IncidentReconciler struct {
 	Now       func() time.Time
 }
 
-// SetupWithManager watches Incidents. A change to any Incident enqueues every
-// Incident of the same source and fingerprint, because a new episode changes
-// the phase of the earlier ones.
+// SetupWithManager watches Incidents. A create, a delete or a spec change of
+// an Incident enqueues it and the open Incidents of the same source and
+// fingerprint, because a new episode changes the phase of the earlier ones.
 func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("incident").
-		Watches(&v1alpha1.Incident{}, handler.EnqueueRequestsFromMapFunc(r.siblings)).
+		Watches(&v1alpha1.Incident{}, handler.EnqueueRequestsFromMapFunc(r.siblings),
+			builder.WithPredicates(seriesEvents())).
 		Complete(r)
 }
 
-// siblings maps an Incident to itself and every Incident of the same series.
+// seriesEvents passes creates and deletes, and updates only when the spec
+// changed (a new generation). Status writes, the controller's own included,
+// do not fan out; the controller asks for a later look through RequeueAfter.
+func seriesEvents() predicate.Predicate { return predicate.GenerationChangedPredicate{} }
+
+// siblings maps an Incident to itself and every Incident of the same series
+// that is not resolved. A resolved incident's phase never depends on its
+// series, so it is not enqueued for a sibling's change.
 func (r *IncidentReconciler) siblings(ctx context.Context, obj client.Object) []reconcile.Request {
 	reqs := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 	list, err := r.series(ctx, obj)
 	if err != nil {
 		// The object itself is still enqueued; the others are reached by the
-		// next event or resync.
+		// next event of the series or a controller restart.
 		ctrl.LoggerFrom(ctx).Error(err, "listing incidents of the same series", "incident", client.ObjectKeyFromObject(obj))
 		return reqs
 	}
 	for i := range list {
-		if list[i].Name != obj.GetName() {
+		if list[i].Name != obj.GetName() && list[i].Spec.State != v1alpha1.StateResolved {
 			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list[i])})
 		}
 	}
