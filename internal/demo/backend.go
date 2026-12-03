@@ -40,12 +40,12 @@ type message struct {
 	enqueuedAt time.Time
 }
 
-// worker is a client seen on the queue. It is alive while a request of it is
-// in flight or it was seen within LeaseTTL; it holds messages until it acks
+// worker is a client seen on the queue. It is alive while any request carrying
+// its ID (as worker or holder) is in flight or it was seen within LeaseTTL; it holds messages until it acks
 // them or stops being alive.
 type worker struct {
 	lastSeen time.Time
-	waiting  int
+	inflight int // requests in progress that carry this worker's ID
 	held     map[string]message
 }
 
@@ -68,7 +68,9 @@ type Backend struct {
 	queue   []message
 	workers map[string]*worker
 	pool    []connection
-	clients map[string]struct{} // every client that ever held a connection
+	// every client that ever held a connection; label cardinality is bounded
+	// only by the callers, which is acceptable for the demo
+	clients map[string]struct{}
 }
 
 // NewBackend returns a backend with a private metrics registry.
@@ -143,7 +145,7 @@ func (b *Backend) expireLocked(now time.Time) {
 
 	var back []message
 	for id, w := range b.workers {
-		if w.waiting > 0 || now.Before(w.lastSeen.Add(b.opts.LeaseTTL)) {
+		if w.inflight > 0 || now.Before(w.lastSeen.Add(b.opts.LeaseTTL)) {
 			continue
 		}
 		for _, m := range w.held {
@@ -173,7 +175,7 @@ func (b *Backend) nextExpiryLocked(now time.Time) (time.Duration, bool) {
 		consider(c.expires)
 	}
 	for _, w := range b.workers {
-		if w.waiting == 0 {
+		if w.inflight == 0 {
 			consider(w.lastSeen.Add(b.opts.LeaseTTL))
 		}
 	}
@@ -245,25 +247,24 @@ func (b *Backend) handleDequeue(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(wait)
 
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Expire first, so a worker whose lease already lapsed does not come back
+	// with stale held messages, whichever call of it arrives first.
+	b.expireLocked(b.opts.Now())
 	wk := b.workers[id]
 	if wk == nil {
 		wk = &worker{held: map[string]message{}}
 		b.workers[id] = wk
 	}
-	wk.waiting++
-	wk.lastSeen = b.opts.Now()
+	wk.inflight++
 	defer func() {
-		wk.waiting--
+		wk.inflight--
 		wk.lastSeen = b.opts.Now()
-		b.mu.Unlock()
 	}()
-	// The deferred unlock runs after the lock has been released and retaken
-	// around each wait below, so it always unlocks a held mutex.
+	last := false
 	for {
 		now := b.opts.Now()
 		b.expireLocked(now)
-		// expiry skips a worker with a request in flight, so wk is still the
-		// registered entry
 		wk.lastSeen = now
 		if len(b.queue) > 0 {
 			m := b.queue[0]
@@ -274,14 +275,20 @@ func (b *Backend) handleDequeue(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"id": m.id})
 			return
 		}
+		if last {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		changed := b.changed
 		untilExpiry, hasExpiry := b.nextExpiryLocked(now)
 		b.mu.Unlock()
 		more := b.await(r.Context(), changed, deadline, untilExpiry, hasExpiry)
 		b.mu.Lock()
 		if !more {
-			w.WriteHeader(http.StatusNoContent)
-			return
+			if r.Context().Err() != nil {
+				return
+			}
+			last = true // look once more at the deadline before giving up
 		}
 	}
 }
@@ -330,6 +337,16 @@ func (b *Backend) handleAcquire(w http.ResponseWriter, r *http.Request) {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.expireLocked(b.opts.Now())
+	if wk := b.workers[holder]; wk != nil {
+		// a worker blocked here is alive for as long as it waits
+		wk.inflight++
+		defer func() {
+			wk.inflight--
+			wk.lastSeen = b.opts.Now()
+		}()
+	}
+	last := false
 	for {
 		now := b.opts.Now()
 		b.expireLocked(now)
@@ -341,14 +358,20 @@ func (b *Backend) handleAcquire(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if last {
+			http.Error(w, "no connection free", http.StatusConflict)
+			return
+		}
 		changed := b.changed
 		untilExpiry, hasExpiry := b.nextExpiryLocked(now)
 		b.mu.Unlock()
 		more := b.await(r.Context(), changed, deadline, untilExpiry, hasExpiry)
 		b.mu.Lock()
 		if !more {
-			http.Error(w, "no connection free", http.StatusConflict)
-			return
+			if r.Context().Err() != nil {
+				return
+			}
+			last = true // look once more at the deadline before giving up
 		}
 	}
 }

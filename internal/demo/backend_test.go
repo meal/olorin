@@ -46,22 +46,50 @@ func start(t *testing.T, opts Options) (*Backend, *httptest.Server, *fakeClock) 
 	return b, srv, clock
 }
 
+// do reports transport errors with t.Errorf (safe from any goroutine) and
+// returns status -1.
 func do(t *testing.T, srv *httptest.Server, method, path string) (int, string) {
 	t.Helper()
 	req, err := http.NewRequest(method, srv.URL+path, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Errorf("%s %s: %v", method, path, err)
+		return -1, ""
 	}
 	resp, err := srv.Client().Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Errorf("%s %s: %v", method, path, err)
+		return -1, ""
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatal(err)
+		t.Errorf("%s %s: %v", method, path, err)
+		return -1, ""
 	}
 	return resp.StatusCode, string(body)
+}
+
+// eventually polls cond until it holds, failing after a generous deadline.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// inflight is the number of requests of worker id currently in progress on
+// the server, i.e. observably blocked there.
+func inflight(b *Backend, id string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if w := b.workers[id]; w != nil {
+		return w.inflight
+	}
+	return 0
 }
 
 func post(t *testing.T, srv *httptest.Server, path string) int {
@@ -125,7 +153,8 @@ func dequeue(t *testing.T, srv *httptest.Server, worker, wait string) (int, stri
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(body), `{"id":"`), `"}`)
 	if id == "" || strings.ContainsAny(id, `{}"`) {
-		t.Fatalf("dequeue body %q is not {\"id\":\"...\"}", body)
+		t.Errorf("dequeue body %q is not {\"id\":\"...\"}", body)
+		return -1, ""
 	}
 	return code, id
 }
@@ -189,7 +218,7 @@ func TestDequeueOrderIsFIFO(t *testing.T) {
 }
 
 func TestDequeueWaits(t *testing.T) {
-	_, srv, _ := start(t, Options{})
+	b, srv, _ := start(t, Options{})
 
 	type result struct {
 		code int
@@ -200,7 +229,7 @@ func TestDequeueWaits(t *testing.T) {
 		code, id := dequeue(t, srv, "w1", "2s")
 		done <- result{code, id}
 	}()
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, "dequeue to block", func() bool { return inflight(b, "w1") == 1 })
 	mustStatus(t, post(t, srv, "/enqueue"), http.StatusNoContent, "enqueue")
 	select {
 	case r := <-done:
@@ -221,13 +250,19 @@ func TestDequeueWaits(t *testing.T) {
 }
 
 func TestBlockedCallsReturnOnCancel(t *testing.T) {
-	_, srv, _ := start(t, Options{PoolSize: 1})
+	b, srv, _ := start(t, Options{PoolSize: 1})
 	mustStatus(t, acquire(t, srv, "worker", "w0", "0s"), http.StatusOK, "acquire")
 
-	for _, path := range []string{
-		"/dequeue?worker=w1&wait=30s",
-		"/pool/acquire?client=worker&holder=w1&wait=30s",
+	for _, c := range []struct{ id, path string }{
+		{"d1", "/dequeue?worker=d1&wait=30s"},
+		{"a1", "/pool/acquire?client=worker&holder=a1&wait=30s"},
 	} {
+		path := c.path
+		if c.id == "a1" {
+			// register the worker so its blocked acquire is observable
+			code, _ := dequeue(t, srv, "a1", "")
+			mustStatus(t, code, http.StatusNoContent, "register worker")
+		}
 		ctxDone := make(chan error, 1)
 		req, err := http.NewRequest(http.MethodPost, srv.URL+path, nil)
 		if err != nil {
@@ -241,7 +276,7 @@ func TestBlockedCallsReturnOnCancel(t *testing.T) {
 			}
 			ctxDone <- err
 		}()
-		time.Sleep(100 * time.Millisecond)
+		eventually(t, path+" to block", func() bool { return inflight(b, c.id) == 1 })
 		cancel()
 		select {
 		case err := <-ctxDone:
@@ -251,6 +286,8 @@ func TestBlockedCallsReturnOnCancel(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("%s: client did not return after cancel", path)
 		}
+		// the server-side handler must let go of the request too
+		eventually(t, path+" to be released", func() bool { return inflight(b, c.id) == 0 })
 	}
 	// the server side must have let go too: no connection leaked to the
 	// cancelled acquire, and srv.Close (in Cleanup) must not hang on handlers.
@@ -329,11 +366,13 @@ func TestLeaseExpiryFreesConnection(t *testing.T) {
 }
 
 func TestExpiredLeaseWakesBlockedAcquire(t *testing.T) {
-	_, srv, clock := start(t, Options{PoolSize: 1, LeaseTTL: 10 * time.Second})
+	b, srv, clock := start(t, Options{PoolSize: 1, LeaseTTL: 10 * time.Second})
 	mustStatus(t, acquire(t, srv, "worker", "dead", "0s"), http.StatusOK, "acquire")
+	code, _ := dequeue(t, srv, "next", "") // register the worker to observe it
+	mustStatus(t, code, http.StatusNoContent, "register worker")
 	done := make(chan int, 1)
 	go func() { done <- acquire(t, srv, "worker", "next", "20s") }()
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, "acquire to block", func() bool { return inflight(b, "next") == 1 })
 	clock.Advance(11 * time.Second)
 	// a release from another holder or any later call lets the waiter notice;
 	// the lease is expired lazily on the next call
@@ -394,7 +433,7 @@ func TestAnyCallRenewsMessageLease(t *testing.T) {
 }
 
 func TestWorkerBusyGauge(t *testing.T) {
-	_, srv, _ := start(t, Options{})
+	b, srv, _ := start(t, Options{})
 	busy := `demo_worker_busy{service="demo-worker",worker="w1"}`
 
 	done := make(chan string, 1)
@@ -402,7 +441,7 @@ func TestWorkerBusyGauge(t *testing.T) {
 		_, id := dequeue(t, srv, "w1", "10s")
 		done <- id
 	}()
-	time.Sleep(200 * time.Millisecond)
+	eventually(t, "dequeue to block", func() bool { return inflight(b, "w1") == 1 })
 	want(t, srv, busy, 0) // idle, waiting in dequeue
 
 	mustStatus(t, post(t, srv, "/enqueue"), http.StatusNoContent, "enqueue")
@@ -512,4 +551,63 @@ func TestDefaults(t *testing.T) {
 func contextWithCancel(req *http.Request) (*http.Request, func()) {
 	ctx, cancel := context.WithCancel(req.Context())
 	return req.WithContext(ctx), cancel
+}
+
+func TestAcquireBlockedPastTTLKeepsWorkerAlive(t *testing.T) {
+	b, srv, clock := start(t, Options{PoolSize: 1, LeaseTTL: 10 * time.Second})
+	busy := `demo_worker_busy{service="demo-worker",worker="w1"}`
+	post(t, srv, "/enqueue")
+	_, id := dequeue(t, srv, "w1", "")
+	mustStatus(t, acquire(t, srv, "reporting", "other", "0s"), http.StatusOK, "other takes the connection")
+
+	done := make(chan int, 1)
+	go func() { done <- acquire(t, srv, "worker", "w1", "30s") }()
+	eventually(t, "acquire to block", func() bool { return inflight(b, "w1") == 1 })
+
+	// stay blocked for 24 s of lease time, keeping the other holder's lease alive
+	for i := 0; i < 4; i++ {
+		clock.Advance(6 * time.Second)
+		mustStatus(t, post(t, srv, "/pool/renew?holder=other"), http.StatusNoContent, "renew other")
+	}
+	want(t, srv, busy, 1)
+	code, _ := dequeue(t, srv, "x", "")
+	mustStatus(t, code, http.StatusNoContent, "the held message must not be redelivered")
+
+	mustStatus(t, post(t, srv, "/pool/release?holder=other"), http.StatusNoContent, "release")
+	select {
+	case code := <-done:
+		mustStatus(t, code, http.StatusOK, "blocked acquire after the release")
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked acquire was not granted")
+	}
+	mustStatus(t, post(t, srv, "/ack?worker=w1&id="+id), http.StatusNoContent, "ack")
+}
+
+func TestLapsedWorkerDoesNotKeepStaleMessages(t *testing.T) {
+	_, srv, clock := start(t, Options{LeaseTTL: 10 * time.Second})
+	post(t, srv, "/enqueue")
+	post(t, srv, "/enqueue")
+	_, first := dequeue(t, srv, "w1", "")
+	clock.Advance(11 * time.Second)
+	// the lapsed worker's own next dequeue must see its message back in the
+	// queue, in front of the later one, not skip it
+	_, again := dequeue(t, srv, "w1", "")
+	if again != first {
+		t.Fatalf("got %q, want the requeued %q", again, first)
+	}
+	// and it holds exactly that one: the later message is still queued
+	_, other := dequeue(t, srv, "w2", "")
+	if other == first || other == "" {
+		t.Fatalf("second worker got %q", other)
+	}
+}
+
+func TestReleaseNeverRaisesFreeAbovePoolSize(t *testing.T) {
+	_, srv, _ := start(t, Options{PoolSize: 2})
+	mustStatus(t, acquire(t, srv, "worker", "w1", "0s"), http.StatusOK, "acquire")
+	for i := 0; i < 2; i++ {
+		mustStatus(t, post(t, srv, "/pool/release?holder=w1"), http.StatusNoContent, "release")
+	}
+	mustStatus(t, post(t, srv, "/pool/release?holder=nobody"), http.StatusNoContent, "release of nothing")
+	want(t, srv, "demo_pool_connections_free", 2)
 }
