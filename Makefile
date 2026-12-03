@@ -1,4 +1,4 @@
-.PHONY: test replay generate envtest-assets test-envtest image chart-lint
+.PHONY: test replay generate envtest-assets test-envtest image chart-lint e2e
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
@@ -35,3 +35,10 @@ image:
 # Lints the Helm chart with the example values and a placeholder Secret name.
 chart-lint:
 	helm lint charts/olorin --set tokens.existingSecret=olorin-tokens
+
+# Cluster smoke test: builds the image, creates a throw-away kind cluster with
+# its own kubeconfig, installs the chart and posts the captured payloads.
+# Needs Docker, helm and kubectl; kind runs through `go run`. Not part of
+# `make test`. The cluster is deleted on exit.
+e2e: image
+	hack/e2e.sh

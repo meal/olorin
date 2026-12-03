@@ -1,6 +1,6 @@
 # Incident lifecycle (Stage 1) — design
 
-Date: 2026-11-30 · Status: approved · Scope: RFC §12 row 3
+Date: 2026-11-30 · Status: implemented · Scope: RFC §12 row 3
 
 ## Intent
 
@@ -161,14 +161,16 @@ applies again, a bounded number of times. Two deliveries racing for the same
 episode therefore end in the same state in either order.
 
 **Open-incident limit.** The receiver counts objects with
-`spec.state: firing` — its own data, so the count does not depend on the
-controller having caught up. While that count is at `maxOpenIncidents`,
-creating a new *firing* incident is refused with 500 and counted in a metric.
-Creating an incident that arrives already resolved, and every update to an
-existing incident, always go through. Superseded incidents count until
-retention deletes them; a firing incident that never resolves counts until an
-operator deletes it or raises the limit. That is the intended fail-closed
-behaviour: at the limit Grafana keeps re-sending and the metric shows why.
+`spec.state: firing` for the same source — its own data, so the count does not
+depend on the controller having caught up. The limit, `maxOpenIncidents`, is
+per source, not across sources, and exact within one process (one replica).
+While that count is at the limit, creating a new *firing* incident is refused
+with 500 and counted in a metric. Creating an incident that arrives already
+resolved, and every update to an existing incident, always go through.
+Superseded incidents count until retention deletes them; a firing incident
+that never resolves counts until an operator deletes it or raises the limit.
+That is the intended fail-closed behaviour: at the limit Grafana keeps
+re-sending and the metric shows why.
 
 ### Controller
 
@@ -178,9 +180,10 @@ Reconciles `Incident` objects in its own namespace, with leader election.
 - **Superseded:** a firing incident for which a later episode exists (same
   source and fingerprint, later `startsAt`) is marked `Superseded`. This is the
   final state for an episode whose resolution was never delivered, including a
-  late firing that arrives after the next episode has begun. If the
-  resolution does arrive later, the incident becomes `Resolved`: phase always
-  follows `spec.state` first.
+  late firing that arrives after the next episode has begun. `Superseded` is
+  sticky: it stays even if the later episode is deleted. If the resolution
+  does arrive later, the incident becomes `Resolved`: phase always follows
+  `spec.state` first.
 - **Retention:** deletes incidents that have been `Resolved` or `Superseded`
   for longer than the configured retention.
 
@@ -216,8 +219,8 @@ field.
 
 `cmd/olorin controller` runs the receiver and the controller in one process;
 `cmd/replay` is unchanged. A multi-stage `Dockerfile` builds a static binary
-into a distroless non-root image. Exposes `/healthz`, `/readyz` and Prometheus
-metrics: alerts received, stored, skipped by reason, dropped, truncated, and
+into a distroless non-root image. Exposes `/healthz`, `/readyz` (ready only
+once the webhook listener is bound) and Prometheus metrics: alerts received, stored, skipped by reason, dropped, truncated, and
 write failures.
 
 ### Chart — `charts/olorin`

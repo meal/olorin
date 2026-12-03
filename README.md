@@ -7,23 +7,100 @@ number in a brief points to the evidence it came from.
 
 ## Status
 
-**Stage 0: offline replay.** This repository currently contains the decision
-core and two recorded, fully synthetic incidents. Nothing here connects to a
-cluster, to Slack or to a model, and nothing is ever executed: a recommended
-action is printed, not applied. The controller, collectors, Slack thread and
-the supervised staging action come in later stages.
+**Stage 1: incident lifecycle.** Olorin now runs in a cluster as an operator.
+It receives Grafana webhooks and keeps one `Incident` object per alert episode,
+with a phase that follows the alert from firing to resolved. It still builds no
+brief from live data, and nothing is ever executed: the briefs below come from
+the Stage 0 replay of recorded, fully synthetic incidents. Collectors, the
+Slack thread and the supervised staging action come in later stages.
 
-## Try it
+## Try the replay
 
 Requires Go 1.27.4 or newer. No cluster, GPU, Slack account or API key. The
 first build downloads one Go module; the replay itself uses no network.
 
 ```sh
 make replay   # print the briefs for both scenarios
-make test     # run the test suite
+make test     # run the test suite (no cluster binaries, no Docker)
 ```
 
 Replay a single scenario with `go run ./cmd/replay worker-capacity`.
+
+## Tests
+
+- `make test` runs the tests that need nothing else. Tests that need an API
+  server skip with a message naming `make test-envtest`.
+- `make test-envtest` runs everything, skipping nothing. First use downloads
+  the envtest API server binaries (kube-apiserver and etcd for Kubernetes
+  1.37.0) and the Go modules.
+- `make e2e` builds the image (`olorin:dev`), creates a throw-away kind
+  cluster, installs the chart, posts captured Grafana payloads, restarts the
+  pod and checks the Incidents. It needs Docker, `helm` and `kubectl`, and
+  downloads kind (through `go run`) and a kind node image. It uses its own
+  cluster and its own temporary kubeconfig, never `~/.kube/config`, and deletes
+  the cluster when it ends, also on failure.
+
+## Install
+
+The chart is in `charts/olorin`. Its default image tag is the chart's
+`appVersion`, and no image is published yet, so a local install builds the
+image, loads it into the cluster and sets the tag:
+
+```sh
+make image                                  # builds olorin:dev
+kind load docker-image olorin:dev           # or your cluster's equivalent
+kubectl create namespace olorin-system
+kubectl -n olorin-system create secret generic olorin-tokens \
+  --from-literal=grafana-example="$(openssl rand -hex 24)"
+helm install olorin charts/olorin --namespace olorin-system \
+  --set tokens.existingSecret=olorin-tokens \
+  --set image.repository=olorin --set image.tag=dev --set image.pullPolicy=Never
+```
+
+The chart never creates the token Secret. It holds one key per source; the key
+is the file name in the source's `tokenFile` (see `charts/olorin/values.yaml`,
+which also holds the source configuration: cluster, environment, the allowed
+services and the label keys to store). The operator needs only namespaced
+permissions: a Role for `Incident`s, leases and events, and no ClusterRole.
+
+In Grafana, add a contact point of type **Webhook**:
+
+- URL: `http://<service>.<namespace>.svc:8080/v1/webhooks/grafana/<source>`,
+  for example `http://olorin.olorin-system.svc:8080/v1/webhooks/grafana/grafana-example`.
+- Authorization header: scheme `Bearer`, credentials the token from the Secret.
+- **Max alerts: 0** (no limit). With a limit, Grafana sends only the first N
+  alerts of a group and drops the rest, including their resolutions, so those
+  incidents would stay `Firing` forever. Olorin logs and counts such
+  deliveries but has nothing to attach them to.
+
+Inspect the result with `kubectl -n olorin-system get incidents`.
+
+## Incidents
+
+One `Incident` is one alert episode: the same sender fingerprint and `startsAt`.
+Cluster and environment come from the source configuration, never from the
+alert. The receiver stores a delivery before it answers 200, and answers 500
+when it cannot, so Grafana sends the group again. Phases, set by the
+controller:
+
+- `Firing`: the alert is firing.
+- `Resolved`: a resolution was received. A resolved incident never goes back
+  to firing; a new `startsAt` for the same series is a new incident.
+- `Superseded`: a firing incident for which a later episode of the same series
+  exists, so its own resolution was never delivered. `Superseded` is final: it
+  stays even if the later episode is deleted. If the resolution does arrive
+  later, the incident becomes `Resolved`.
+
+Resolved and superseded incidents are deleted after `retention` (default
+168h). `maxOpenIncidents` limits the firing incidents per source, not across
+sources; the count is exact within one process (the chart runs one replica).
+At the limit a new firing incident is refused with 500 until one resolves or is
+deleted; updates and incidents that arrive already resolved still go through.
+
+Known limit: a firing incident whose resolution never arrives and that never
+re-fires stays `Firing`. Olorin reports when it last heard from the alert and
+does not guess. `/readyz` reports ready only once the webhook listener is
+bound.
 
 ## The two scenarios
 
@@ -45,13 +122,25 @@ as missing, and a NaN or infinite value counts as a failed read.
 ## Layout
 
 ```
+api/v1alpha1/                 Incident resource types
+charts/olorin/                Helm chart (CRD, Deployment, Role, Service)
+cmd/olorin/                   operator binary (receiver and controller)
 cmd/replay/                   command-line entry point
+Dockerfile                    operator image
+hack/e2e.sh                   kind smoke test behind `make e2e`
+internal/config/              operator configuration, strictly parsed
+internal/incident/            episode identity and the merge rule
+internal/receiver/            Grafana webhook handler
+internal/controller/          phase, superseded episodes, retention
+internal/operator/            wiring of receiver, controller, health, metrics
+internal/testenv/             envtest helper for the tests
 internal/evidence/            evidence record, query catalogue, fixture source
 internal/playbook/            playbook loading, matching, fail-closed decision
 internal/brief/               brief model, validation, text renderer
 internal/replay/              scenario loading and the pipeline
 examples/demo/knowledge/      query catalogue and the demo playbook
 testdata/incidents/<name>/    one recorded incident
+testdata/grafana/             captured Grafana webhook payloads
 testdata/golden/              expected brief text per scenario
 ```
 

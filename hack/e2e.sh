@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Cluster smoke test: builds nothing itself (run through `make e2e`, which builds
+# the image first). Creates a throw-away kind cluster with its own kubeconfig,
+# installs the chart, posts the captured Grafana payloads through a
+# port-forward and checks the resulting Incidents. The cluster is deleted on
+# exit, also on failure and on Ctrl-C. ~/.kube/config is never read or written.
+set -euo pipefail
+
+CLUSTER=olorin-e2e
+NAMESPACE=olorin-system
+RELEASE=olorin
+SOURCE=grafana-demo
+TOKEN=e2e-token-$RANDOM$RANDOM
+IMAGE_REPO=olorin
+IMAGE_TAG=dev
+KIND_VERSION=v0.33.0
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$(mktemp -d)"
+export KUBECONFIG="$WORK/kubeconfig"
+PF_PID=""
+PF_LOG="$WORK/port-forward.log"
+PORT=""
+
+kind() { go run "sigs.k8s.io/kind@${KIND_VERSION}" "$@"; }
+
+stop_pf() {
+  if [ -n "$PF_PID" ]; then
+    kill "$PF_PID" 2>/dev/null || true
+    wait "$PF_PID" 2>/dev/null || true
+    PF_PID=""
+  fi
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  stop_pf
+  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+diagnostics() {
+  echo "---- diagnostics ----" >&2
+  kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
+  kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
+  kubectl -n "$NAMESPACE" describe pods >&2 || true
+  kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/name=olorin --tail=200 >&2 || true
+  echo "---- end diagnostics ----" >&2
+}
+
+fail() {
+  echo "FAIL: $*" >&2
+  diagnostics
+  exit 1
+}
+
+ok() { echo "ok: $*"; }
+
+# wait_for DESCRIPTION TIMEOUT_SECONDS COMMAND...: poll until COMMAND succeeds.
+wait_for() {
+  local what=$1 timeout=$2
+  shift 2
+  local deadline=$((SECONDS + timeout))
+  until "$@" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      fail "timed out after ${timeout}s waiting for: $what"
+    fi
+    sleep 1
+  done
+}
+
+incident_phases() {
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
+    -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | sort | paste -sd, -
+}
+
+phases_are() { [ "$(incident_phases)" = "$1" ]; }
+
+start_pf() {
+  stop_pf
+  : >"$PF_LOG"
+  kubectl -n "$NAMESPACE" port-forward "svc/$RELEASE" :8080 >"$PF_LOG" 2>&1 &
+  PF_PID=$!
+  local deadline=$((SECONDS + 60))
+  PORT=""
+  while [ -z "$PORT" ]; do
+    PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$PF_LOG" | head -n1)"
+    if [ -z "$PORT" ]; then
+      kill -0 "$PF_PID" 2>/dev/null || fail "port-forward exited: $(cat "$PF_LOG")"
+      [ "$SECONDS" -lt "$deadline" ] || fail "port-forward did not start"
+      sleep 1
+    fi
+  done
+  # An unknown source answers 404: any HTTP answer proves the path to the pod.
+  wait_for "the webhook to answer through the port-forward" 60 \
+    bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:$PORT/v1/webhooks/grafana/none)\" = 404 ]"
+}
+
+# post FILE TOKEN: prints the HTTP status code.
+post() {
+  curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
+    --data-binary "@$ROOT/testdata/grafana/$1" \
+    "http://127.0.0.1:$PORT/v1/webhooks/grafana/$SOURCE" || true
+}
+
+expect_post() {
+  local file=$1 token=$2 want=$3 got
+  got="$(post "$file" "$token")"
+  [ "$got" = "$want" ] || fail "POST $file: want HTTP $want, got $got"
+}
+
+# ---------------------------------------------------------------------------
+
+for tool in docker helm kubectl curl go; do
+  command -v "$tool" >/dev/null || { echo "e2e: $tool is required" >&2; exit 2; }
+done
+docker image inspect "$IMAGE_REPO:$IMAGE_TAG" >/dev/null 2>&1 ||
+  { echo "e2e: image $IMAGE_REPO:$IMAGE_TAG not found; run 'make image' (make e2e does)" >&2; exit 2; }
+
+if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+  echo "e2e: removing leftover cluster $CLUSTER"
+  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG"
+fi
+
+kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 120s
+kind load docker-image "$IMAGE_REPO:$IMAGE_TAG" --name "$CLUSTER"
+
+kubectl create namespace "$NAMESPACE"
+kubectl -n "$NAMESPACE" create secret generic olorin-tokens \
+  --from-literal="$SOURCE=$TOKEN"
+
+cat >"$WORK/values.yaml" <<VALUES
+image:
+  repository: $IMAGE_REPO
+  tag: $IMAGE_TAG
+  pullPolicy: Never
+tokens:
+  existingSecret: olorin-tokens
+config:
+  retention: 168h
+  maxOpenIncidents: 500
+  sources:
+    - name: $SOURCE
+      type: grafana
+      tokenFile: /etc/olorin/tokens/$SOURCE
+      cluster: demo
+      environment: staging
+      serviceLabel: service
+      services: [demo-worker]
+      storedLabels: [alertname, service]
+VALUES
+helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
+  -f "$WORK/values.yaml" --wait --timeout 180s ||
+  fail "helm install"
+
+# 1. The operator pod is Ready.
+kubectl -n "$NAMESPACE" wait --for=condition=Ready pod \
+  -l app.kubernetes.io/name=olorin --timeout=120s >/dev/null ||
+  fail "operator pod did not become Ready"
+ok "operator pod is Ready"
+
+start_pf
+
+# 2. Authentication, then the first firing delivery.
+expect_post firing.json wrong-token 401
+ok "wrong token answers 401"
+phases_are "" || fail "an incident exists after a rejected delivery"
+expect_post firing.json "$TOKEN" 200
+ok "right token answers 200"
+wait_for "one Firing incident" 60 phases_are Firing ||
+  fail "want one Firing incident, have: $(incident_phases)"
+ok "one Incident, phase Firing"
+
+# 3. Restart: the Incident survives, and resolves afterwards.
+OLD_POD="$(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/name=olorin -o jsonpath='{.items[0].metadata.name}')"
+kubectl -n "$NAMESPACE" delete pod "$OLD_POD" --wait=false >/dev/null
+stop_pf
+phases_are Firing || fail "the Incident is gone or changed while the pod restarts: $(incident_phases)"
+ok "Incident still exists while the pod restarts"
+new_pod_ready() {
+  local name
+  name="$(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/name=olorin \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx "$OLD_POD" | head -n1)"
+  [ -n "$name" ] &&
+    [ "$(kubectl -n "$NAMESPACE" get pod "$name" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+}
+wait_for "the replacement pod to be Ready" 180 new_pod_ready
+ok "replacement pod is Ready"
+start_pf
+expect_post resolved.json "$TOKEN" 200
+wait_for "one Resolved incident" 60 phases_are Resolved ||
+  fail "want one Resolved incident, have: $(incident_phases)"
+ok "after the restart resolved.json gives phase Resolved"
+
+# 4. A re-fire is a new episode.
+expect_post refire.json "$TOKEN" 200
+wait_for "Firing and Resolved incidents" 60 phases_are Firing,Resolved ||
+  fail "want Firing,Resolved, have: $(incident_phases)"
+ok "refire.json gives two Incidents: Resolved and Firing"
+
+# 5. The ServiceAccount cannot read Secrets.
+SA="system:serviceaccount:$NAMESPACE:$RELEASE"
+answer="$(kubectl -n "$NAMESPACE" auth can-i list secrets --as "$SA" || true)"
+[ "$answer" = no ] || fail "ServiceAccount can list Secrets: can-i answered '$answer'"
+answer="$(kubectl -n "$NAMESPACE" auth can-i list incidents.olorin.meal.github.io --as "$SA" || true)"
+[ "$answer" = yes ] || fail "ServiceAccount cannot list Incidents: can-i answered '$answer'"
+ok "ServiceAccount cannot list Secrets (and can list Incidents)"
+
+echo "e2e: passed"
