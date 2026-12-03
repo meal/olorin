@@ -241,6 +241,15 @@ if printf '%s\n' "$RECORDS" | grep '^prometheus|' | grep -qv '|error|source_disa
   fail "a Prometheus record is not error/source_disabled: $RECORDS"
 fi
 ok "worker.ready_replicas is available (1); every Prometheus record is error/source_disabled"
+[ "$(investigation .timelineState)" = Complete ] ||
+  fail "timelineState is '$(investigation .timelineState)', want Complete"
+TIMELINE="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" \
+  -o jsonpath='{range .status.investigation.timeline[*]}{.object}|{.reason}{"\n"}{end}')" ||
+  fail "cannot read the timeline"
+# Creating the Deployment made its controller scale up a ReplicaSet.
+printf '%s\n' "$TIMELINE" | grep -qxF "Deployment/$DEMO_DEPLOYMENT|ScalingReplicaSet" ||
+  fail "the timeline has no ScalingReplicaSet event about Deployment/$DEMO_DEPLOYMENT: $TIMELINE"
+ok "timelineState is Complete and the timeline holds the Deployment's ScalingReplicaSet event"
 
 # `olorin brief` runs in the operator pod, where the knowledge is mounted. The
 # files arrive unchanged, so no "procedure changed" notice may be printed.
@@ -248,8 +257,19 @@ kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin brief "$INC" >"$WORK/b
   fail "olorin brief exited non-zero: $(cat "$WORK/brief.err")"
 grep -qF 'Ready worker replicas: 1 replicas' "$WORK/brief.out" ||
   fail "the brief lacks the ready-replicas fact: $(cat "$WORK/brief.out")"
-grep -qF 'source_disabled' "$WORK/brief.out" ||
-  fail "the brief does not list the missing evidence: $(cat "$WORK/brief.out")"
+# The "Missing evidence:" section, up to the blank line that ends it, lists
+# every Prometheus record and nothing else.
+awk '/^Missing evidence:/ { in_section = 1; next } in_section && /^$/ { exit } in_section' \
+  "$WORK/brief.out" >"$WORK/missing.out"
+PROM_QUERIES="$(printf '%s\n' "$RECORDS" | awk -F'|' '$1 == "prometheus" { print $2 }')"
+[ "$(wc -l <"$WORK/missing.out" | tr -d ' ')" = "$(printf '%s\n' "$PROM_QUERIES" | wc -l | tr -d ' ')" ] ||
+  fail "the Missing evidence section does not list exactly the Prometheus records: $(cat "$WORK/missing.out")"
+for q in $PROM_QUERIES; do
+  grep -qE "^- E[0-9]+ ${q//./\\.}: error \(source_disabled\)\$" "$WORK/missing.out" ||
+    fail "the Missing evidence section does not list $q as error (source_disabled): $(cat "$WORK/missing.out")"
+done
+grep -qF "ScalingReplicaSet" "$WORK/brief.out" ||
+  fail "the brief's timeline lacks the ScalingReplicaSet event: $(cat "$WORK/brief.out")"
 if grep -qF 'Proposed change' "$WORK/brief.out"; then
   fail "the brief proposes a change: $(cat "$WORK/brief.out")"
 fi
@@ -257,7 +277,7 @@ if grep -q '^Notice:' "$WORK/brief.out"; then
   fail "the brief starts with a notice (knowledge revisions differ?): $(cat "$WORK/brief.out")"
 fi
 sed "s/^/  | /" "$WORK/brief.out"
-ok "olorin brief shows the ready replicas and the missing evidence, proposes no change and prints no notice"
+ok "olorin brief shows the ready replicas, lists every Prometheus record under Missing evidence, shows the timeline, proposes no change and prints no notice"
 
 # An alert rule whose name is free text (a space) is stored, not skipped.
 # Constructed from firing.json: another alert name and fingerprint.
