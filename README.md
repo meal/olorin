@@ -208,4 +208,4 @@ resolve inside this repository.
 
 ## License
 
-MIT – see [LICENSE](LICENSE).
+Apache License 2.0 – see [LICENSE](LICENSE). Copyright 2026 Mateusz Kozak.
