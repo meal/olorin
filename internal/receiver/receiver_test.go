@@ -1,0 +1,659 @@
+package receiver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/incident"
+	"github.com/meal/olorin/internal/testenv"
+)
+
+const (
+	sourceName = "grafana-staging"
+	token      = "test-token"
+)
+
+var clockStart = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+// harness is one receiver wired to the shared API server, in its own
+// namespace, with a clock that moves forward two seconds on every reading.
+type harness struct {
+	t         *testing.T
+	c         client.Client
+	watch     client.WithWatch
+	ns        string
+	tokenFile string
+	cfg       *config.Config
+	metrics   *Metrics
+	rec       *Receiver
+
+	mu    sync.Mutex
+	ticks int
+}
+
+func newHarness(t *testing.T, maxOpen int) *harness {
+	t.Helper()
+	_, restCfg, c := testenv.Start(t)
+	h := &harness{t: t, c: c, ns: testenv.Namespace(t, c)}
+	w, err := client.NewWithWatch(restCfg, client.Options{Scheme: c.Scheme()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.watch = w
+	h.tokenFile = filepath.Join(t.TempDir(), "token")
+	h.writeToken(token + "\n")
+	h.cfg = &config.Config{
+		Retention:        time.Hour,
+		MaxOpenIncidents: maxOpen,
+		Sources: []config.Source{{
+			Name: sourceName, Type: "grafana", TokenFile: h.tokenFile,
+			Cluster: "demo", Environment: "staging", ServiceLabel: "service",
+			Services: []string{"demo-worker"}, StoredLabels: []string{"alertname", "service", "shard"},
+		}},
+	}
+	h.metrics = NewMetrics(prometheus.NewRegistry())
+	h.useClient(c)
+	return h
+}
+
+func (h *harness) useClient(c client.Client) {
+	h.rec = &Receiver{Client: c, Namespace: h.ns, Config: h.cfg, Now: h.now, Metrics: h.metrics}
+}
+
+func (h *harness) now() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ticks++
+	return clockStart.Add(time.Duration(h.ticks) * 2 * time.Second)
+}
+
+func (h *harness) writeToken(s string) {
+	h.t.Helper()
+	if err := os.WriteFile(h.tokenFile, []byte(s), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// do sends one request and returns the status code.
+func (h *harness) do(method, path, auth string, body []byte) int {
+	req := httptest.NewRequest(method, path, strings.NewReader(string(body)))
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	w := httptest.NewRecorder()
+	h.rec.ServeHTTP(w, req)
+	return w.Code
+}
+
+func (h *harness) post(body []byte) int {
+	return h.do(http.MethodPost, "/v1/webhooks/grafana/"+sourceName, "Bearer "+token, body)
+}
+
+func (h *harness) mustPost(body []byte) {
+	h.t.Helper()
+	if code := h.post(body); code != http.StatusOK {
+		h.t.Fatalf("POST status = %d, want 200", code)
+	}
+}
+
+func (h *harness) incidents() []v1alpha1.Incident {
+	h.t.Helper()
+	var list v1alpha1.IncidentList
+	if err := h.c.List(context.Background(), &list, client.InNamespace(h.ns)); err != nil {
+		h.t.Fatal(err)
+	}
+	return list.Items
+}
+
+func (h *harness) get(name string) v1alpha1.Incident {
+	h.t.Helper()
+	var inc v1alpha1.Incident
+	if err := h.c.Get(context.Background(), client.ObjectKey{Namespace: h.ns, Name: name}, &inc); err != nil {
+		h.t.Fatalf("get %s: %v", name, err)
+	}
+	return inc
+}
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "grafana", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fixtureAlert returns the first alert of a captured payload as a generic map.
+func fixtureAlert(t *testing.T, name string) map[string]any {
+	t.Helper()
+	var p struct {
+		Alerts []map[string]any `json:"alerts"`
+	}
+	if err := json.Unmarshal(fixture(t, name), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.Alerts[0]
+}
+
+// constructedAlert is the captured firing alert with another fingerprint.
+func constructedAlert(t *testing.T, fingerprint string) map[string]any {
+	a := fixtureAlert(t, "firing")
+	a["fingerprint"] = fingerprint
+	return a
+}
+
+func labelsOf(a map[string]any) map[string]any { return a["labels"].(map[string]any) }
+
+func body(t *testing.T, alerts ...map[string]any) []byte {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"alerts": alerts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// nameOf is the object name of the captured firing episode.
+func nameOf(fingerprint, startsAt string) string {
+	ts, err := time.Parse(time.RFC3339, startsAt)
+	if err != nil {
+		panic(err)
+	}
+	return incident.Name(sourceName, fingerprint, ts)
+}
+
+const (
+	fpDemo     = "4171c96da1dfa8ae"
+	startsDemo = "2026-11-30T12:30:30Z"
+)
+
+func TestFiringCreatesIncident(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+
+	items := h.incidents()
+	if len(items) != 1 {
+		t.Fatalf("got %d incidents, want 1", len(items))
+	}
+	inc := items[0]
+	if inc.Name != nameOf(fpDemo, startsDemo) {
+		t.Errorf("name = %s, want %s", inc.Name, nameOf(fpDemo, startsDemo))
+	}
+	s := inc.Spec
+	if s.State != v1alpha1.StateFiring || s.Cluster != "demo" || s.Environment != "staging" ||
+		s.Service != "demo-worker" || s.AlertName != "OldestMessageAgeHigh" || s.Source != sourceName || s.Fingerprint != fpDemo {
+		t.Errorf("unexpected spec: %+v", s)
+	}
+	wantLabels := map[string]string{"alertname": "OldestMessageAgeHigh", "service": "demo-worker", "shard": "s0"}
+	if fmt.Sprint(s.Labels) != fmt.Sprint(wantLabels) {
+		t.Errorf("labels = %v, want %v", s.Labels, wantLabels)
+	}
+	if s.EndsAt != nil {
+		t.Errorf("firing incident has endsAt %v", s.EndsAt)
+	}
+	if inc.Labels[v1alpha1.LabelSource] != sourceName || inc.Labels[v1alpha1.LabelFingerprint] != fpDemo {
+		t.Errorf("object labels = %v", inc.Labels)
+	}
+	raw, err := json.Marshal(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"http://", "https://", "annotations", "synthetic", "valueString", "grafana_folder", "localhost"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("object contains %q: %s", leak, raw)
+		}
+	}
+	if got := testutil.ToFloat64(h.metrics.stored); got != 1 {
+		t.Errorf("stored counter = %v, want 1", got)
+	}
+}
+
+func TestRepeatAdvancesLastReceived(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+	first := h.get(nameOf(fpDemo, startsDemo))
+	h.mustPost(fixture(t, "firing-repeat"))
+
+	if n := len(h.incidents()); n != 1 {
+		t.Fatalf("got %d incidents, want 1", n)
+	}
+	second := h.get(nameOf(fpDemo, startsDemo))
+	if !second.Spec.LastReceivedAt.After(first.Spec.LastReceivedAt.Time) {
+		t.Errorf("lastReceivedAt %v did not advance past %v", second.Spec.LastReceivedAt, first.Spec.LastReceivedAt)
+	}
+	if !second.Spec.FirstReceivedAt.Equal(&first.Spec.FirstReceivedAt) {
+		t.Errorf("firstReceivedAt changed: %v -> %v", first.Spec.FirstReceivedAt, second.Spec.FirstReceivedAt)
+	}
+}
+
+func TestResolvedClosesIncident(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "resolved"))
+
+	inc := h.get(nameOf(fpDemo, startsDemo))
+	if inc.Spec.State != v1alpha1.StateResolved {
+		t.Fatalf("state = %s, want resolved", inc.Spec.State)
+	}
+	want := fixtureAlert(t, "resolved")["endsAt"].(string)
+	wantT, _ := time.Parse(time.RFC3339, want)
+	if inc.Spec.EndsAt == nil || !inc.Spec.EndsAt.Time.Equal(wantT) {
+		t.Errorf("endsAt = %v, want %s", inc.Spec.EndsAt, want)
+	}
+}
+
+func TestRefireCreatesSecondIncident(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "resolved"))
+	h.mustPost(fixture(t, "refire"))
+
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents, want 2", n)
+	}
+	if s := h.get(nameOf(fpDemo, startsDemo)).Spec.State; s != v1alpha1.StateResolved {
+		t.Errorf("first episode state = %s, want resolved", s)
+	}
+	refire := fixtureAlert(t, "refire")
+	second := h.get(nameOf(refire["fingerprint"].(string), refire["startsAt"].(string)))
+	if second.Spec.State != v1alpha1.StateFiring {
+		t.Errorf("second episode state = %s, want firing", second.Spec.State)
+	}
+}
+
+func TestLateFiringDoesNotReopen(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+	h.mustPost(fixture(t, "resolved"))
+	before := h.get(nameOf(fpDemo, startsDemo))
+	h.mustPost(fixture(t, "firing-repeat"))
+
+	if n := len(h.incidents()); n != 1 {
+		t.Fatalf("got %d incidents, want 1", n)
+	}
+	after := h.get(nameOf(fpDemo, startsDemo))
+	if after.Spec.State != v1alpha1.StateResolved {
+		t.Errorf("state = %s, want resolved", after.Spec.State)
+	}
+	if !after.Spec.LastReceivedAt.After(before.Spec.LastReceivedAt.Time) {
+		t.Errorf("lastReceivedAt did not advance: %v -> %v", before.Spec.LastReceivedAt, after.Spec.LastReceivedAt)
+	}
+}
+
+func TestResolvedFirst(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "resolved"))
+
+	items := h.incidents()
+	if len(items) != 1 || items[0].Spec.State != v1alpha1.StateResolved {
+		t.Fatalf("incidents = %+v, want one resolved", items)
+	}
+	if items[0].Spec.EndsAt == nil {
+		t.Error("resolved-first incident has no endsAt")
+	}
+}
+
+func TestTruncatedPayload(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "truncated-firing"))
+
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents, want 2", n)
+	}
+	if got := testutil.ToFloat64(h.metrics.truncated); got != 1 {
+		t.Errorf("truncated counter = %v, want 1", got)
+	}
+}
+
+func TestConstructedMixedPayload(t *testing.T) {
+	h := newHarness(t, 10)
+	firing := constructedAlert(t, "fp-firing")
+	resolved := constructedAlert(t, "fp-resolved")
+	resolved["status"] = "resolved"
+	resolved["endsAt"] = "2026-11-30T12:40:00Z"
+	h.mustPost(body(t, firing, resolved))
+
+	items := h.incidents()
+	if len(items) != 2 {
+		t.Fatalf("got %d incidents, want 2", len(items))
+	}
+	if s := h.get(nameOf("fp-firing", startsDemo)).Spec.State; s != v1alpha1.StateFiring {
+		t.Errorf("fp-firing state = %s", s)
+	}
+	if s := h.get(nameOf("fp-resolved", startsDemo)).Spec.State; s != v1alpha1.StateResolved {
+		t.Errorf("fp-resolved state = %s", s)
+	}
+}
+
+func TestConstructedSameEpisodeTwice(t *testing.T) {
+	for _, order := range []string{"firing-first", "resolved-first"} {
+		t.Run(order, func(t *testing.T) {
+			h := newHarness(t, 10)
+			firing := constructedAlert(t, "fp-same")
+			resolved := constructedAlert(t, "fp-same")
+			resolved["status"] = "resolved"
+			resolved["endsAt"] = "2026-11-30T12:40:00Z"
+			alerts := []map[string]any{firing, resolved}
+			if order == "resolved-first" {
+				alerts = []map[string]any{resolved, firing}
+			}
+			h.mustPost(body(t, alerts...))
+
+			items := h.incidents()
+			if len(items) != 1 || items[0].Spec.State != v1alpha1.StateResolved {
+				t.Fatalf("incidents = %+v, want one resolved", items)
+			}
+		})
+	}
+}
+
+func TestConstructedInvalidEntries(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		mutate func(a map[string]any)
+	}{
+		{"missing fingerprint", reasonMissingField, func(a map[string]any) { delete(a, "fingerprint") }},
+		{"missing alertname", reasonMissingField, func(a map[string]any) { delete(labelsOf(a), "alertname") }},
+		{"missing status", reasonMissingField, func(a map[string]any) { delete(a, "status") }},
+		{"zero startsAt", reasonBadStartsAt, func(a map[string]any) { a["startsAt"] = "0001-01-01T00:00:00Z" }},
+		{"unparseable startsAt", reasonBadStartsAt, func(a map[string]any) { a["startsAt"] = "yesterday" }},
+		{"missing startsAt", reasonBadStartsAt, func(a map[string]any) { delete(a, "startsAt") }},
+		{"status pending", reasonBadStatus, func(a map[string]any) { a["status"] = "pending" }},
+		{"service other", reasonUnknownService, func(a map[string]any) { labelsOf(a)["service"] = "other" }},
+		{"fingerprint not a label value", reasonBadLabelValue, func(a map[string]any) { a["fingerprint"] = "not a label!" }},
+		{"stored label value too long", reasonBadLabelValue, func(a map[string]any) { labelsOf(a)["shard"] = strings.Repeat("a", 64) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			bad := constructedAlert(t, "fp-bad")
+			tc.mutate(bad)
+			valid := constructedAlert(t, "fp-valid")
+			h.mustPost(body(t, bad, valid))
+
+			items := h.incidents()
+			if len(items) != 1 || items[0].Spec.Fingerprint != "fp-valid" {
+				t.Fatalf("incidents = %+v, want only fp-valid", items)
+			}
+			if got := testutil.ToFloat64(h.metrics.skipped.WithLabelValues(tc.reason)); got != 1 {
+				t.Errorf("skipped{%s} = %v, want 1", tc.reason, got)
+			}
+		})
+	}
+}
+
+func TestConstructedTooManyAlerts(t *testing.T) {
+	h := newHarness(t, 1000)
+	alerts := make([]map[string]any, MaxAlerts+1)
+	for i := range alerts {
+		alerts[i] = constructedAlert(t, fmt.Sprintf("fp-%03d", i))
+	}
+	h.mustPost(body(t, alerts...))
+
+	if n := len(h.incidents()); n != MaxAlerts {
+		t.Errorf("got %d incidents, want %d", n, MaxAlerts)
+	}
+	if got := testutil.ToFloat64(h.metrics.dropped); got != 1 {
+		t.Errorf("dropped counter = %v, want 1", got)
+	}
+}
+
+func TestAuth(t *testing.T) {
+	h := newHarness(t, 10)
+	path := "/v1/webhooks/grafana/" + sourceName
+	for name, auth := range map[string]string{
+		"wrong token":  "Bearer nope",
+		"no header":    "",
+		"basic scheme": "Basic " + token,
+		"empty bearer": "Bearer ",
+		"bare bearer":  "Bearer",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code := h.do(http.MethodPost, path, auth, fixture(t, "firing")); code != http.StatusUnauthorized {
+				t.Errorf("status = %d, want 401", code)
+			}
+		})
+	}
+	if n := len(h.incidents()); n != 0 {
+		t.Errorf("%d incidents stored by rejected requests", n)
+	}
+}
+
+func TestTokenFileProblems(t *testing.T) {
+	h := newHarness(t, 10)
+	path := "/v1/webhooks/grafana/" + sourceName
+
+	h.writeToken("")
+	for _, auth := range []string{"Bearer " + token, "Bearer ", "Bearer x", ""} {
+		if code := h.do(http.MethodPost, path, auth, fixture(t, "firing")); code != http.StatusUnauthorized {
+			t.Errorf("empty token file, auth %q: status = %d, want 401", auth, code)
+		}
+	}
+	h.writeToken(" \n")
+	if code := h.do(http.MethodPost, path, "Bearer ", fixture(t, "firing")); code != http.StatusUnauthorized {
+		t.Errorf("blank token file, empty bearer: status = %d, want 401", code)
+	}
+
+	if err := os.Remove(h.tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []string{"Bearer " + token, "Bearer ", ""} {
+		if code := h.do(http.MethodPost, path, auth, fixture(t, "firing")); code != http.StatusUnauthorized {
+			t.Errorf("missing token file, auth %q: status = %d, want 401", auth, code)
+		}
+	}
+	if n := len(h.incidents()); n != 0 {
+		t.Errorf("%d incidents stored by rejected requests", n)
+	}
+}
+
+func TestTokenRotation(t *testing.T) {
+	h := newHarness(t, 10)
+	path := "/v1/webhooks/grafana/" + sourceName
+	if code := h.do(http.MethodPost, path, "Bearer "+token, fixture(t, "firing")); code != http.StatusOK {
+		t.Fatalf("before rotation: status = %d, want 200", code)
+	}
+	h.writeToken("rotated-token\n")
+	if code := h.do(http.MethodPost, path, "Bearer "+token, fixture(t, "firing")); code != http.StatusUnauthorized {
+		t.Errorf("old token after rotation: status = %d, want 401", code)
+	}
+	if code := h.do(http.MethodPost, path, "Bearer rotated-token", fixture(t, "firing")); code != http.StatusOK {
+		t.Errorf("new token: status = %d, want 200", code)
+	}
+}
+
+func TestRouting(t *testing.T) {
+	h := newHarness(t, 10)
+	good := "/v1/webhooks/grafana/" + sourceName
+	auth := "Bearer " + token
+
+	if code := h.do(http.MethodPost, "/v1/webhooks/grafana/unknown", auth, fixture(t, "firing")); code != http.StatusNotFound {
+		t.Errorf("unknown source: status = %d, want 404", code)
+	}
+	for _, p := range []string{"/", "/v1/webhooks/grafana/", "/v1/webhooks/grafana/" + sourceName + "/extra", "/v1/webhooks/other/" + sourceName} {
+		if code := h.do(http.MethodPost, p, auth, fixture(t, "firing")); code != http.StatusNotFound {
+			t.Errorf("path %s: status = %d, want 404", p, code)
+		}
+	}
+	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		if code := h.do(m, good, auth, nil); code != http.StatusMethodNotAllowed {
+			t.Errorf("%s: status = %d, want 405", m, code)
+		}
+	}
+	if code := h.do(http.MethodPost, good, auth, []byte(strings.Repeat("a", MaxBodyBytes+1))); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: status = %d, want 413", code)
+	}
+	if code := h.do(http.MethodPost, good, auth, []byte("{")); code != http.StatusBadRequest {
+		t.Errorf("malformed JSON: status = %d, want 400", code)
+	}
+	if n := len(h.incidents()); n != 0 {
+		t.Errorf("%d incidents stored", n)
+	}
+}
+
+func TestOpenIncidentLimit(t *testing.T) {
+	h := newHarness(t, 2)
+	a, b, c := constructedAlert(t, "fp-a"), constructedAlert(t, "fp-b"), constructedAlert(t, "fp-c")
+	h.mustPost(body(t, a))
+	h.mustPost(body(t, b))
+
+	if code := h.post(body(t, c)); code != http.StatusInternalServerError {
+		t.Fatalf("third firing: status = %d, want 500", code)
+	}
+	if got := testutil.ToFloat64(h.metrics.limitRefusals); got != 1 {
+		t.Errorf("limit counter = %v, want 1", got)
+	}
+	if n := len(h.incidents()); n != 2 {
+		t.Errorf("got %d incidents, want 2", n)
+	}
+
+	h.mustPost(body(t, a)) // a repeat of an existing incident always goes through
+
+	d := constructedAlert(t, "fp-d")
+	d["status"] = "resolved"
+	d["endsAt"] = "2026-11-30T12:40:00Z"
+	h.mustPost(body(t, d)) // already resolved: no open incident is added
+
+	resolveA := constructedAlert(t, "fp-a")
+	resolveA["status"] = "resolved"
+	resolveA["endsAt"] = "2026-11-30T12:40:00Z"
+	h.mustPost(body(t, resolveA))
+	h.mustPost(body(t, c)) // room again
+
+	if n := len(h.incidents()); n != 4 {
+		t.Errorf("got %d incidents, want 4", n)
+	}
+}
+
+func TestConcurrentDeliveries(t *testing.T) {
+	h := newHarness(t, 10)
+	firing, resolved := fixture(t, "firing"), fixture(t, "resolved")
+	const n = 20
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b := firing
+			if i%2 == 1 {
+				b = resolved
+			}
+			codes[i] = h.post(b)
+		}()
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("delivery %d: status = %d, want 200", i, code)
+		}
+	}
+	items := h.incidents()
+	if len(items) != 1 || items[0].Spec.State != v1alpha1.StateResolved {
+		t.Fatalf("incidents = %+v, want one resolved", items)
+	}
+}
+
+func TestWriteFailureAnswers500(t *testing.T) {
+	h := newHarness(t, 10)
+	failing := interceptor.NewClient(h.watch, interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return errors.New("injected create failure")
+		},
+	})
+	h.useClient(failing)
+	if code := h.post(fixture(t, "firing")); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	if got := testutil.ToFloat64(h.metrics.writeFailures); got != 1 {
+		t.Errorf("write-failure counter = %v, want 1", got)
+	}
+	if n := len(h.incidents()); n != 0 {
+		t.Fatalf("%d incidents stored by the failed write", n)
+	}
+
+	h.useClient(h.c)
+	h.mustPost(fixture(t, "firing"))
+	h.get(nameOf(fpDemo, startsDemo))
+}
+
+func TestListFailureAnswers500(t *testing.T) {
+	h := newHarness(t, 10)
+	failing := interceptor.NewClient(h.watch, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("injected list failure")
+		},
+	})
+	h.useClient(failing)
+	if code := h.post(fixture(t, "firing")); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	if got := testutil.ToFloat64(h.metrics.writeFailures); got != 1 {
+		t.Errorf("write-failure counter = %v, want 1", got)
+	}
+}
+
+func TestPartialFailureIsSafeToRepeat(t *testing.T) {
+	h := newHarness(t, 10)
+	var creates atomic.Int32
+	failing := interceptor.NewClient(h.watch, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if creates.Add(1) == 2 {
+				return errors.New("injected create failure")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	h.useClient(failing)
+	if code := h.post(fixture(t, "truncated-firing")); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	if n := len(h.incidents()); n != 1 {
+		t.Fatalf("got %d incidents after the partial failure, want 1", n)
+	}
+
+	h.useClient(h.c)
+	h.mustPost(fixture(t, "truncated-firing"))
+	if n := len(h.incidents()); n != 2 {
+		t.Errorf("got %d incidents after the repeat, want 2", n)
+	}
+}
+
+func TestConflictRetriesExhausted(t *testing.T) {
+	h := newHarness(t, 10)
+	h.mustPost(fixture(t, "firing"))
+	var updates atomic.Int32
+	failing := interceptor.NewClient(h.watch, interceptor.Funcs{
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+			updates.Add(1)
+			return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("incidents").GroupResource(), "x", errors.New("injected"))
+		},
+	})
+	h.useClient(failing)
+	if code := h.post(fixture(t, "firing-repeat")); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	if got := updates.Load(); got != ConflictRetries {
+		t.Errorf("update attempts = %d, want %d", got, ConflictRetries)
+	}
+}

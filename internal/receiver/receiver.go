@@ -1,0 +1,249 @@
+// Package receiver is the HTTP endpoint Grafana posts alerts to. It is the only
+// writer of Incident.spec and stores every valid alert before answering 2xx.
+package receiver
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/incident"
+)
+
+const (
+	// MaxBodyBytes is the largest request body accepted.
+	MaxBodyBytes = 1 << 20
+	// MaxAlerts is how many alerts of one request are processed.
+	MaxAlerts = 200
+	// ConflictRetries is how often one alert's write is retried after a
+	// conflict or a concurrent create before it counts as failed.
+	ConflictRetries = 5
+
+	routePrefix = "/v1/webhooks/grafana/"
+)
+
+var log = logf.Log.WithName("receiver")
+
+// errLimit marks a create refused because maxOpenIncidents is reached.
+var errLimit = errors.New("open incident limit reached")
+
+// Receiver serves POST /v1/webhooks/grafana/{source}.
+type Receiver struct {
+	Client    client.Client // must not be cache-backed
+	Namespace string
+	Config    *config.Config
+	Now       func() time.Time
+	Metrics   *Metrics
+}
+
+// ServeHTTP implements http.Handler.
+func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	name, ok := strings.CutPrefix(req.URL.Path, routePrefix)
+	if !ok || name == "" || strings.Contains(name, "/") {
+		http.NotFound(w, req)
+		return
+	}
+	src, ok := r.Config.Source(name)
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+	if req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorized(src, req) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	raw, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBodyBytes))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "cannot read request body", http.StatusBadRequest)
+		}
+		return
+	}
+	var p payload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		http.Error(w, "malformed JSON", http.StatusBadRequest)
+		return
+	}
+
+	if err := r.handle(req.Context(), src, &p); err != nil {
+		http.Error(w, "could not store every alert; send again", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// authorized compares the bearer token with the source's token file, which is
+// read on every request so a rotated Secret takes effect at once. A missing,
+// unreadable or empty file, or an empty bearer token, never matches.
+func authorized(src *config.Source, req *http.Request) bool {
+	scheme, presented, ok := strings.Cut(req.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || presented == "" {
+		return false
+	}
+	file, err := os.ReadFile(src.TokenFile)
+	if err != nil {
+		log.Error(err, "cannot read token file", "source", src.Name)
+		return false
+	}
+	want := strings.TrimSpace(string(file))
+	if want == "" {
+		log.Info("token file is empty", "source", src.Name)
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(want)) == 1
+}
+
+// handle validates and stores every alert of p. It tries all alerts even after
+// a failure, and returns an error if any write failed.
+func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) error {
+	m := r.Metrics
+	m.received.Add(float64(len(p.Alerts)))
+	if p.TruncatedAlerts > 0 {
+		m.truncated.Add(float64(p.TruncatedAlerts))
+		log.Info("grafana truncated the alert list; the missing alerts are not stored",
+			"source", src.Name, "truncatedAlerts", p.TruncatedAlerts)
+	}
+	alerts := p.Alerts
+	if len(alerts) > MaxAlerts {
+		m.dropped.Add(float64(len(alerts) - MaxAlerts))
+		alerts = alerts[:MaxAlerts]
+	}
+
+	receivedAt := r.Now()
+	var failed error
+	for i := range alerts {
+		ep, reason := alerts[i].parse(src, receivedAt)
+		if reason != "" {
+			m.skipped.WithLabelValues(reason).Inc()
+			log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i)
+			continue
+		}
+		err := r.store(ctx, ep)
+		switch {
+		case err == nil:
+			m.stored.Inc()
+		case errors.Is(err, errLimit):
+			m.limitRefusals.Inc()
+			failed = err
+			log.Info("refused a new firing incident: open incident limit reached", "source", src.Name)
+		default:
+			m.writeFailures.Inc()
+			failed = err
+			log.Error(err, "could not store alert", "source", src.Name, "fingerprint", ep.id.Fingerprint)
+		}
+	}
+	return failed
+}
+
+// store creates the Incident of an episode, or merges the delivery into the
+// existing one. Concurrent deliveries for one episode converge: a lost create
+// becomes a merge, and a lost update is read and merged again.
+func (r *Receiver) store(ctx context.Context, ep episode) error {
+	key := client.ObjectKey{
+		Namespace: r.Namespace,
+		Name:      incident.Name(ep.id.Source, ep.id.Fingerprint, ep.id.StartsAt),
+	}
+	if ep.obs.State == v1alpha1.StateFiring {
+		if err := r.checkLimit(ctx, key); err != nil {
+			return err
+		}
+	}
+
+	var lastErr error
+	for range ConflictRetries {
+		inc := &v1alpha1.Incident{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: key.Namespace,
+				Name:      key.Name,
+				Labels: map[string]string{
+					v1alpha1.LabelSource:      ep.id.Source,
+					v1alpha1.LabelFingerprint: ep.id.Fingerprint,
+				},
+			},
+			Spec: incident.New(ep.id, ep.obs),
+		}
+		err := r.Client.Create(ctx, inc)
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create %s: %w", key.Name, err)
+		}
+
+		var existing v1alpha1.Incident
+		if err := r.Client.Get(ctx, key, &existing); err != nil {
+			if apierrors.IsNotFound(err) { // deleted since the create; try again
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("get %s: %w", key.Name, err)
+		}
+		merged, changed := incident.Merge(existing.Spec, ep.obs)
+		if !changed {
+			return nil
+		}
+		existing.Spec = merged
+		err = r.Client.Update(ctx, &existing)
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return fmt.Errorf("update %s: %w", key.Name, err)
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("store %s: gave up after %d attempts: %w", key.Name, ConflictRetries, lastErr)
+}
+
+// checkLimit refuses a new firing incident while maxOpenIncidents objects are
+// firing. An incident that already exists is never refused: repeats and updates
+// always go through. The count is read from the API server, not from a cache.
+func (r *Receiver) checkLimit(ctx context.Context, key client.ObjectKey) error {
+	var existing v1alpha1.Incident
+	err := r.Client.Get(ctx, key, &existing)
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get %s: %w", key.Name, err)
+	}
+
+	var list v1alpha1.IncidentList
+	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace)); err != nil {
+		return fmt.Errorf("count open incidents: %w", err)
+	}
+	open := 0
+	for i := range list.Items {
+		if list.Items[i].Spec.State == v1alpha1.StateFiring {
+			open++
+		}
+	}
+	if open >= r.Config.MaxOpenIncidents {
+		return errLimit
+	}
+	return nil
+}
