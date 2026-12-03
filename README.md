@@ -17,7 +17,8 @@ Slack thread and the supervised staging action come in later stages.
 ## Try the replay
 
 Requires Go 1.27.4 or newer. No cluster, GPU, Slack account or API key. The
-first build downloads one Go module; the replay itself uses no network.
+first `make replay` downloads one Go module; the replay itself uses no
+network. The first `make test` also downloads the operator's Go dependencies.
 
 ```sh
 make replay   # print the briefs for both scenarios
