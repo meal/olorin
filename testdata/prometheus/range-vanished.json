@@ -1,0 +1,1 @@
+{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"demo_vanishing","instance":"host.docker.internal:19177","job":"demo"},"values":[[1796318631,"7"],[1796318636,"7"],[1796318641,"7"],[1796318646,"7"]]}]}}
