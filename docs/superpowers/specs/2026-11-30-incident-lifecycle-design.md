@@ -115,8 +115,10 @@ valid DNS label and the same episode always maps to the same object. Objects
 carry labels for source and fingerprint so the controller can list episodes of
 one series, and a state label (`olorin.meal.github.io/state`, `firing` or
 `resolved`) that the receiver sets on create and changes in the same update
-that changes `spec.state`, so the open-incident count lists only firing
-incidents. The CEL rules cover `spec` only; metadata labels stay updatable.
+that changes `spec.state` (and repairs whenever it handles the incident and
+finds the label missing or wrong, even with no spec change), so the
+open-incident count need not read resolved incidents. The CEL rules cover
+`spec` only; metadata labels stay updatable.
 
 ### Receiver
 
@@ -127,15 +129,23 @@ replica regardless of leadership.
 2. Compare the bearer token with the source's token (read from a mounted
    Secret file) in constant time; mismatch → 401.
 3. Read at most 1 MiB; larger → 413. A body that is not a JSON object with an
-   `alerts` array → 400. The body limit is the only bound on the number of
-   alerts: every entry of an accepted body is processed.
+   `alerts` array → 400. There is no per-request alert cap: the body limit
+   bounds a request, and every entry of an accepted body is processed.
+   Firing creates are bounded by the per-source open-incident limit; once it
+   refuses one, the request's other new firing alerts are refused without
+   another count. The loop stops when the request context ends (client gone
+   or server timeout); the request then counts one write failure and fails.
+   A very large delivery may time out and converges over Grafana's re-sends,
+   because storing is idempotent.
 4. For each entry of `alerts`, independently: decode it (an entry that does
    not decode is `malformed`); require `status`, `fingerprint`, a parseable
    non-zero `startsAt`, an `alertname` label and an allow-listed service
    label; the fingerprint must be a valid Kubernetes label value, because it
-   becomes an object label. An entry that fails is skipped, logged with its
-   alert name and fingerprint (each cut to 256 bytes) and counted by reason;
-   it does not fail the request. The alert name and stored label values are
+   becomes an object label. An entry that fails is skipped and counted by
+   reason; it does not fail the request. The first five skipped or cut alerts
+   of a request are logged with their alert name and fingerprint (each cut to
+   256 bytes); the rest appear in one summary line per request with counts by
+   reason. The alert name and stored label values are
    free text: a value longer than 256 bytes is cut to at most 256 bytes on a
    UTF-8 boundary and counted, and the alert is stored.
 5. Store each valid entry (below). If any write fails, answer 500 so Grafana
@@ -171,9 +181,10 @@ episode therefore end in the same state in either order.
 
 **Open-incident limit.** The receiver counts objects with
 `spec.state: firing` for the same source — its own data, so the count does not
-depend on the controller having caught up. It lists by the source and state
-labels, so resolved incidents kept for retention are not read, and re-checks
-`spec.source` and `spec.state` on what it gets. The limit, `maxOpenIncidents`, is
+depend on the controller having caught up. It lists by the source label and
+`state != resolved`, so resolved incidents kept for retention are not read
+while an incident with a missing or wrong state label still counts (fail
+closed), and re-checks `spec.source` and `spec.state` on what it gets. The limit, `maxOpenIncidents`, is
 per source, not across sources, and exact within one process (one replica).
 While that count is at the limit, creating a new *firing* incident is refused
 with 500 and counted in a metric. Creating an incident that arrives already
@@ -264,8 +275,10 @@ No stubs: API behaviour is tested against a real API server (envtest).
   mixed firing and resolved in one payload, invalid or malformed entry beside
   a valid one, free-text alert names and label values, values cut to 256
   bytes, unknown service, bad token, unknown source, oversized body, more than
-  200 alerts in one body (all stored), open-incident limit and its count
-  reading only firing incidents.
+  200 alerts in one body (all stored), open-incident limit, its count not
+  reading resolved incidents and counting unlabelled firing ones, state-label
+  repair, one count per request after a refusal, bounded skip logging, and a
+  cancelled request stopping.
 - Concurrency: many simultaneous firing and resolved deliveries for one
   episode end `resolved` with one object.
 - CRD rules: the API server rejects an identity change and a

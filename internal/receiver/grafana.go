@@ -23,6 +23,10 @@ const (
 	reasonMalformed      = "malformed"
 )
 
+// skipReasons lists every skip reason, in the order the summary log shows them.
+var skipReasons = []string{reasonMalformed, reasonMissingField, reasonBadStatus,
+	reasonBadStartsAt, reasonUnknownService, reasonBadLabelValue}
+
 // payload is the part of a Grafana webhook body the receiver reads. Everything
 // else, including annotations, values and URLs, is ignored and never stored.
 // Each entry of alerts is decoded on its own, so one malformed entry does not

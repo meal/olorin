@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1127,11 +1128,225 @@ func TestLimitCountListsOnlyFiring(t *testing.T) {
 	if len(returned) != 1 || returned[0] != 1 {
 		t.Errorf("count List returned %v items, want one List returning 1 (fp-open)", returned)
 	}
-	want := v1alpha1.LabelState + "=firing"
+	want := v1alpha1.LabelState + "!=resolved"
 	if len(selectors) != 1 || !strings.Contains(selectors[0], want) || !strings.Contains(selectors[0], v1alpha1.LabelSource+"="+sourceName) {
 		t.Errorf("count List selectors = %v, want source and %s", selectors, want)
 	}
 	if n := len(h.incidents()); n != 8 {
 		t.Errorf("got %d incidents, want 8", n)
+	}
+}
+
+// countingClient counts List calls and Get calls made through it.
+func countingClient(h *harness, lists, gets *atomic.Int32) client.Client {
+	return interceptor.NewClient(h.watch, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists.Add(1)
+			return c.List(ctx, list, opts...)
+		},
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if gets != nil {
+				gets.Add(1)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// Once the limit refuses a new firing incident, the rest of the request's new
+// firing alerts are refused without another count; everything else still runs.
+func TestLimitCheckedOncePerRequest(t *testing.T) {
+	h := newHarness(t, 2)
+	h.mustPost(body(t, constructedAlert(t, "fp-a")))
+	h.mustPost(body(t, constructedAlert(t, "fp-b")))
+	before := h.get(nameOf("fp-a", startsDemo))
+
+	alerts := []map[string]any{}
+	for i := range 10 {
+		alerts = append(alerts, constructedAlert(t, fmt.Sprintf("fp-new-%d", i)))
+	}
+	resolvedFirst := constructedAlert(t, "fp-resolved-first")
+	resolvedFirst["status"], resolvedFirst["endsAt"] = "resolved", "2026-11-30T12:40:00Z"
+	alerts = append(alerts, resolvedFirst, constructedAlert(t, "fp-a"))
+
+	var lists atomic.Int32
+	h.useClient(countingClient(h, &lists, nil))
+	if code := h.post(body(t, alerts...)); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", code)
+	}
+	if got := lists.Load(); got > 1 {
+		t.Errorf("count Lists = %d, want at most 1", got)
+	}
+	if got := testutil.ToFloat64(h.metrics.limitRefusals); got != 10 {
+		t.Errorf("limit counter = %v, want 10", got)
+	}
+	for _, inc := range h.incidents() {
+		if strings.HasPrefix(inc.Spec.Fingerprint, "fp-new-") {
+			t.Errorf("%s stored past the limit", inc.Spec.Fingerprint)
+		}
+	}
+	h.get(nameOf("fp-resolved-first", startsDemo))
+	after := h.get(nameOf("fp-a", startsDemo))
+	if !after.Spec.LastReceivedAt.After(before.Spec.LastReceivedAt.Time) {
+		t.Errorf("repeat of fp-a not applied: lastReceivedAt %v -> %v", before.Spec.LastReceivedAt, after.Spec.LastReceivedAt)
+	}
+}
+
+// Skip logging is bounded per request; the counters stay exact.
+func TestSkipLogIsBoundedPerRequest(t *testing.T) {
+	h := newHarness(t, 10)
+	logged := captureLog(t)
+	alerts := make([]map[string]any, 50)
+	for i := range alerts {
+		alerts[i] = constructedAlert(t, fmt.Sprintf("fp-%02d", i))
+		labelsOf(alerts[i])["service"] = "other"
+	}
+	h.mustPost(body(t, alerts...))
+
+	if got := testutil.ToFloat64(h.metrics.skipped.WithLabelValues(reasonUnknownService)); got != 50 {
+		t.Errorf("skipped{unknown_service} = %v, want 50", got)
+	}
+	lines := strings.Count(logged.String(), "\n")
+	if lines > maxDetailLogs+1 {
+		t.Errorf("%d log lines for one request, want at most %d:\n%s", lines, maxDetailLogs+1, logged.String())
+	}
+	if !strings.Contains(logged.String(), `"skipped_unknown_service"=50`) {
+		t.Errorf("no summary with the per-reason count:\n%s", logged.String())
+	}
+}
+
+// When the request context ends, the remaining alerts are not processed and
+// the request fails once.
+func TestCancelledRequestStopsProcessing(t *testing.T) {
+	h := newHarness(t, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var afterCancel atomic.Int32
+	var cancelled atomic.Bool
+	h.useClient(interceptor.NewClient(h.watch, interceptor.Funcs{
+		Create: func(cctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if cancelled.Load() {
+				afterCancel.Add(1)
+			}
+			err := c.Create(context.Background(), obj, opts...)
+			cancel() // the client goes away after the first create
+			cancelled.Store(true)
+			return err
+		},
+		Get: func(cctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cancelled.Load() {
+				afterCancel.Add(1)
+			}
+			return c.Get(cctx, key, obj, opts...)
+		},
+	}))
+	alerts := make([]map[string]any, 5)
+	for i := range alerts {
+		alerts[i] = constructedAlert(t, fmt.Sprintf("fp-%d", i))
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/grafana/"+sourceName,
+		strings.NewReader(string(body(t, alerts...)))).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.rec.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+	if n := len(h.incidents()); n != 1 {
+		t.Errorf("got %d incidents, want 1 (only the one created before cancellation)", n)
+	}
+	if got := afterCancel.Load(); got != 0 {
+		t.Errorf("%d API calls after cancellation, want 0", got)
+	}
+	if got := testutil.ToFloat64(h.metrics.writeFailures); got != 1 {
+		t.Errorf("write-failure counter = %v, want 1", got)
+	}
+}
+
+// The count fails closed: a firing incident without a state label still
+// counts, and resolved ones are not read.
+func TestLimitCountsFiringWithoutStateLabel(t *testing.T) {
+	h := newHarness(t, 1)
+	unlabelled := &v1alpha1.Incident{Spec: incident.New(incident.Identity{
+		Source: sourceName, Cluster: "demo", Environment: "staging", AlertName: "X",
+		Service: "demo-worker", Fingerprint: "fp-x", StartsAt: clockStart,
+	}, incident.Observation{State: v1alpha1.StateFiring, ReceivedAt: clockStart})}
+	unlabelled.Namespace, unlabelled.Name = h.ns, "inc-unlabelled"
+	unlabelled.Labels = map[string]string{v1alpha1.LabelSource: sourceName}
+	if err := h.c.Create(context.Background(), unlabelled); err != nil {
+		t.Fatal(err)
+	}
+	res := constructedAlert(t, "fp-res")
+	res["status"], res["endsAt"] = "resolved", "2026-11-30T12:40:00Z"
+	h.mustPost(body(t, res))
+
+	var mu sync.Mutex
+	var returned []string
+	h.useClient(interceptor.NewClient(h.watch, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, inc := range list.(*v1alpha1.IncidentList).Items {
+				returned = append(returned, inc.Spec.Fingerprint)
+			}
+			return err
+		},
+	}))
+	if code := h.post(body(t, constructedAlert(t, "fp-new"))); code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500: the unlabelled firing incident must count", code)
+	}
+	if !slices.Equal(returned, []string{"fp-x"}) {
+		t.Errorf("count List returned %v, want only fp-x", returned)
+	}
+}
+
+// Handling an existing incident repairs a missing or wrong state label, even
+// when the delivery changes nothing in spec.
+func TestStateLabelIsRepaired(t *testing.T) {
+	cases := []struct {
+		name, label string
+		state       v1alpha1.IncidentState
+		payload     string
+	}{
+		{"firing without label", "", v1alpha1.StateFiring, "firing"},
+		{"resolved without label", "", v1alpha1.StateResolved, "resolved"},
+		{"resolved labelled firing", "firing", v1alpha1.StateResolved, "resolved"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			a := fixtureAlert(t, tc.payload)
+			starts, _ := time.Parse(time.RFC3339, startsDemo)
+			obs := incident.Observation{State: tc.state, ReceivedAt: clockStart.Add(time.Hour)}
+			if tc.state == v1alpha1.StateResolved {
+				obs.EndsAt, _ = time.Parse(time.RFC3339, a["endsAt"].(string))
+			}
+			// lastReceivedAt lies ahead of the harness clock, so the delivery
+			// changes nothing in spec.
+			inc := &v1alpha1.Incident{Spec: incident.New(incident.Identity{
+				Source: sourceName, Cluster: "demo", Environment: "staging", AlertName: "OldestMessageAgeHigh",
+				Service: "demo-worker", Fingerprint: fpDemo, StartsAt: starts,
+				Labels: map[string]v1alpha1.LabelValue{"alertname": "OldestMessageAgeHigh", "service": "demo-worker", "shard": "s0"},
+			}, obs)}
+			inc.Namespace, inc.Name = h.ns, nameOf(fpDemo, startsDemo)
+			inc.Labels = map[string]string{v1alpha1.LabelSource: sourceName, v1alpha1.LabelFingerprint: fpDemo}
+			if tc.label != "" {
+				inc.Labels[v1alpha1.LabelState] = tc.label
+			}
+			if err := h.c.Create(context.Background(), inc); err != nil {
+				t.Fatal(err)
+			}
+			h.mustPost(fixture(t, tc.payload))
+
+			got := h.get(inc.Name)
+			if got.Labels[v1alpha1.LabelState] != string(tc.state) {
+				t.Errorf("state label = %q, want %s", got.Labels[v1alpha1.LabelState], tc.state)
+			}
+			if !got.Spec.LastReceivedAt.Equal(&inc.Spec.LastReceivedAt) {
+				t.Errorf("test setup: spec changed (lastReceivedAt %v -> %v)", inc.Spec.LastReceivedAt, got.Spec.LastReceivedAt)
+			}
+		})
 	}
 }

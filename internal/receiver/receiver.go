@@ -17,6 +17,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -34,6 +36,10 @@ const (
 	// first attempt, following a conflict or a vanished object before it
 	// counts as failed.
 	ConflictRetries = 5
+
+	// maxDetailLogs is how many skipped or cut alerts of one request are
+	// logged one by one; the rest appear only in the request's summary line.
+	maxDetailLogs = 5
 
 	routePrefix = "/v1/webhooks/grafana/"
 )
@@ -125,7 +131,11 @@ func authorized(src *config.Source, req *http.Request) bool {
 }
 
 // handle validates and stores every alert of p. It tries all alerts even after
-// a failure, and returns an error if any write failed.
+// a failure, and returns an error if any write failed. Its work is bounded:
+// once the open-incident limit refused a new firing incident, the request's
+// other new firing alerts are refused without another count; skipped and cut
+// alerts are logged one by one only up to maxDetailLogs, then summarised; and
+// it stops when the request context ends.
 func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) error {
 	m := r.Metrics
 	m.received.Add(float64(len(p.Alerts)))
@@ -138,7 +148,18 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 
 	receivedAt := r.Now()
 	var failed error
+	rs := &requestState{}
+	skipped := map[string]int{}
+	details, cutValues, refused, writeFailures := 0, 0, 0, 0
 	for i := range alerts {
+		if err := ctx.Err(); err != nil {
+			m.writeFailures.Inc()
+			writeFailures++
+			failed = err
+			log.Info("request ended before every alert was processed; Grafana sends the group again",
+				"source", src.Name, "processed", i, "alerts", len(alerts))
+			break
+		}
 		// A failed decode still fills what it could, which names the alert
 		// in the log line.
 		var a alert
@@ -152,32 +173,60 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 		}
 		if reason != "" {
 			m.skipped.WithLabelValues(reason).Inc()
-			alertName, _ := bound(a.Labels["alertname"])
-			fingerprint, _ := bound(a.Fingerprint)
-			log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i,
-				"alertname", alertName, "fingerprint", fingerprint)
+			skipped[reason]++
+			if details < maxDetailLogs {
+				details++
+				alertName, _ := bound(a.Labels["alertname"])
+				fingerprint, _ := bound(a.Fingerprint)
+				log.Info("skipped alert", "source", src.Name, "reason", reason, "index", i,
+					"alertname", alertName, "fingerprint", fingerprint)
+			}
 			continue
 		}
 		if cuts > 0 {
 			m.truncatedValues.Add(float64(cuts))
-			log.Info("cut long alert name or label values", "source", src.Name,
-				"alertname", ep.id.AlertName, "fingerprint", ep.id.Fingerprint, "values", cuts)
+			cutValues += cuts
+			if details < maxDetailLogs {
+				details++
+				log.Info("cut long alert name or label values", "source", src.Name,
+					"alertname", ep.id.AlertName, "fingerprint", ep.id.Fingerprint, "values", cuts)
+			}
 		}
-		err := r.store(ctx, ep)
+		err := r.store(ctx, ep, rs)
 		switch {
 		case err == nil:
 			m.stored.Inc()
 		case errors.Is(err, errLimit):
 			m.limitRefusals.Inc()
+			refused++
 			failed = err
-			log.Info("refused a new firing incident: open incident limit reached", "source", src.Name)
 		default:
 			m.writeFailures.Inc()
 			failed = err
-			log.Error(err, "could not store alert", "source", src.Name, "fingerprint", ep.id.Fingerprint)
+			if writeFailures < maxDetailLogs {
+				log.Error(err, "could not store alert", "source", src.Name, "fingerprint", ep.id.Fingerprint)
+			}
+			writeFailures++
 		}
 	}
+	if len(skipped) > 0 || cutValues > 0 || refused > 0 || writeFailures > maxDetailLogs {
+		kv := []any{"source", src.Name, "alerts", len(alerts), "cutValues", cutValues,
+			"limitRefusals", refused, "writeFailures", writeFailures}
+		for _, reason := range skipReasons {
+			if n := skipped[reason]; n > 0 {
+				kv = append(kv, "skipped_"+reason, n)
+			}
+		}
+		log.Info("delivery summary", kv...)
+	}
 	return failed
+}
+
+// requestState is what one request learned that later alerts of the same
+// request reuse.
+type requestState struct {
+	// limitReached is set once the open-incident limit refused a create.
+	limitReached bool
 }
 
 // store creates the Incident of an episode, or merges the delivery into the
@@ -188,7 +237,7 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 // Every pass starts with an unlocked Get, so repeats and updates of an existing
 // incident never wait for a limit check. Creating a new firing incident goes
 // through createFiring, whatever happened earlier in the loop.
-func (r *Receiver) store(ctx context.Context, ep episode) error {
+func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) error {
 	key := client.ObjectKey{
 		Namespace: r.Namespace,
 		Name:      incident.Name(ep.id.Source, ep.id.Fingerprint, ep.id.StartsAt),
@@ -214,7 +263,14 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 		err := r.Client.Get(ctx, key, &existing)
 		if apierrors.IsNotFound(err) {
 			if ep.obs.State == v1alpha1.StateFiring {
+				if rs.limitReached {
+					return errLimit
+				}
 				err = r.createFiring(ctx, key, newIncident())
+				if errors.Is(err, errLimit) {
+					rs.limitReached = true
+					return err
+				}
 			} else {
 				err = r.Client.Create(ctx, newIncident())
 			}
@@ -237,11 +293,12 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 		}
 
 		merged, changed := incident.Merge(existing.Spec, ep.obs)
-		if !changed {
+		// A missing or wrong state label is repaired even when the spec is
+		// unchanged; it changes in the same write as spec.state.
+		if !changed && existing.Labels[v1alpha1.LabelState] == string(merged.State) {
 			return nil
 		}
 		existing.Spec = merged
-		// The state label changes in the same write as spec.state.
 		if existing.Labels == nil {
 			existing.Labels = map[string]string{}
 		}
@@ -287,9 +344,10 @@ func (r *Receiver) lockFor(ctx context.Context, source string) (func(), error) {
 // is at maxOpenIncidents (errLimit). The existence check, the count and the
 // create happen under the source's lock, so within a process the limit is
 // exact. The count is read from the API server, not from a cache. It lists
-// only the source's firing incidents by label selector, so resolved incidents
-// kept for retention cost nothing, and re-checks spec.source and spec.state on
-// what it gets, because labels are mutable.
+// the source's incidents whose state label is not resolved, so resolved
+// incidents kept for retention cost nothing while an incident with a missing
+// or wrong label still counts (fail closed), and re-checks spec.source and
+// spec.state on what it gets, because labels are mutable.
 func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *v1alpha1.Incident) error {
 	source := inc.Spec.Source
 	unlock, err := r.lockFor(ctx, source)
@@ -306,12 +364,17 @@ func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *
 		return fmt.Errorf("get %s: %w", key.Name, err)
 	}
 
+	bySource, err := labels.NewRequirement(v1alpha1.LabelSource, selection.Equals, []string{source})
+	if err != nil {
+		return fmt.Errorf("count open incidents: %w", err)
+	}
+	notResolved, err := labels.NewRequirement(v1alpha1.LabelState, selection.NotEquals, []string{string(v1alpha1.StateResolved)})
+	if err != nil {
+		return fmt.Errorf("count open incidents: %w", err)
+	}
 	var list v1alpha1.IncidentList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace),
-		client.MatchingLabels{
-			v1alpha1.LabelSource: source,
-			v1alpha1.LabelState:  string(v1alpha1.StateFiring),
-		}); err != nil {
+		client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*bySource, *notResolved)}); err != nil {
 		return fmt.Errorf("count open incidents: %w", err)
 	}
 	open := 0

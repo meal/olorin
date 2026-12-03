@@ -107,15 +107,28 @@ stored as sent. A value longer than 256 bytes is cut to at most 256 bytes on a
 character boundary and counted in `olorin_receiver_values_truncated_total`; the
 alert is still stored. A source stores at most 16 label keys. Only the
 fingerprint must be a valid Kubernetes label value, because it becomes an
-object label; an alert with another fingerprint is skipped and counted. There
-is no limit on the number of alerts in one request beyond the 1 MiB body
-limit: every valid alert of an accepted body is stored. An entry of `alerts`
-that is not a readable alert object is skipped (reason `malformed`); a body
-that is not a JSON object with an `alerts` array is answered 400.
+object label; an alert with another fingerprint is skipped and counted. An
+entry of `alerts` that is not a readable alert object is skipped (reason
+`malformed`); a body that is not a JSON object with an `alerts` array is
+answered 400.
+
+There is no per-request alert cap: a request is bounded by the 1 MiB body
+limit, and every valid alert of an accepted body is stored before the 200.
+New firing incidents are bounded by the per-source open-incident limit; once
+it refuses one in a request, the request's other new firing alerts are refused
+without counting again (updates and already-resolved alerts still go through).
+Skipped and cut alerts are logged one by one only for the first five of a
+request, then summarised in one line per request; the counters stay exact. A
+very large delivery may time out: the receiver stops at the end of the request,
+answers 500 if it still can, and the delivery converges over Grafana's
+re-sends, because storing is idempotent.
 
 Each `Incident` carries the object labels `olorin.meal.github.io/source`,
 `olorin.meal.github.io/fingerprint` and `olorin.meal.github.io/state`
-(`firing` or `resolved`, following `spec.state`).
+(`firing` or `resolved`, following `spec.state`). The receiver repairs a
+missing or wrong state label whenever it handles the incident, and the
+open-incident count treats an incident without the label as open until its
+spec says otherwise.
 
 Resolved and superseded incidents are deleted after `retention` (default
 168h). `maxOpenIncidents` limits the firing incidents per source, not across
