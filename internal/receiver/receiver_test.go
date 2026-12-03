@@ -725,3 +725,161 @@ func TestOpenIncidentLimitHoldsUnderConcurrency(t *testing.T) {
 		t.Errorf("got %d incidents, want exactly 3", got)
 	}
 }
+
+// addSource adds a second source and returns the path and bearer header for it.
+func addSource(t *testing.T, h *harness, name string) (path, auth string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "token-"+name)
+	if err := os.WriteFile(file, []byte(name+"-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := h.cfg.Sources[0]
+	src.Name, src.TokenFile = name, file
+	h.cfg.Sources = append(h.cfg.Sources, src)
+	return "/v1/webhooks/grafana/" + name, "Bearer " + name + "-token"
+}
+
+// blockSourceCreates makes Create of an incident of source block until release
+// is closed; entered receives one value per blocked create.
+func blockSourceCreates(h *harness, source string, entered chan<- struct{}, release <-chan struct{}) client.Client {
+	return interceptor.NewClient(h.watch, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if inc, ok := obj.(*v1alpha1.Incident); ok && inc.Spec.Source == source {
+				entered <- struct{}{}
+				<-release
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+}
+
+func TestLimitLockIsPerSource(t *testing.T) {
+	h := newHarness(t, 10)
+	pathB, authB := addSource(t, h, "grafana-other")
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	h.useClient(blockSourceCreates(h, sourceName, entered, release))
+
+	aDone := make(chan int, 1)
+	go func() { aDone <- h.post(body(t, constructedAlert(t, "fp-a"))) }()
+	<-entered // A holds its limit lock, blocked inside Create
+
+	bDone := make(chan int, 1)
+	go func() { bDone <- h.do(http.MethodPost, pathB, authB, body(t, constructedAlert(t, "fp-b"))) }()
+	select {
+	case code := <-bDone:
+		if code != http.StatusOK {
+			t.Errorf("source B: status = %d, want 200", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("source B is stalled behind source A's lock")
+	}
+	close(release)
+	if code := <-aDone; code != http.StatusOK {
+		t.Errorf("source A: status = %d, want 200", code)
+	}
+}
+
+func TestLimitLockHonorsContext(t *testing.T) {
+	h := newHarness(t, 10)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	h.useClient(blockSourceCreates(h, sourceName, entered, release))
+
+	aDone := make(chan int, 1)
+	go func() { aDone <- h.post(body(t, constructedAlert(t, "fp-a"))) }()
+	<-entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/grafana/"+sourceName,
+		strings.NewReader(string(body(t, constructedAlert(t, "fp-waiting"))))).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	waiting := make(chan struct{})
+	go func() { h.rec.ServeHTTP(w, req); close(waiting) }()
+
+	select {
+	case <-waiting:
+		t.Fatal("second request did not wait for the lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled request still waits for the lock")
+	}
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+	if got := testutil.ToFloat64(h.metrics.writeFailures); got != 1 {
+		t.Errorf("write-failure counter = %v, want 1", got)
+	}
+	close(release)
+	<-aDone
+	items := h.incidents()
+	if len(items) != 1 || items[0].Spec.Fingerprint != "fp-a" {
+		t.Errorf("incidents = %+v, want only fp-a", items)
+	}
+}
+
+// If the incident is deleted between the existence check and the retry (and
+// another one has taken its place under the limit), the re-create still has to
+// pass the limit.
+func TestLimitHoldsWhenIncidentVanishesMidStore(t *testing.T) {
+	h := newHarness(t, 1)
+	h.mustPost(body(t, constructedAlert(t, "fp-a")))
+	var once sync.Once
+	racer := interceptor.NewClient(h.watch, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			var err error
+			once.Do(func() {
+				ctx := context.Background()
+				if err = c.Delete(ctx, obj); err != nil {
+					return
+				}
+				other := &v1alpha1.Incident{Spec: incident.New(incident.Identity{
+					Source: sourceName, Cluster: "demo", Environment: "staging", AlertName: "X",
+					Service: "demo-worker", Fingerprint: "fp-x", StartsAt: clockStart,
+				}, incident.Observation{State: v1alpha1.StateFiring, ReceivedAt: clockStart})}
+				other.Namespace, other.Name = h.ns, "inc-x"
+				other.Labels = map[string]string{v1alpha1.LabelSource: sourceName}
+				if err = c.Create(ctx, other); err != nil {
+					return
+				}
+				err = apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("incidents").GroupResource(), obj.GetName(), errors.New("injected"))
+			})
+			if err != nil {
+				return err
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	h.useClient(racer)
+	if code := h.post(body(t, constructedAlert(t, "fp-a"))); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (re-create must go through the limit)", code)
+	}
+	if got := testutil.ToFloat64(h.metrics.limitRefusals); got != 1 {
+		t.Errorf("limit counter = %v, want 1", got)
+	}
+	for _, inc := range h.incidents() {
+		if inc.Spec.Fingerprint == "fp-a" {
+			t.Errorf("fp-a was re-created past the limit")
+		}
+	}
+}
+
+// Metadata labels are mutable, so the count trusts spec.source.
+func TestLimitIgnoresMislabelledIncidents(t *testing.T) {
+	h := newHarness(t, 1)
+	foreign := incident.New(incident.Identity{
+		Source: "grafana-other", Cluster: "demo", Environment: "staging", AlertName: "X",
+		Service: "demo-worker", Fingerprint: "fp-foreign", StartsAt: clockStart,
+	}, incident.Observation{State: v1alpha1.StateFiring, ReceivedAt: clockStart})
+	obj := &v1alpha1.Incident{Spec: foreign}
+	obj.Namespace, obj.Name = h.ns, "inc-foreign"
+	obj.Labels = map[string]string{v1alpha1.LabelSource: sourceName}
+	if err := h.c.Create(context.Background(), obj); err != nil {
+		t.Fatal(err)
+	}
+	h.mustPost(body(t, constructedAlert(t, "fp-a")))
+}

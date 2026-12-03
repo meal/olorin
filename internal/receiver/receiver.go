@@ -51,8 +51,10 @@ type Receiver struct {
 	Now       func() time.Time
 	Metrics   *Metrics
 
-	// mu serializes counting and creating new firing incidents.
-	mu sync.Mutex
+	// mu guards locks; locks holds one single-slot lock per source that
+	// serializes counting and creating its new firing incidents.
+	mu    sync.Mutex
+	locks map[string]chan struct{}
 }
 
 // ServeHTTP implements http.Handler.
@@ -168,6 +170,10 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 // existing one. Concurrent deliveries for one episode converge: a lost create
 // becomes a merge, and a lost update is read and merged again, up to
 // ConflictRetries times after the first attempt.
+//
+// Every pass starts with an unlocked Get, so repeats and updates of an existing
+// incident never wait for a limit check. Creating a new firing incident goes
+// through createFiring, whatever happened earlier in the loop.
 func (r *Receiver) store(ctx context.Context, ep episode) error {
 	key := client.ObjectKey{
 		Namespace: r.Namespace,
@@ -187,44 +193,40 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 		}
 	}
 
-	// A new firing incident is counted against the limit and created in one
-	// serialized step. Everything else bypasses the lock.
-	tryCreate := true
-	if ep.obs.State == v1alpha1.StateFiring {
-		created, err := r.createFiring(ctx, key, newIncident())
-		if err != nil || created {
-			return err
-		}
-		tryCreate = false // it exists: merge
-	}
-
 	var lastErr error
 	for range ConflictRetries + 1 {
-		if tryCreate {
-			err := r.Client.Create(ctx, newIncident())
+		var existing v1alpha1.Incident
+		err := r.Client.Get(ctx, key, &existing)
+		if apierrors.IsNotFound(err) {
+			if ep.obs.State == v1alpha1.StateFiring {
+				err = r.createFiring(ctx, key, newIncident())
+			} else {
+				err = r.Client.Create(ctx, newIncident())
+			}
 			if err == nil {
 				return nil
 			}
-			if !apierrors.IsAlreadyExists(err) {
+			if !errors.Is(err, errExists) && !apierrors.IsAlreadyExists(err) {
 				return fmt.Errorf("create %s: %w", key.Name, err)
 			}
-		}
-		tryCreate = true
-
-		var existing v1alpha1.Incident
-		if err := r.Client.Get(ctx, key, &existing); err != nil {
-			if apierrors.IsNotFound(err) { // deleted since the create; try again
+			// Someone else created it first: read it in this same pass, so a
+			// lost create does not use up a retry.
+			err = r.Client.Get(ctx, key, &existing)
+			if apierrors.IsNotFound(err) { // deleted again; start over
 				lastErr = err
 				continue
 			}
+		}
+		if err != nil {
 			return fmt.Errorf("get %s: %w", key.Name, err)
 		}
+
 		merged, changed := incident.Merge(existing.Spec, ep.obs)
 		if !changed {
 			return nil
 		}
 		existing.Spec = merged
-		err := r.Client.Update(ctx, &existing)
+		err = r.Client.Update(ctx, &existing)
 		if err == nil {
 			return nil
 		}
@@ -236,44 +238,66 @@ func (r *Receiver) store(ctx context.Context, ep episode) error {
 	return fmt.Errorf("store %s: gave up after %d retries: %w", key.Name, ConflictRetries, lastErr)
 }
 
-// createFiring creates inc unless it already exists (created is false then) or
-// the source is at maxOpenIncidents (errLimit). The existence check, the count
-// and the create happen under one lock, so within a process the limit is exact.
-// The count is read from the API server, not from a cache, and covers only the
-// incidents of this source.
-func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *v1alpha1.Incident) (created bool, err error) {
+// errExists means createFiring found the incident already there.
+var errExists = errors.New("incident already exists")
+
+// lockFor takes the limit lock of a source, giving up when ctx is done. One
+// source cannot stall another. The returned func releases the lock.
+func (r *Receiver) lockFor(ctx context.Context, source string) (func(), error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.locks == nil {
+		r.locks = map[string]chan struct{}{}
+	}
+	slot, ok := r.locks[source]
+	if !ok {
+		slot = make(chan struct{}, 1)
+		r.locks[source] = slot
+	}
+	r.mu.Unlock()
+
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// createFiring creates inc unless it already exists (errExists) or its source
+// is at maxOpenIncidents (errLimit). The existence check, the count and the
+// create happen under the source's lock, so within a process the limit is
+// exact. The count is read from the API server, not from a cache. It covers
+// the source's incidents by label selector and by spec.source, because labels
+// are mutable.
+func (r *Receiver) createFiring(ctx context.Context, key client.ObjectKey, inc *v1alpha1.Incident) error {
+	source := inc.Spec.Source
+	unlock, err := r.lockFor(ctx, source)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	var existing v1alpha1.Incident
 	switch err := r.Client.Get(ctx, key, &existing); {
 	case err == nil:
-		return false, nil
+		return errExists
 	case !apierrors.IsNotFound(err):
-		return false, fmt.Errorf("get %s: %w", key.Name, err)
+		return fmt.Errorf("get %s: %w", key.Name, err)
 	}
 
 	var list v1alpha1.IncidentList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace),
-		client.MatchingLabels{v1alpha1.LabelSource: inc.Spec.Source}); err != nil {
-		return false, fmt.Errorf("count open incidents: %w", err)
+		client.MatchingLabels{v1alpha1.LabelSource: source}); err != nil {
+		return fmt.Errorf("count open incidents: %w", err)
 	}
 	open := 0
 	for i := range list.Items {
-		if list.Items[i].Spec.State == v1alpha1.StateFiring {
+		if list.Items[i].Spec.Source == source && list.Items[i].Spec.State == v1alpha1.StateFiring {
 			open++
 		}
 	}
 	if open >= r.Config.MaxOpenIncidents {
-		return false, errLimit
+		return errLimit
 	}
-
-	switch err := r.Client.Create(ctx, inc); {
-	case err == nil:
-		return true, nil
-	case apierrors.IsAlreadyExists(err): // another replica won; merge instead
-		return false, nil
-	default:
-		return false, fmt.Errorf("create %s: %w", key.Name, err)
-	}
+	return r.Client.Create(ctx, inc)
 }
