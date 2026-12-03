@@ -18,7 +18,7 @@ config:
       cluster: example
       environment: staging
       serviceLabel: service
-      services: [example-service]
+      services: [{name: example-service, namespace: example}]
       storedLabels: [alertname, service]
 
 tokens:

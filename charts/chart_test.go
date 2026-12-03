@@ -345,7 +345,7 @@ func TestRoleIsSufficient(t *testing.T) {
 		Sources: []config.Source{{
 			Name: sourceName, Type: "grafana", TokenFile: tokenFile,
 			Cluster: "demo", Environment: "staging", ServiceLabel: "service",
-			Services: []string{"demo-worker"}, StoredLabels: []string{"alertname", "service", "shard"},
+			Services: []config.Service{{Name: "demo-worker", Namespace: "staging-demo"}}, StoredLabels: []string{"alertname", "service", "shard"},
 		}},
 	}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -447,7 +447,7 @@ func TestDefaultConfigStoresFreeTextAlertName(t *testing.T) {
 	}
 	a := p["alerts"].([]any)[0].(map[string]any)
 	labels := a["labels"].(map[string]any)
-	labels["alertname"], labels["service"] = "High queue age", src.Services[0]
+	labels["alertname"], labels["service"] = "High queue age", src.Services[0].Name
 	body, err := json.Marshal(map[string]any{"alerts": []any{a}})
 	if err != nil {
 		t.Fatal(err)

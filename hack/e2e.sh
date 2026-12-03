@@ -170,7 +170,7 @@ config:
       cluster: demo
       environment: staging
       serviceLabel: service
-      services: [demo-worker]
+      services: [{name: demo-worker, namespace: $NAMESPACE}]
       storedLabels: [alertname, service]
 VALUES
 helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \

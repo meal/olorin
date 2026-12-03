@@ -7,5 +7,5 @@ sources:
     cluster: demo
     environment: staging
     serviceLabel: service
-    services: [demo-worker]
+    services: [{name: demo-worker, namespace: staging-demo}]
     storedLabels: [alertname, service, severity]

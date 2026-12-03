@@ -66,7 +66,8 @@ helm install olorin charts/olorin --namespace olorin-system \
 The chart never creates the token Secret. It holds one key per source; the key
 is the file name in the source's `tokenFile` (see `charts/olorin/values.yaml`,
 which also holds the source configuration: cluster, environment, the allowed
-services and the label keys to store). The operator needs only namespaced
+services, each with its namespace, and the label keys to store; see
+[Configuration](#configuration)). The operator needs only namespaced
 permissions: a Role for `Incident`s, leases and events, and no ClusterRole.
 
 In Grafana, add a contact point of type **Webhook**:
@@ -88,6 +89,50 @@ the CRD, apply it yourself with
 the CRD and every `Incident` in place; to remove them as well, run
 `kubectl delete crd incidents.olorin.meal.github.io`, which deletes all
 `Incident` objects with it.
+
+## Configuration
+
+The operator reads one YAML file; the chart builds it from `config` in
+`charts/olorin/values.yaml`. Unknown fields are rejected and every error names
+the file and the field.
+
+```yaml
+retention: 168h
+maxOpenIncidents: 500
+sources:
+  - name: grafana-example
+    type: grafana
+    tokenFile: /etc/olorin/tokens/grafana-example
+    cluster: example
+    environment: staging
+    serviceLabel: service
+    services:
+      - name: example-service
+        namespace: example
+        deployment: example-service   # optional, defaults to name
+    storedLabels: [alertname, service]
+evidence:                              # optional
+  prometheus:
+    url: http://prometheus.monitoring:9090
+    tokenFile: /etc/olorin/tokens/prometheus   # optional
+```
+
+**Breaking change:** a source's `services` used to be a list of names
+(`services: [example-service]`). It is now a list of objects, each with the
+service `name`, the `namespace` it runs in and, optionally, the `deployment`
+name. An old-style file is refused at start-up with an error naming
+`sources[N].services`. Rewrite each entry as `{name: ..., namespace: ...}`.
+
+The service name, namespace and deployment are later substituted as plain text
+into metric queries, so they are restricted when the file is loaded: `namespace`
+and `deployment` must be DNS labels (lowercase letters, digits and `-`, at most
+63 characters) and `name` must match `^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`.
+Quotes, braces and whitespace are rejected. A service name appears once per
+source.
+
+`evidence.prometheus.url` must be an `http` or `https` URL with a host and no
+user info, query string or fragment. Without an `evidence` block no Prometheus
+address is configured.
 
 ## Incidents
 
