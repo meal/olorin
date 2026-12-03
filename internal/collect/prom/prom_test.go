@@ -1,0 +1,323 @@
+package prom
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/meal/olorin/internal/evidence"
+)
+
+var target = evidence.Target{Namespace: "staging-demo", Service: "demo-worker", Deployment: "demo-worker"}
+
+func capture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "prometheus", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func serve(t *testing.T, status int, body []byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func query(agg string) evidence.Query {
+	return evidence.Query{
+		ID: "demo.age", Unit: "seconds", Aggregate: agg,
+		Source: "prometheus", Expr: `demo_age{namespace="{{namespace}}",service="{{service}}",deployment="{{deployment}}"}`,
+		MaxAge: 2 * time.Minute,
+	}
+}
+
+// windowEndingAt covers the 15 minutes before end.
+func windowEndingAt(end time.Time) evidence.Window {
+	return evidence.Window{Start: end.Add(-15 * time.Minute), End: end}
+}
+
+func TestHealthy(t *testing.T) {
+	srv := serve(t, 200, capture(t, "range-healthy.json"))
+	last := time.Unix(1796318647, 0)
+	want := map[string]float64{"last": 109, "first": 49, "max": 109, "min": 49, "avg": (49 + 69 + 79 + 99 + 109) / 5.0}
+	observed := map[string]int64{"last": 1796318647, "first": 1796318619, "max": 1796318647, "min": 1796318619, "avg": 1796318647}
+	for agg, v := range want {
+		t.Run(agg, func(t *testing.T) {
+			s := &Source{URL: srv.URL}
+			w := windowEndingAt(last)
+			ev := s.Collect(context.Background(), query(agg), target, w)
+			if ev.State != evidence.StateAvailable || ev.Value != v {
+				t.Fatalf("got state %v value %v, want available %v (%+v)", ev.State, ev.Value, v, ev)
+			}
+			if ev.ObservedAt.Unix() != observed[agg] {
+				t.Errorf("ObservedAt = %v, want %d", ev.ObservedAt.Unix(), observed[agg])
+			}
+			if ev.Source != "prometheus" || ev.Link != "prometheus:demo.age" || ev.Unit != "seconds" || ev.QueryID != "demo.age" {
+				t.Errorf("metadata wrong: %+v", ev)
+			}
+			if !ev.Start.Equal(w.Start) || !ev.End.Equal(w.End) || ev.ID != "" || ev.ErrorClass != "" || ev.Detail != "" {
+				t.Errorf("window/ID/error fields wrong: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestRequest(t *testing.T) {
+	var got *http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(context.Background())
+		_, _ = w.Write(capture(t, "range-healthy.json"))
+	}))
+	defer srv.Close()
+	end := time.Unix(1796318647, 0)
+	w := windowEndingAt(end)
+	q := query("last")
+
+	t.Run("no token", func(t *testing.T) {
+		got = nil
+		s := &Source{URL: srv.URL}
+		s.Collect(context.Background(), q, target, w)
+		if got == nil {
+			t.Fatal("no request")
+		}
+		if got.URL.Path != "/api/v1/query_range" {
+			t.Errorf("path = %s", got.URL.Path)
+		}
+		v := got.URL.Query()
+		if v.Get("query") != q.Expand(target) || !strings.Contains(v.Get("query"), `namespace="staging-demo"`) {
+			t.Errorf("query = %q", v.Get("query"))
+		}
+		if v.Get("start") != fmt.Sprint(w.Start.Unix()) || v.Get("end") != fmt.Sprint(w.End.Unix()) {
+			t.Errorf("start/end = %s/%s", v.Get("start"), v.Get("end"))
+		}
+		if v.Get("step") != "15" || Step(w) != 15*time.Second {
+			t.Errorf("step = %q", v.Get("step"))
+		}
+		if v.Get("timeout") != "5s" {
+			t.Errorf("timeout = %q", v.Get("timeout"))
+		}
+		if _, ok := got.Header["Authorization"]; ok {
+			t.Error("Authorization sent without a token file")
+		}
+	})
+
+	t.Run("token read every query", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(file, []byte("first-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := &Source{URL: srv.URL, TokenFile: file}
+		s.Collect(context.Background(), q, target, w)
+		if h := got.Header.Get("Authorization"); h != "Bearer first-token" {
+			t.Errorf("Authorization = %q", h)
+		}
+		if err := os.WriteFile(file, []byte("  second-token \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s.Collect(context.Background(), q, target, w)
+		if h := got.Header.Get("Authorization"); h != "Bearer second-token" {
+			t.Errorf("Authorization after rotation = %q", h)
+		}
+	})
+
+	t.Run("unreadable token", func(t *testing.T) {
+		got = nil
+		s := &Source{URL: srv.URL, TokenFile: filepath.Join(t.TempDir(), "absent")}
+		ev := s.Collect(context.Background(), q, target, w)
+		if got != nil {
+			t.Error("a request was sent without a readable token")
+		}
+		if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassUnreachable {
+			t.Errorf("got %+v", ev)
+		}
+	})
+}
+
+func TestSeriesEnded(t *testing.T) {
+	for _, tc := range []struct {
+		file string
+		last int64
+	}{{"range-target-down.json", 1796318660}, {"range-vanished.json", 1796318646}} {
+		t.Run(tc.file, func(t *testing.T) {
+			srv := serve(t, 200, capture(t, tc.file))
+			s := &Source{URL: srv.URL}
+			w := windowEndingAt(time.Unix(tc.last, 0).Add(3 * time.Minute))
+			if ev := s.Collect(context.Background(), query("last"), target, w); ev.State != evidence.StateMissing || ev.ErrorClass != "" {
+				t.Errorf("last: %+v, want missing", ev)
+			}
+			if ev := s.Collect(context.Background(), query("first"), target, w); ev.State != evidence.StateAvailable {
+				t.Errorf("first: %+v, want available", ev)
+			}
+		})
+	}
+}
+
+func TestEmpty(t *testing.T) {
+	srv := serve(t, 200, capture(t, "range-empty.json"))
+	s := &Source{URL: srv.URL}
+	ev := s.Collect(context.Background(), query("last"), target, windowEndingAt(time.Unix(1796318647, 0)))
+	if ev.State != evidence.StateMissing {
+		t.Errorf("got %+v", ev)
+	}
+}
+
+func TestMultipleSeries(t *testing.T) {
+	srv := serve(t, 200, capture(t, "range-multi.json"))
+	s := &Source{URL: srv.URL}
+	ev := s.Collect(context.Background(), query("last"), target, windowEndingAt(time.Unix(1796318649, 0)))
+	if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassMultipleSeries {
+		t.Errorf("got %+v", ev)
+	}
+}
+
+func TestBadQuery(t *testing.T) {
+	srv := serve(t, 400, capture(t, "range-badquery.json"))
+	s := &Source{URL: srv.URL}
+	ev := s.Collect(context.Background(), query("last"), target, windowEndingAt(time.Unix(1796318649, 0)))
+	if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadQuery {
+		t.Errorf("got %+v", ev)
+	}
+}
+
+func TestPointsOutsideWindowDropped(t *testing.T) {
+	srv := serve(t, 200, capture(t, "range-healthy.json"))
+	s := &Source{URL: srv.URL}
+	// Window covers only the points at ...626 .. ...640.
+	w := evidence.Window{Start: time.Unix(1796318626, 0), End: time.Unix(1796318640, 0)}
+	ev := s.Collect(context.Background(), query("max"), target, w)
+	if ev.State != evidence.StateAvailable || ev.Value != 99 {
+		t.Errorf("got %+v, want max 99 (points after the window dropped)", ev)
+	}
+	ev = s.Collect(context.Background(), query("first"), target, w)
+	if ev.Value != 69 {
+		t.Errorf("first = %v, want 69 (points before the window dropped)", ev.Value)
+	}
+}
+
+func matrix(values string) []byte {
+	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[` + values + `]}]}}`)
+}
+
+type failure struct {
+	name   string
+	class  string
+	source func(t *testing.T) (*Source, context.Context)
+}
+
+func failures() []failure {
+	end := func(s *Source) *Source { return s }
+	respond := func(status int, body []byte) func(t *testing.T) (*Source, context.Context) {
+		return func(t *testing.T) (*Source, context.Context) {
+			return end(&Source{URL: serve(t, status, body).URL}), context.Background()
+		}
+	}
+	return []failure{
+		{"http 500", evidence.ClassBadResponse, respond(500, []byte(`{"status":"error"}`))},
+		{"not json", evidence.ClassBadResponse, respond(200, []byte(`<html>nope</html>`))},
+		{"vector", evidence.ClassBadResponse, respond(200, []byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))},
+		{"status error with 200", evidence.ClassBadResponse, respond(200, []byte(`{"status":"error","errorType":"x","error":"y"}`))},
+		{"bad point", evidence.ClassBadResponse, respond(200, matrix(`[1796318647,"abc"]`))},
+		{"NaN", evidence.ClassNotANumber, respond(200, matrix(`[1796318640,"1"],[1796318647,"NaN"]`))},
+		{"+Inf", evidence.ClassNotANumber, respond(200, matrix(`[1796318647,"+Inf"]`))},
+		{"body over 1 MiB", evidence.ClassBadResponse, respond(200, []byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"pad":"`+strings.Repeat("a", 1<<20)+`"},"values":[[1796318647,"1"]]}]}}`))},
+		{"connection refused", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			srv := httptest.NewServer(http.NotFoundHandler())
+			url := srv.URL
+			srv.Close()
+			return &Source{URL: url}, context.Background()
+		}},
+		{"timeout", evidence.ClassTimeout, func(t *testing.T) (*Source, context.Context) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+			t.Cleanup(func() { close(release); srv.Close() })
+			return &Source{URL: srv.URL, QueryTimeout: 50 * time.Millisecond}, context.Background()
+		}},
+		{"cancelled context", evidence.ClassTimeout, func(t *testing.T) (*Source, context.Context) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return &Source{URL: serve(t, 200, capture(t, "range-healthy.json")).URL}, ctx
+		}},
+		{"redirect to another host", evidence.ClassBadResponse, func(t *testing.T) (*Source, context.Context) {
+			other := serve(t, 200, capture(t, "range-healthy.json"))
+			srv := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusFound))
+			t.Cleanup(srv.Close)
+			return &Source{URL: srv.URL}, context.Background()
+		}},
+	}
+}
+
+func TestConstructedFailures(t *testing.T) {
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	for _, f := range failures() {
+		t.Run(f.name, func(t *testing.T) {
+			s, ctx := f.source(t)
+			start := time.Now()
+			ev := s.Collect(ctx, query("last"), target, w)
+			if ev.State != evidence.StateError || ev.ErrorClass != f.class {
+				t.Errorf("got state %v class %q, want error/%s", ev.State, ev.ErrorClass, f.class)
+			}
+			if time.Since(start) > 3*time.Second {
+				t.Errorf("took %v", time.Since(start))
+			}
+		})
+	}
+}
+
+func TestNoErrorTextStored(t *testing.T) {
+	classes := map[string]bool{
+		evidence.ClassUnreachable: true, evidence.ClassTimeout: true, evidence.ClassBadQuery: true,
+		evidence.ClassMultipleSeries: true, evidence.ClassBadResponse: true, evidence.ClassNotANumber: true,
+		evidence.ClassSourceDisabled: true, evidence.ClassForbidden: true,
+	}
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	all := failures()
+	all = append(all,
+		failure{"bad query", evidence.ClassBadQuery, func(t *testing.T) (*Source, context.Context) {
+			return &Source{URL: serve(t, 400, capture(t, "range-badquery.json")).URL}, context.Background()
+		}},
+		failure{"multiple", evidence.ClassMultipleSeries, func(t *testing.T) (*Source, context.Context) {
+			return &Source{URL: serve(t, 200, capture(t, "range-multi.json")).URL}, context.Background()
+		}},
+		failure{"unreadable token", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			return &Source{URL: "http://127.0.0.1:1", TokenFile: filepath.Join(t.TempDir(), "none")}, context.Background()
+		}},
+	)
+	for _, f := range all {
+		t.Run(f.name, func(t *testing.T) {
+			s, ctx := f.source(t)
+			ev := s.Collect(ctx, query("last"), target, w)
+			if ev.State != evidence.StateError {
+				t.Fatalf("state = %v", ev.State)
+			}
+			if ev.Detail != "" || !classes[ev.ErrorClass] || ev.ErrorClass != f.class {
+				t.Errorf("Detail %q ErrorClass %q (want %s)", ev.Detail, ev.ErrorClass, f.class)
+			}
+		})
+	}
+}
+
+func TestStep(t *testing.T) {
+	now := time.Unix(1796318647, 0)
+	for _, tc := range []struct{ window, want time.Duration }{
+		{15*time.Minute + 30*time.Second, 15 * time.Second},
+		{time.Hour, 60 * time.Second},
+		{10 * time.Second, 15 * time.Second},
+	} {
+		if got := Step(evidence.Window{Start: now.Add(-tc.window), End: now}); got != tc.want {
+			t.Errorf("Step(%v) = %v, want %v", tc.window, got, tc.want)
+		}
+	}
+}
