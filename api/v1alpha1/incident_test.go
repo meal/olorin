@@ -165,6 +165,23 @@ func TestResolvedNeverReturnsToFiring(t *testing.T) {
 	requireInvalid(t, c.Update(ctx, inc))
 }
 
+func TestResolvedCanStillBeUpdated(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	inc := newIncident(ns, "inc-resolved-update")
+	inc.Spec.State = v1alpha1.StateResolved
+	mustNoError(t, c.Create(ctx, inc))
+
+	inc.Spec.LastReceivedAt = metav1.NewTime(inc.Spec.LastReceivedAt.Add(time.Minute))
+	mustNoError(t, c.Update(ctx, inc))
+
+	var got v1alpha1.Incident
+	mustNoError(t, c.Get(ctx, client.ObjectKeyFromObject(inc), &got))
+	requireTimeEqual(t, "lastReceivedAt", &inc.Spec.LastReceivedAt, &got.Spec.LastReceivedAt)
+}
+
 func TestStateMustBeKnown(t *testing.T) {
 	_, _, c := testenv.Start(t)
 	ctx := context.Background()
