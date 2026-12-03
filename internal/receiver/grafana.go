@@ -50,9 +50,17 @@ func decodePayload(raw []byte) (*payload, error) {
 	if len(alerts) == 0 || alerts[0] != '[' {
 		return nil, errNotPayload
 	}
+	// Each field is decoded from its exact key: decoding the whole body into
+	// the struct would match keys without regard to case, letting a second
+	// key such as "Alerts" replace the alerts.
 	var p payload
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(alerts, &p.Alerts); err != nil {
 		return nil, err
+	}
+	if t, ok := top["truncatedAlerts"]; ok {
+		if err := json.Unmarshal(t, &p.TruncatedAlerts); err != nil {
+			return nil, err
+		}
 	}
 	return &p, nil
 }

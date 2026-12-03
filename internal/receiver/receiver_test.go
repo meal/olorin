@@ -1350,3 +1350,29 @@ func TestStateLabelIsRepaired(t *testing.T) {
 		})
 	}
 }
+
+// encoding/json matches field names without regard to case, so a second key
+// such as "Alerts" must not replace the alerts the body carries.
+func TestConstructedAlertsKeyIsExact(t *testing.T) {
+	for name, extra := range map[string]string{
+		"Alerts null":  `"Alerts":null`,
+		"ALERTS empty": `"ALERTS":[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, 10)
+			a, err := json.Marshal(constructedAlert(t, "fp-valid"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.mustPost([]byte(`{"alerts":[` + string(a) + `],` + extra + `}`))
+
+			items := h.incidents()
+			if len(items) != 1 || items[0].Spec.Fingerprint != "fp-valid" {
+				t.Fatalf("incidents = %+v, want only fp-valid", items)
+			}
+			if got := testutil.ToFloat64(h.metrics.received); got != 1 {
+				t.Errorf("received counter = %v, want 1", got)
+			}
+		})
+	}
+}
