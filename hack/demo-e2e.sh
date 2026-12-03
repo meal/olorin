@@ -220,7 +220,12 @@ brief() {
   sed "s/^/  | /" "$WORK/brief.out"
 }
 
-brief_has() { grep -qF -- "$1" "$WORK/brief.out" || fail "the brief lacks '$1': $(cat "$WORK/brief.out")"; }
+# proposes_target FILE: the brief's next step is a proposed change whose
+# target is the demo worker.
+proposes_target() {
+  grep '^Next step: Proposed change: ' "$1" | grep -qF " $DEMO_NAMESPACE/demo-worker "
+}
+
 brief_lacks() { ! grep -qE -- "$1" "$WORK/brief.out" || fail "the brief has '$1': $(cat "$WORK/brief.out")"; }
 
 # ---------------------------------------------------------------------------
@@ -320,8 +325,10 @@ ok "outcome Complete, all eight evidence records available"
   fail "scenario A: timelineState is '$(investigation .timelineState)', want Complete"
 ok "timelineState is Complete"
 brief
-brief_has 'Proposed change'
-brief_has "$DEMO_NAMESPACE/demo-worker"
+# The target must be on the proposal itself: the evidence links name the
+# Deployment in every brief.
+proposes_target "$WORK/brief.out" ||
+  fail "the brief's Next step line does not propose a change to $DEMO_NAMESPACE/demo-worker: $(cat "$WORK/brief.out")"
 brief_lacks '^Notice:'
 ok "the brief proposes the change to $DEMO_NAMESPACE/demo-worker and prints no notice"
 DUR_A=$((SECONDS - T))
