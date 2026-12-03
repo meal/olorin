@@ -24,8 +24,10 @@ generate:
 envtest-assets:
 	@$(SETUP_ENVTEST) use $(ENVTEST_K8S) -p path
 
-# Runs every test, including those that need a real API server.
+# Runs every test, including those that need a real API server. The chart
+# tests need helm; without it they would skip, so stop here instead.
 test-envtest:
+	@command -v helm >/dev/null 2>&1 || { echo "test-envtest: helm is not on PATH; the chart tests need it. Install Helm and run again." >&2; exit 1; }
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S) -p path)" go test -count=1 ./...
 
 # Builds the operator image. Needs Docker.

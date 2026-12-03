@@ -19,6 +19,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 export KUBECONFIG="$WORK/kubeconfig"
 PF_PID=""
+CLUSTER_CREATED=""
 PF_LOG="$WORK/port-forward.log"
 PORT=""
 
@@ -36,7 +37,12 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM
   stop_pf
-  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null 2>&1 || true
+  if [ -n "$CLUSTER_CREATED" ] &&
+    ! kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >"$WORK/kind-delete.log" 2>&1; then
+    echo "WARNING: could not delete kind cluster '$CLUSTER'; delete it with:" >&2
+    echo "  go run sigs.k8s.io/kind@${KIND_VERSION} delete cluster --name $CLUSTER" >&2
+    cat "$WORK/kind-delete.log" >&2 || true
+  fi
   rm -rf "$WORK"
   exit "$status"
 }
@@ -74,12 +80,20 @@ wait_for() {
   done
 }
 
+# incident_phases prints the sorted phases, comma-separated; it fails when
+# kubectl fails, so an unreachable cluster never reads as "no incidents".
 incident_phases() {
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
-    -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | sort | paste -sd, -
+  local out
+  out="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
+    -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}')" || return 1
+  printf '%s' "$out" | sort | paste -sd, -
 }
 
-phases_are() { [ "$(incident_phases)" = "$1" ]; }
+phases_are() {
+  local got
+  got="$(incident_phases)" || return 1
+  [ "$got" = "$1" ]
+}
 
 start_pf() {
   stop_pf
@@ -131,6 +145,7 @@ if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG"
 fi
 
+CLUSTER_CREATED=1
 kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 120s
 kind load docker-image "$IMAGE_REPO:$IMAGE_TAG" --name "$CLUSTER"
 
@@ -173,7 +188,7 @@ start_pf
 # 2. Authentication, then the first firing delivery.
 expect_post firing.json wrong-token 401
 ok "wrong token answers 401"
-phases_are "" || fail "an incident exists after a rejected delivery"
+phases_are "" || fail "an incident exists after a rejected delivery, or kubectl failed"
 expect_post firing.json "$TOKEN" 200
 ok "right token answers 200"
 wait_for "one Firing incident" 60 phases_are Firing ||
