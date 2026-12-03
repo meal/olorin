@@ -1,11 +1,15 @@
 package demo
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -243,4 +247,134 @@ func TestClientsSurviveLateBackend(t *testing.T) {
 			metric(t, late, "demo_pool_connections_free") == 20
 	})
 	r.stop() // before the server closes, which waits for blocked requests
+}
+
+const shortLease = 600 * time.Millisecond
+
+func TestReportingRenewsWhileStillAcquiring(t *testing.T) {
+	// Another job holds 18 of 20, so reporting (wants 5) gets only 2 and must
+	// keep waiting for more across several lease times without its 2 lapsing.
+	b := NewBackend(Options{PoolSize: 20, LeaseTTL: shortLease})
+	srv := httptest.NewServer(b.Handler())
+	t.Cleanup(srv.Close)
+	other := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunReporting(ctx, ReportingOptions{Backend: srv.URL, Connections: 18, ID: "other", LeaseTTL: shortLease})
+	})
+	eventually(t, "the other job holds 18", func() bool {
+		return metric(t, srv, "demo_pool_connections_free") == 2
+	})
+	mine := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunReporting(ctx, ReportingOptions{Backend: srv.URL, Connections: 5, ID: "r", LeaseTTL: shortLease})
+	})
+	eventually(t, "reporting holds the 2 that are free", func() bool {
+		return metric(t, srv, "demo_pool_connections_free") == 0
+	})
+	begin := time.Now()
+	for time.Since(begin) < 3*shortLease {
+		// "other" is also client "reporting", so count by free instead:
+		if f := metric(t, srv, "demo_pool_connections_free"); f != 0 {
+			t.Fatalf("free = %v while the pool is contended, want 0 (a lease lapsed)", f)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	other.stop() // 18 connections come back
+	eventually(t, "reporting reaches exactly 5", func() bool {
+		return metric(t, srv, "demo_pool_connections_free") == 15
+	})
+	time.Sleep(2 * shortLease)
+	want(t, srv, "demo_pool_connections_free", 15) // never more than asked
+	mine.stop()
+	want(t, srv, "demo_pool_connections_free", 20)
+}
+
+func TestReportingTopsUpLostConnections(t *testing.T) {
+	clock := newFakeClock()
+	b := NewBackend(Options{PoolSize: 20, LeaseTTL: shortLease, Now: clock.Now})
+	srv := httptest.NewServer(b.Handler())
+	t.Cleanup(srv.Close)
+	r := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunReporting(ctx, ReportingOptions{Backend: srv.URL, Connections: 5, ID: "r", LeaseTTL: shortLease})
+	})
+	free := func() float64 { return metric(t, srv, "demo_pool_connections_free") }
+	eventually(t, "5 held", func() bool { return free() == 15 })
+
+	// some leases vanish: two are released behind its back
+	mustStatus(t, post(t, srv, "/pool/release?holder=r"), http.StatusNoContent, "release")
+	mustStatus(t, post(t, srv, "/pool/release?holder=r"), http.StatusNoContent, "release")
+	eventually(t, "topped up to 5 again", func() bool { return free() == 15 })
+
+	// all leases lapse (the backend's clock jumps): renew answers 404
+	clock.Advance(time.Hour)
+	eventually(t, "re-acquired after every lease lapsed", func() bool {
+		return metric(t, srv, `demo_pool_connections_in_use{client="reporting"}`) == 5
+	})
+	time.Sleep(2 * shortLease)
+	want(t, srv, "demo_pool_connections_free", 15)
+	r.stop()
+	want(t, srv, "demo_pool_connections_free", 20)
+}
+
+func TestWorkerRetriesWhenBackendAnswers503(t *testing.T) {
+	// A backend in shutdown answers 503 to blocked calls; the worker must
+	// pause and retry, not spin.
+	base, stop := context.WithCancel(context.Background())
+	stop()
+	var requests atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		NewBackend(Options{}).Handler().ServeHTTP(w, r)
+	}))
+	srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+	srv.Start()
+	t.Cleanup(srv.Close)
+	r := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunWorker(ctx, WorkerOptions{Backend: srv.URL, ID: "w1"})
+	})
+	time.Sleep(2500 * time.Millisecond)
+	r.stop()
+	if n := requests.Load(); n < 2 || n > 4 {
+		t.Fatalf("%d requests in 2.5 s, want 2 to 4 (a pause of a second between attempts)", n)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestProducerLogsFailuresSparingly(t *testing.T) {
+	var logs lockedBuffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "broken", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := RunProducer(ctx, ProducerOptions{Backend: srv.URL, Rate: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() < 20 {
+		t.Fatalf("only %d attempts; the test needs many failures", attempts.Load())
+	}
+	if n := strings.Count(logs.String(), "enqueue failed"); n != 1 {
+		t.Fatalf("%d failure lines for %d failures, want 1:\n%s", n, attempts.Load(), logs.String())
+	}
 }

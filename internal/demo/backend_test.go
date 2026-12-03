@@ -3,6 +3,7 @@ package demo
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -610,4 +611,66 @@ func TestReleaseNeverRaisesFreeAbovePoolSize(t *testing.T) {
 	}
 	mustStatus(t, post(t, srv, "/pool/release?holder=nobody"), http.StatusNoContent, "release of nothing")
 	want(t, srv, "demo_pool_connections_free", 2)
+}
+
+func TestRenewReportsHeldConnections(t *testing.T) {
+	_, srv, _ := start(t, Options{})
+	renew := func(holder string) (int, string) {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/pool/renew?holder="+holder, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("X-Demo-Connections")
+	}
+	for range 3 {
+		mustStatus(t, acquire(t, srv, "reporting", "h", "0s"), http.StatusOK, "acquire")
+	}
+	if code, n := renew("h"); code != http.StatusNoContent || n != "3" {
+		t.Fatalf("renew with 3 held: %d, X-Demo-Connections %q; want 204, 3", code, n)
+	}
+	mustStatus(t, post(t, srv, "/pool/release?holder=h"), http.StatusNoContent, "release")
+	if code, n := renew("h"); code != http.StatusNoContent || n != "2" {
+		t.Fatalf("renew with 2 held: %d, X-Demo-Connections %q; want 204, 2", code, n)
+	}
+	if code, n := renew("nobody"); code != http.StatusNotFound || n != "" {
+		t.Fatalf("renew of an unknown holder: %d, X-Demo-Connections %q; want 404 and no header", code, n)
+	}
+}
+
+func TestEndedRequestContextIsNotAGrant(t *testing.T) {
+	// During shutdown the server's request contexts end while handlers are
+	// blocked; the answer must not look like a grant or a message.
+	for _, path := range []string{
+		"/pool/acquire?client=worker&holder=w1&wait=30s", // pool is full
+		"/dequeue?worker=w1&wait=30s",                    // queue is empty
+	} {
+		t.Run(path, func(t *testing.T) {
+			base, stop := context.WithCancel(context.Background())
+			defer stop()
+			b := NewBackend(Options{PoolSize: 1})
+			srv := httptest.NewUnstartedServer(b.Handler())
+			srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+			srv.Start()
+			t.Cleanup(srv.Close)
+			mustStatus(t, acquire(t, srv, "worker", "w0", "0s"), http.StatusOK, "acquire")
+
+			// register w1, so that its blocked acquire is observable
+			code, _ := dequeue(t, srv, "w1", "")
+			mustStatus(t, code, http.StatusNoContent, "register worker")
+
+			got := make(chan int, 1)
+			go func() { got <- post(t, srv, path) }()
+			eventually(t, "the request to block", func() bool { return inflight(b, "w1") == 1 })
+			stop()
+			select {
+			case code := <-got:
+				mustStatus(t, code, http.StatusServiceUnavailable, path)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the request did not return after the base context ended")
+			}
+			want(t, srv, "demo_pool_connections_free", 0)
+		})
+	}
 }

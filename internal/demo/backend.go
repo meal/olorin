@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -286,6 +287,9 @@ func (b *Backend) handleDequeue(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		if !more {
 			if r.Context().Err() != nil {
+				// the client left or the server is shutting down; nothing
+				// was granted or delivered
+				http.Error(w, "request cancelled", http.StatusServiceUnavailable)
 				return
 			}
 			last = true // look once more at the deadline before giving up
@@ -369,6 +373,9 @@ func (b *Backend) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		if !more {
 			if r.Context().Err() != nil {
+				// the client left or the server is shutting down; nothing
+				// was granted or delivered
+				http.Error(w, "request cancelled", http.StatusServiceUnavailable)
 				return
 			}
 			last = true // look once more at the deadline before giving up
@@ -386,17 +393,19 @@ func (b *Backend) handleRenew(w http.ResponseWriter, r *http.Request) {
 	now := b.opts.Now()
 	b.expireLocked(now)
 	b.touchLocked(holder, now)
-	found := false
+	held := 0
 	for i := range b.pool {
 		if b.pool[i].holder == holder {
 			b.pool[i].expires = now.Add(b.opts.LeaseTTL)
-			found = true
+			held++
 		}
 	}
-	if !found {
+	if held == 0 {
 		http.Error(w, "unknown holder", http.StatusNotFound)
 		return
 	}
+	// how many leases the holder has now, so it can notice lapsed ones
+	w.Header().Set("X-Demo-Connections", strconv.Itoa(held))
 	w.WriteHeader(http.StatusNoContent)
 }
 
