@@ -30,6 +30,29 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	valid := filepath.Join("..", "..", "internal", "config", "testdata", "valid.yaml")
+	// Two playbooks for the same alert and service.
+	ambiguous := knowledgeCopy(t, func(dir string) {
+		b, err := os.ReadFile(filepath.Join(dir, "playbooks", "test.worker-capacity.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		twin := strings.Replace(string(b), "id: test.worker-capacity", "id: test.worker-capacity-twin", 1)
+		if err := os.WriteFile(filepath.Join(dir, "playbooks", "twin.yaml"), []byte(twin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// A playbook whose action target is no configured target of its service.
+	elsewhere := knowledgeCopy(t, func(dir string) {
+		path := filepath.Join(dir, "playbooks", "test.worker-capacity.yaml")
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb := strings.Replace(string(b), "target: staging-demo/demo-worker", "target: production/demo-worker", 1)
+		if err := os.WriteFile(path, []byte(pb), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
 	tests := []struct {
 		name string
 		args []string
@@ -44,6 +67,9 @@ func TestRun(t *testing.T) {
 		{"bad config names the field", []string{"controller", "--config", filepath.Join("..", "..", "internal", "config", "testdata", "bad-retention.yaml")}, 1, "retention"},
 		{"missing namespace", []string{"controller", "--config", valid}, 1, "namespace unknown"},
 		{"invalid knowledge names the file", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", badKnowledge}, 1, badQueries},
+		{"ambiguous playbooks", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", ambiguous}, 1, `matches both playbook "test.worker-capacity" and "test.worker-capacity-twin"`},
+		{"playbook that can never apply", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", elsewhere}, 1, "production/demo-worker"},
+		{"applicable knowledge passes the check", []string{"controller", "--config", valid, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
 		{"usage lists the knowledge flag", nil, 2, "--knowledge <dir>"},
 		{"usage lists the brief command", nil, 2, "olorin brief <incident>"},
 	}
@@ -51,6 +77,9 @@ func TestRun(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("POD_NAMESPACE", "")
 			t.Setenv("OLORIN_KNOWLEDGE", "")
+			// Should a case get as far as loading a client configuration, it
+			// finds none instead of the user's ~/.kube/config.
+			t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "no-kubeconfig"))
 			var out bytes.Buffer
 			if code := run(tt.args, io.Discard, &out); code != tt.code {
 				t.Errorf("exit code = %d, want %d; output: %s", code, tt.code, out.String())
@@ -63,6 +92,27 @@ func TestRun(t *testing.T) {
 }
 
 const knowledgeDir = "../../internal/investigate/testdata/knowledge"
+
+// knowledgeCopy copies the test knowledge into a fresh directory, applies
+// change to it and returns the directory.
+func knowledgeCopy(t *testing.T, change func(dir string)) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "playbooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"queries.yaml", filepath.Join("playbooks", "test.worker-capacity.yaml")} {
+		b, err := os.ReadFile(filepath.Join(knowledgeDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(dir)
+	return dir
+}
 
 // kubeconfig writes a kubeconfig file for cfg.
 func kubeconfig(t *testing.T, cfg *rest.Config) string {

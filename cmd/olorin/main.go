@@ -188,8 +188,9 @@ func clientConfig(kubeconfig string) (*rest.Config, error) {
 		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
 }
 
-// runController loads the configuration and the knowledge, then runs the
-// manager described by opts until a signal stops it.
+// runController loads the configuration and the knowledge, checks that the
+// knowledge can apply to the configuration, then runs the manager described
+// by opts until a signal stops it.
 func runController(configPath, knowledgeDir string, opts operator.Options) error {
 	if configPath == "" {
 		return errors.New("--config is required")
@@ -199,8 +200,13 @@ func runController(configPath, knowledgeDir string, opts operator.Options) error
 		return err
 	}
 	opts.Config = cfg
+	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
 	if knowledgeDir != "" {
 		if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {
+			return err
+		}
+		// Refused here, before any cluster is contacted.
+		if err := investigate.CheckApplicable(opts.Knowledge, cfg, ctrl.Log.WithName("knowledge")); err != nil {
 			return err
 		}
 	}
@@ -208,7 +214,6 @@ func runController(configPath, knowledgeDir string, opts operator.Options) error
 		return errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
 	}
 
-	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
 	restCfg, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("load Kubernetes client configuration: %w", err)

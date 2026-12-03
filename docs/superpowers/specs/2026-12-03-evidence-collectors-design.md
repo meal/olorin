@@ -247,6 +247,16 @@ never delay lifecycle status.
   several playbooks match, none is applied (the outcome is `NoProcedure`, the
   event is logged and counted with reason `ambiguous`), so which procedure
   applies never depends on file order.
+- What knowledge and configuration alone decide is checked at start-up,
+  before any cluster is contacted: the operator refuses to start when two
+  playbooks are ambiguous (decided by the runtime matcher itself, run for
+  every playbook's own match keys) or when a playbook's action target is the
+  configured target of none of the services named like its `match.service`
+  (it could never apply). A target that matches one source's service but not
+  another source's service of the same name is logged and allowed; incidents
+  from the other source get `NoProcedure` (`target_mismatch`) at run time. A
+  playbook whose service no source configures is allowed. The runtime checks
+  and their metric stay.
 - A playbook whose action target is not the configured
   `<namespace>/<deployment>` of the incident's service does not apply: the
   outcome is `NoProcedure`, and the mismatch is logged and counted. Evidence

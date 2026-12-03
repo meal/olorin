@@ -218,10 +218,25 @@ fine), and no printed knowledge text (also IDs, units, the action's `id`,
 error names the file and the field.
 
 A playbook applies when its `match` (`alert` and `service`) fits the incident.
-If several playbooks match, none is applied (outcome `NoProcedure`) and the
-event is counted. A playbook whose action target is not the configured
-`<namespace>/<deployment>` of the incident's service is not applied either:
-evidence is never collected from one workload to justify a change to another.
+A playbook whose action target is not the configured
+`<namespace>/<deployment>` of the incident's service is not applied (outcome
+`NoProcedure`, counted as `target_mismatch`): evidence is never collected from
+one workload to justify a change to another.
+
+What knowledge and configuration alone decide is checked at start-up, and the
+operator refuses to start, naming the playbook file, when:
+
+- two playbooks match the same alert and service (none of them would ever
+  apply), or
+- a playbook's action target is the configured target of none of the services
+  named like its `match.service`, in any source (it could never apply).
+
+When two sources configure the same service name with different targets (for
+example staging and production), the playbook applies only to incidents from
+the source whose target it names; start-up logs one line for each other
+source, and those incidents get `NoProcedure` at run time. A playbook whose
+service no source configures is allowed. Start-up logs how many playbooks were
+loaded.
 
 ### What the operator reads, and where
 
