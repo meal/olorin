@@ -257,7 +257,10 @@ loaded.
   that allow exactly `get` on `apps/deployments` and `list` on `events`, and
   nothing else. There is no ClusterRole.
 - **Timeline**: the newest 10 events about the Deployment, or about the
-  ReplicaSets and Pods named `<deployment>-...`, inside the window. Type,
+  ReplicaSets and Pods named `<deployment>-...`, inside the window. An event
+  is dated at the latest time it carries (`eventTime`, `lastTimestamp`,
+  `series.lastObservedTime`, `firstTimestamp`), so a recurring event shows
+  when it last happened. Type,
   reason, object and message are stored cleaned (control characters become
   spaces, invalid UTF-8 is removed) and cut (message 256 bytes). Event text is
   untrusted; the brief prints it under a heading that says it is not verified

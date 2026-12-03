@@ -209,7 +209,9 @@ query's `maxAge`, default two minutes. Replay output must not change.
   most 10 pages (2,000 events; when more remain the events found so far are
   used and the cut is counted, not stored), keeps
   those about the Deployment or about ReplicaSets and Pods named
-  `<deployment>-…` that fall inside the window, newest 10. Type, reason,
+  `<deployment>-…` that fall inside the window, newest 10. An event's time is
+  the latest of `eventTime`, `lastTimestamp`, `series.lastObservedTime` and
+  `firstTimestamp`, so a recurring event is dated at its latest occurrence. Type, reason,
   object and message are stored; control characters in the message become
   spaces and it is cut to 256 bytes. Event text is untrusted and is rendered under the existing "not verified against
   evidence" heading. A failed event list leaves the timeline empty and is

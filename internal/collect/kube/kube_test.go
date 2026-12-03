@@ -243,6 +243,7 @@ func TestTimelineFilter(t *testing.T) {
 	dep.LastTimestamp = metav1.NewTime(at(-1))
 	rs := event(ns, "rs", "ReplicaSet", "demo-worker-abc")
 	rs.FirstTimestamp = metav1.NewTime(at(-10))
+	rs.LastTimestamp = metav1.NewTime(at(-7)) // a recurring event is dated at its latest occurrence
 	pod := event(ns, "pod", "Pod", "demo-worker-abc-xyz")
 	pod.EventTime = metav1.NewMicroTime(at(-5))
 	pod.Series = nil
@@ -279,8 +280,36 @@ func TestTimelineFilter(t *testing.T) {
 	if !slices.Equal(names, want) {
 		t.Fatalf("got %q\nwant %q", names, want)
 	}
-	if !got[0].Time.Equal(at(-10)) || !got[1].Time.Equal(at(-5)) || !got[2].Time.Equal(at(-1)) {
+	if !got[0].Time.Equal(at(-7)) || !got[1].Time.Equal(at(-5)) || !got[2].Time.Equal(at(-1)) {
 		t.Fatalf("times %v", []time.Time{got[0].Time, got[1].Time, got[2].Time})
+	}
+}
+
+// TestEventTimeIsTheLatest: an event is dated at the latest of its times, so
+// a recurring one shows when it last happened.
+func TestEventTimeIsTheLatest(t *testing.T) {
+	at := func(min int) time.Time { return t0.Add(time.Duration(min) * time.Minute) }
+	tests := []struct {
+		name string
+		e    corev1.Event
+		want time.Time
+	}{
+		{"only firstTimestamp", corev1.Event{FirstTimestamp: metav1.NewTime(at(-9))}, at(-9)},
+		{"lastTimestamp after firstTimestamp", corev1.Event{FirstTimestamp: metav1.NewTime(at(-9)), LastTimestamp: metav1.NewTime(at(-2))}, at(-2)},
+		{"eventTime after an old lastTimestamp", corev1.Event{EventTime: metav1.NewMicroTime(at(-5)), LastTimestamp: metav1.NewTime(at(-100))}, at(-5)},
+		{"series.lastObservedTime after eventTime", corev1.Event{
+			EventTime: metav1.NewMicroTime(at(-30)),
+			Series:    &corev1.EventSeries{Count: 4, LastObservedTime: metav1.NewMicroTime(at(-3))},
+		}, at(-3)},
+		{"lastTimestamp after eventTime", corev1.Event{EventTime: metav1.NewMicroTime(at(-30)), LastTimestamp: metav1.NewTime(at(-4))}, at(-4)},
+		{"none set", corev1.Event{}, time.Time{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := eventTime(&tt.e); !got.Equal(tt.want) {
+				t.Errorf("eventTime = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

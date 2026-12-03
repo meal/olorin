@@ -127,8 +127,8 @@ type Event struct {
 }
 
 // Timeline returns at most 10 events about the target Deployment, or about
-// ReplicaSets and Pods named "<deployment>-…", whose time lies in w (bounds
-// included), oldest first. Text fields have every non-printable rune replaced
+// ReplicaSets and Pods named "<deployment>-…", whose time (the latest it
+// carries) lies in w (bounds included), oldest first. Text fields have every non-printable rune replaced
 // by a space and invalid UTF-8 removed, and are cut to a byte cap (type 32,
 // reason 128, object 320, message 256) on a rune boundary.
 //
@@ -197,15 +197,20 @@ func about(o corev1.ObjectReference, deployment string) bool {
 	return false
 }
 
-// eventTime is eventTime, else lastTimestamp, else firstTimestamp; zero if none is set.
+// eventTime is the latest of eventTime, lastTimestamp, series.lastObservedTime
+// and firstTimestamp, so a recurring event is dated at its latest occurrence;
+// zero if none is set.
 func eventTime(e *corev1.Event) time.Time {
-	switch {
-	case !e.EventTime.IsZero():
-		return e.EventTime.Time
-	case !e.LastTimestamp.IsZero():
-		return e.LastTimestamp.Time
+	latest := e.EventTime.Time
+	for _, t := range []time.Time{e.LastTimestamp.Time, e.FirstTimestamp.Time} {
+		if t.After(latest) {
+			latest = t
+		}
 	}
-	return e.FirstTimestamp.Time
+	if e.Series != nil && e.Series.LastObservedTime.After(latest) {
+		latest = e.Series.LastObservedTime.Time
+	}
+	return latest
 }
 
 // Printable removes invalid UTF-8 and replaces every non-printable rune
