@@ -533,10 +533,19 @@ messages being taken, and every playbook condition met: connection-wait p95
 at most 50 ms, at least 5 free connections, busy ratio at least 0.9; for B: a
 p95 above 100 ms, twice the playbook's threshold), never for a fixed time, and
 fails naming the query, its expression and its last value when that does not
-happen in time. It then checks the stored
-investigation and `olorin brief`, and prints each brief. It asserts on
-outcomes, decisions, evidence states and brief lines, never on a measured
-value.
+happen in time. It then checks the stored investigation and `olorin brief`,
+and prints each brief. It asserts on outcomes, decisions, evidence states and
+brief lines, never on a measured value.
+
+What is simulated:
+
+- The "database" is a connection pool inside `demo-backend`; no database runs.
+- No Grafana and no alert rule run. The script builds and posts the webhook
+  that Grafana would send in a real installation.
+- The Prometheus manifest (no authentication, an `emptyDir`, one hour of
+  retention, one static target) is for the demo only, not a recommendation.
+- A brief taken a few minutes after the start shows average rates below the
+  configured ones, because its fifteen-minute window includes the start-up.
 
 ```sh
 make demo-e2e                  # builds both images, then runs all three scenarios
