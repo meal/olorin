@@ -320,4 +320,18 @@ func TestAdviceUnadvisableLoggedOnce(t *testing.T) {
 	if got := d.model.requests(); len(got) != 0 {
 		t.Errorf("model requests = %v, want none", got)
 	}
+
+	// Once the Incident is gone its record is forgotten.
+	inc := d.get(key)
+	if err := d.c.Delete(context.Background(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	d.r.mu.Lock()
+	defer d.r.mu.Unlock()
+	if n := len(d.r.unusable); n != 0 {
+		t.Errorf("unassessable incidents remembered after deletion = %d, want 0", n)
+	}
 }
