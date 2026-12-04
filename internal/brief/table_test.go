@@ -209,6 +209,12 @@ func TestFreeOfNumbers(t *testing.T) {
 		{"Wait is 10ms.", false},
 		{"Roman Ⅻ workers.", false},
 		{"Uses HTTP/2 to connect.", false}, // the standalone token 2 is a number
+		{"The p95_wait is high.", true},
+		{"The wait_p95 is high.", true},
+		{"About 1_000 messages wait.", false},
+		{"Only 3_workers are ready.", false},
+		{"A wait of 10_ is long.", false},
+		{"A wait of _5 is long.", false},
 	} {
 		if got := FreeOfNumbers(tc.text); got != tc.free {
 			t.Errorf("FreeOfNumbers(%q) = %v, want %v", tc.text, got, tc.free)

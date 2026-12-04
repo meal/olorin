@@ -27,12 +27,32 @@ func Numbers(text string) []string { return number.FindAllString(text, -1) }
 // "E9") makes a name and does not match.
 var gluedNumber = regexp.MustCompile(`(^|[^A-Za-z0-9_])[0-9]+[A-Za-z]`)
 
+// wordToken matches a run of ASCII label characters; underscoreDigits a
+// digit run joined to an underscore within one.
+var (
+	wordToken        = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	underscoreDigits = regexp.MustCompile(`[0-9]_|_[0-9]`)
+)
+
+// underscoreNumber reports whether a token of text that does not start with a
+// letter joins digits with an underscore: "1_000", "3_workers", "10_". A
+// token starting with a letter is a name ("p95_wait", "wait_p95").
+func underscoreNumber(text string) bool {
+	for _, tok := range wordToken.FindAllString(text, -1) {
+		if c := tok[0]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && underscoreDigits.MatchString(tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // FreeOfNumbers reports whether model-written text states no number at all:
-// Numbers finds none, no digit is glued to a following letter, and no rune
-// outside ASCII is a number (fullwidth or Arabic-Indic digits, "½", "Ⅻ").
-// Row labels the text may name are removed before calling it (StripLabels).
+// Numbers finds none, no digit is glued to a following letter or, outside a
+// name, to an underscore, and no rune outside ASCII is a number (fullwidth or
+// Arabic-Indic digits, "½", "Ⅻ"). Row labels the text may name are removed
+// before calling it (StripLabels).
 func FreeOfNumbers(text string) bool {
-	if len(Numbers(text)) > 0 || gluedNumber.MatchString(text) {
+	if len(Numbers(text)) > 0 || gluedNumber.MatchString(text) || underscoreNumber(text) {
 		return false
 	}
 	return !strings.ContainsFunc(text, func(r rune) bool { return r > unicode.MaxASCII && unicode.IsNumber(r) })
