@@ -18,8 +18,9 @@
 # With ADVISOR_URL and ADVISOR_MODEL set (and optionally
 # ADVISOR_REASONING_READS and ADVISOR_REASONING_HYPOTHESES) the Advisor uses
 # that OpenAI-compatible server instead; it must be reachable from inside the
-# kind node. Then only states and cited records are asserted, never the
-# model's text or the number of its hypotheses, and scenario D is skipped.
+# kind node. Then only states, cited records and that a Complete assessment
+# holds a hypothesis are asserted, never the model's text or the number of
+# its hypotheses, and scenario D is skipped.
 #
 # The cluster is deleted on exit, also on failure and on Ctrl-C; with
 # KEEP_CLUSTER=1 it is kept and the commands to use and delete it are printed.
@@ -330,6 +331,14 @@ recorded() {
   ok "the stored hypotheses are the recorded answer $1"
 }
 
+# hypothesized: a Complete assessment holds at least one hypothesis. The
+# recorded answers are compared whole; this is what a live model is held to.
+hypothesized() {
+  [ "$(inv '[.advice.hypotheses[]?] | length')" -ge 1 ] ||
+    fail "scenario $SCEN: a Complete assessment without hypotheses: $(advice_summary)"
+  ok "the assessment holds at least one hypothesis"
+}
+
 # assessment_shown: the brief has the assessment's header and every stored
 # hypothesis.
 assessment_shown() {
@@ -440,6 +449,8 @@ kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
 ok "the operator, the demo workload and Prometheus are running ($((SECONDS - RUN_START))s)"
 if [ -n "$LIVE" ]; then
   echo "the Advisor uses the model $ADV_MODEL at the address in ADVISOR_URL"
+elif [ "$BREAK" = advice ]; then
+  echo "DEMO_E2E_BREAK=advice: demo-advisor has no recordings; A must fail on the assessment"
 else
   ok "the Advisor uses demo-advisor's recorded answers"
 fi
@@ -495,6 +506,7 @@ advice_state Complete
 [ "$(inv '[.advice.reads[]? | select(.requestedBy == "playbook")] | length')" = 0 ] ||
   fail "scenario A: an action decision has no playbook read, have: $(advice_summary)"
 ok "advice Complete, no playbook read"
+hypothesized
 cited_available
 recorded a-scale
 [ "$(inv '.decision | "\(.kind) \(.actionID)"')" = "action demo.scale-worker" ] ||
@@ -533,12 +545,15 @@ brief_lacks 'Proposed change'
 ok "the brief's next step reads the pool's connections by client; no change proposed"
 advice_state Complete
 playbook_read
-inv '.advice.reads[0].rows[]?.label' | grep -qx reporting ||
+# Captured first: under pipefail an early exit of grep -q could fail jq.
+labels="$(inv '.advice.reads[0].rows[]?.label')"
+grep -qx reporting <<<"$labels" ||
   fail "scenario B: $E_POOL has no row labelled reporting: $(inv '.advice.reads[0].rows | tojson')"
 ok "advice Complete; the first read is the playbook's $E_POOL database.pool_connections_by_client, available, with a row labelled reporting"
 [ "$(jq -r --arg id "$E_POOL" '[.advice.hypotheses[]? | select(any(.evidence[]; . == $id))] | length' "$WORK/investigation.json")" -ge 1 ] ||
   fail "scenario B: no hypothesis cites $E_POOL: $(inv '.advice.hypotheses | tojson')"
 ok "a hypothesis cites $E_POOL"
+hypothesized
 cited_available
 recorded b-pool
 [ "$(inv '.decision | "\(.kind) \(.queryID) \(.failedCondition)"')" = \

@@ -1,6 +1,6 @@
 # Advisor: a model that chooses reads and explains (Stage 3) — design
 
-Status: awaiting user approval.
+Status: implemented.
 
 ## Intent
 
@@ -148,7 +148,11 @@ fragment) and redirects are never followed. The Advisor needs knowledge; an
 A third controller, `advice`, handles an Incident when all hold: an Advisor is
 configured; `status.investigation` exists; its outcome is `Complete`,
 `Partial` or `NoProcedure` (so a target is known); `status.investigation.advice`
-is absent; the incident is still `Firing`.
+is absent; the incident is still `Firing`. The target of its reads is taken
+from configuration, as for the investigation; a stored target that does not
+match the configured one, or a stored window that is missing, inverted,
+longer than an hour or ends in the future, is refused: nothing is read and
+the model is not asked.
 
 It runs once per episode. Whatever happens, it writes
 `status.investigation.advice` with a state. It patches only that field.
@@ -271,8 +275,11 @@ command re-checks references and the no-number rule. Unlike a bad decision,
 a bad assessment does not suppress the brief: the rule-based brief prints,
 with `Model assessment: withheld (the stored record failed its checks).`
 For `NoProcedure` the brief now lists the records the model asked for and
-the assessment under the existing "no procedure" text. A catalogue or playbook revision mismatch withholds nothing extra: the
-assessment cites stored records, not current knowledge.
+the assessment under the existing "no procedure" text. A catalogue or
+playbook revision mismatch alone withholds nothing extra: the assessment
+cites stored records, not current knowledge. But a stored advice read whose
+query is no longer in the loaded catalogue withholds the assessment and its
+reads.
 
 ### Adapter
 

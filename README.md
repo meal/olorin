@@ -409,8 +409,11 @@ after the rule-based investigation is stored:
   no playbook matched); the operator runs them with its own sources.
 - The model then writes one to three hypotheses, each citing the available
   records it rests on. The operator checks every answer: only IDs it offered,
-  only available records cited, printable text of at most 300 characters,
-  and no number in the text. A hypothesis that fails is dropped.
+  only available records cited, each at most once and at most 16 of them,
+  printable text of at most 300 characters, and no standalone number in the
+  text once the row labels of the tables it cites are removed (so a
+  hypothesis may name a row `worker-2`, but not say `3 workers` or `1_000`).
+  A hypothesis that fails is dropped.
 
 The result is stored in `status.investigation.advice` (state `Complete`,
 `Rejected`, `NoEvidence` or `Failed` with an error class) and `olorin brief`
@@ -640,9 +643,10 @@ make demo-e2e                  # builds both images, runs all four scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 
-Once the images are built, a run takes about two and a half to three minutes
-on a laptop, most of it waiting for scenario A's symptom; the first run also
-downloads the kind node image and Prometheus.
+Once the images are built, a run of all four scenarios, D included, takes
+about two and a half to three minutes on a laptop, most of it waiting for
+scenario A's symptom; the first run also downloads the kind node image and
+Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
 then scales Prometheus and `demo-advisor` back to one replica and
@@ -668,9 +672,13 @@ ADVISOR_URL=http://model.internal:11434/v1 ADVISOR_MODEL=qwen-27b \
 
 The address must be reachable from inside the kind node: an IP address the
 node can route to, not a name only your host resolves (`localhost` is the
-node itself). The two reasoning variables are optional. Then only states and
-cited records are asserted, never the model's text or the number of its
-hypotheses, and scenario D, which stops `demo-advisor`, is skipped.
+node itself). Docker Desktop on macOS may not reach other machines on the
+local network from the node; a forwarder on the host is then needed. The
+live path passes no bearer token, so the server must accept requests
+without one. The two reasoning variables are optional. Then only states,
+cited records and that a `Complete` assessment holds a hypothesis are
+asserted, never the model's text or the number of its hypotheses, and
+scenario D, which stops `demo-advisor`, is skipped.
 
 After a change to the prompts the recordings no longer match
 (`TestRecordings` fails by design). Re-capture them from any
