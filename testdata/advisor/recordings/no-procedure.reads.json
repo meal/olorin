@@ -1,0 +1,83 @@
+{
+  "scenario": "no-procedure",
+  "step": "reads",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer investigate a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nChoose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.\nPrefer reads from a source that has answered: a read from a source whose records are all \"not measured\" will fail the same way.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: QueueConsumerLagHigh on demo-worker (staging).\nDecision: none\nEvidence:\n(nothing has been measured)\nCatalogue of further reads:\nqueue.oldest_message_age: Oldest message age\nqueue.oldest_message_age_window_start: Oldest message age at the start of the window\nqueue.enqueue_rate: Average enqueue rate\nqueue.dequeue_rate: Average dequeue rate\nworker.ready_replicas: Ready worker replicas\nworker.busy_ratio: Share of workers busy\ndatabase.connection_wait_p95: Database connection wait p95\ndatabase.connection_headroom: Free database connections\ndatabase.pool_connections_by_client: Database pool connections by client\ndatabase.pool_connections_in_use: Database connections in use\nworker.busy_workers: Workers busy\nChoose at most 4.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "reads",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "reads": {
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "queue.oldest_message_age",
+                  "queue.oldest_message_age_window_start",
+                  "queue.enqueue_rate",
+                  "queue.dequeue_rate",
+                  "worker.ready_replicas",
+                  "worker.busy_ratio",
+                  "database.connection_wait_p95",
+                  "database.connection_headroom",
+                  "database.pool_connections_by_client",
+                  "database.pool_connections_in_use",
+                  "worker.busy_workers"
+                ]
+              }
+            }
+          },
+          "required": [
+            "reads"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "low"
+  },
+  "response": {
+    "id": "chatcmpl-456",
+    "object": "chat.completion",
+    "created": 1796409579,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"reads\":[\"worker.ready_replicas\",\"queue.enqueue_rate\",\"queue.dequeue_rate\",\"database.connection_wait_p95\"]}",
+          "reasoning": "Let me analyze this incident:\n\n**Alert:** QueueConsumerLagHigh on demo-worker (staging)\n\nThis means the queue consumer (worker) is falling behind - messages are accumulating in the queue faster than they're being processed.\n\n**Possible causes for high consumer lag:**\n1. **Increased load** - More messages arriving than workers can handle (enqueue rate up)\n2. **Workers not available** - Fewer ready replicas than expected (scaled down, crashed, etc.)\n3. **Workers slow** - Workers are taking longer to process (database issues, resource contention)\n4. **Workers stuck** - Workers are busy but not making progress (deadlocks, waiting on DB connections)\n\n**What would best distinguish these causes?**\n\nLet me think about what reads would be most discriminating:\n\n1. **worker.ready_replicas** - If replicas are down, that's a clear cause. This is a very high-signal read. If replicas are fine, we can rule out scaling issues.\n\n2. **queue.enqueue_rate** - If enqueue rate spiked, that explains the lag (more work than capacity). This distinguishes \"more work\" from \"less capacity.\"\n\n3. **queue.dequeue_rate** - If dequeue rate dropped while enqueue stayed the same, workers are processing slower. This helps distinguish \"workers slow\" from \"more work.\"\n\n4. **database.connection_wait_p95** - If workers are slow due to DB contention, this would show high wait times. This distinguishes \"DB is the bottleneck\" from other causes.\n\n5. **worker.busy_ratio** - If workers are all busy, they're at capacity. If they're not busy but lag is high, something else is wrong (e.g., workers are stuck waiting).\n\n6. **worker.busy_workers** - Similar to busy_ratio but absolute number.\n\n7. **database.connection_headroom** - If DB connections are exhausted, workers can't process.\n\n8. **database.pool_connections_by_client** - Which client is using connections.\n\n9. **queue.oldest_message_age** - This is essentially the lag metric itself, already implied by the alert.\n\n10. **queue.oldest_message_age_window_start** - How the lag has been trending.\n\n**My top 4 choices:**\n\n1. **worker.ready_replicas** - First rule out: are workers even available? This is the most fundamental check. If replicas dropped, that's the cause.\n\n2. **queue.enqueue_rate** - If enqueue rate spiked, that explains the lag. This is the \"demand side\" of the equation.\n\n3. **queue.dequeue_rate** - The \"supply side.\" If dequeue dropped, workers are processing slower. Combined with enqueue_rate, this tells us if it's a demand problem or a capacity/speed problem.\n\n4. **database.connection_wait_p95** - If dequeue rate is low and workers are available, the next question is WHY they're slow. DB connection wait is a common bottleneck for workers. This would explain slow processing.\n\nActually, let me reconsider. worker.busy_ratio might be more useful than database.connection_wait_p95 as the 4th choice. If workers are all busy (ratio ~1.0), they're at capacity - the issue is throughput. If workers are NOT busy but lag is high, they might be stuck (waiting on something). \n\nBut actually, if I have ready_replicas and dequeue_rate, I can infer a lot. If ready_replicas is fine and dequeue_rate is low, workers are slow. Then database.connection_wait_p95 tells me if DB is the cause.\n\nLet me go with:\n1. worker.ready_replicas - Are workers available?\n2. queue.enqueue_rate - Did demand spike?\n3. queue.dequeue_rate - Is processing throughput down?\n4. database.connection_wait_p95 - If processing is slow, is DB the bottleneck?\n\nThis gives a clear decision tree:\n- If ready_replicas low → scaling issue\n- If enqueue_rate high → demand spike\n- If dequeue_rate low → processing issue → check DB wait\n- If DB wait high → DB bottleneck"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 346,
+      "prompt_tokens_details": {
+        "cached_tokens": 342
+      },
+      "completion_tokens": 890,
+      "total_tokens": 1236
+    }
+  }
+}

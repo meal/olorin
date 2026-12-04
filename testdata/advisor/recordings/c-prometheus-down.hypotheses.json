@@ -1,0 +1,92 @@
+{
+  "scenario": "c-prometheus-down",
+  "step": "hypotheses",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer understand a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nGive one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.\nUse only what the evidence shows. Do not build a hypothesis on a record that was not measured.\nWrite in words only. The text of a hypothesis must not contain any digit or number, not even one copied from the evidence: a hypothesis with a digit in it is discarded. Say \"most\", \"few\", \"all\" or \"none\" instead, and point to the evidence by listing its IDs in the evidence list, not in the text.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query queue.oldest_message_age\nEvidence:\nE1 Oldest message age: not measured (unreachable)\nE2 Oldest message age at the start of the window: not measured (not_attempted)\nE3 Average enqueue rate: not measured (not_attempted)\nE4 Average dequeue rate: not measured (not_attempted)\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: not measured (not_attempted)\nE7 Database connection wait p95: not measured (not_attempted)\nE8 Free database connections: not measured (not_attempted)\nE9 Workers busy: not measured (not_attempted)\nE10 Database connections in use: not measured (not_attempted)\nPlaybook hypothesis: Not enough evidence to choose between hypotheses.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "hypotheses",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "hypotheses": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "E5"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "text",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "hypotheses"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "medium"
+  },
+  "response": {
+    "id": "chatcmpl-811",
+    "object": "chat.completion",
+    "created": 1796409556,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\n  \"hypotheses\": [\n    {\n      \"evidence\": [\"E5\"],\n      \"text\": \"The small number of ready worker replicas may be insufficient to keep pace with incoming messages, causing the oldest message age to grow beyond the alert threshold.\"\n    }\n  ]\n}",
+          "reasoning": "Let me analyze this incident carefully.\n\nAlert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query queue.oldest_message_age\n\nEvidence:\n- E1: Oldest message age: not measured (unreachable)\n- E2: Oldest message age at start of window: not measured (not_attempted)\n- E3: Average enqueue rate: not measured (not_attempted)\n- E4: Average dequeue rate: not measured (not_attempted)\n- E5: Ready worker replicas: 2 replicas\n- E6: Share of workers busy: not measured (not_attempted)\n- E7: Database connection wait p95: not measured (not_attempted)\n- E8: Free database connections: not measured (not_attempted)\n- E9: Workers busy: not measured (not_attempted)\n- E10: Database connections in use: not measured (not_attempted)\n\nSo the only measured evidence is E5: Ready worker replicas: 2 replicas.\n\nEverything else is \"not measured\" - either unreachable or not_attempted. The instructions say: \"A record marked 'not measured' means the monitoring source could not be read; it says nothing about the system being monitored.\"\n\nSo I can only build hypotheses based on E5.\n\nThe alert is OldestMessageAgeHigh, meaning messages are sitting in the queue longer than expected. The decision was to query the oldest message age, but it was unreachable (E1).\n\nWhat can I say from E5 alone? There are 2 ready worker replicas. That's the only concrete data point.\n\nPossible hypotheses:\n1. The two ready worker replicas may be insufficient to keep up with the message volume, causing messages to age. But wait - I don't have enqueue/dequeue rates (E3, E4 not measured), so I can't confirm this. However, having only 2 replicas is a concrete fact. But I need to be careful - I can't say \"insufficient\" without knowing the demand. I can say the small number of replicas could be a contributing factor.\n\nActually, let me reconsider. The instructions say \"Use only what the evidence shows. Do not build a hypothesis on a record that was not measured.\" So I can only reference E5.\n\nHypothesis 1: The two ready worker replicas (E5) may be too few to process the queue at the required rate, leading to message age growth. But I don't have evidence of the rate... I can still hypothesize that a small replica count is a potential bottleneck.\n\nHypothesis 2: The monitoring system itself may be having issues, since the primary measurement (oldest message age) was unreachable (E1). But wait - E1 is \"not measured (unreachable)\" - this means the monitoring source could not be read. The instructions say this \"says nothing about the system being monitored.\" So I shouldn't build a hypothesis on E1 being unreachable as evidence about the system. But I could note that the alert fired but the verification measurement was unreachable, suggesting a possible monitoring/infrastructure issue. Hmm, but the instruction says \"it says nothing about the system being monitored.\" So I should not use E1 as evidence for a hypothesis about the system.\n\nActually, re-reading: \"A record marked 'not measured' means the monitoring source could not be read; it says nothing about the system being monitored.\" This means I cannot use E1, E2, E3, E4, E6, E7, E8, E9, E10 as evidence for any hypothesis. They simply don't tell me anything.\n\nSo my only evidence is E5: 2 ready worker replicas.\n\nGiven that, I can really only form one hypothesis:\n- The two ready worker replicas may be insufficient to drain the queue, contributing to the high oldest message age.\n\nCan I form a second? Without any other measured data, it's hard. I could say the alert may be a false positive or the monitoring pipeline had an issue, but E1 being unreachable \"says nothing about the system being monitored\" - so I can't use that.\n\nI think one hypothesis is appropriate here, given the extremely limited evidence. The playbook itself says \"Not enough evidence to choose between hypotheses.\"\n\nLet me write one hypothesis:\n- The two ready worker replicas may be too few to keep pace with incoming messages, causing the oldest message age to grow.\n\nWait, I need to check: no digits in the hypothesis text. \"two\" is a word, not a digit. That's fine. Let me make sure I don't use any numbers.\n\nLet me finalize:\n\nHypothesis 1: The small number of ready worker replicas may be insufficient to process the queue at the required throughput, causing messages to age beyond the alert threshold.\n\nEvidence: E5\n\nThat's really all I can say with confidence. One hypothesis is fine per the instructions."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 408,
+      "prompt_tokens_details": {
+        "cached_tokens": 404
+      },
+      "completion_tokens": 1105,
+      "total_tokens": 1513
+    }
+  }
+}

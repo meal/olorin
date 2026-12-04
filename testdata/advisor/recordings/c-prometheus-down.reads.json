@@ -1,0 +1,75 @@
+{
+  "scenario": "c-prometheus-down",
+  "step": "reads",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer investigate a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nChoose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.\nPrefer reads from a source that has answered: a read from a source whose records are all \"not measured\" will fail the same way.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query queue.oldest_message_age\nEvidence:\nE1 Oldest message age: not measured (unreachable)\nE2 Oldest message age at the start of the window: not measured (not_attempted)\nE3 Average enqueue rate: not measured (not_attempted)\nE4 Average dequeue rate: not measured (not_attempted)\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: not measured (not_attempted)\nE7 Database connection wait p95: not measured (not_attempted)\nE8 Free database connections: not measured (not_attempted)\nCatalogue of further reads:\ndatabase.pool_connections_by_client: Database pool connections by client\ndatabase.pool_connections_in_use: Database connections in use\nworker.busy_workers: Workers busy\nChoose at most 2.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "reads",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "reads": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "database.pool_connections_by_client",
+                  "database.pool_connections_in_use",
+                  "worker.busy_workers"
+                ]
+              }
+            }
+          },
+          "required": [
+            "reads"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "low"
+  },
+  "response": {
+    "id": "chatcmpl-968",
+    "object": "chat.completion",
+    "created": 1796409528,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"reads\":[\"worker.busy_workers\",\"database.pool_connections_in_use\"]}",
+          "reasoning": "Let me analyze this incident:\n\n**Alert:** OldestMessageAgeHigh on demo-worker (staging) - this means messages are sitting in the queue longer than expected.\n\n**Evidence so far:**\n- E1: Oldest message age - not measured (unreachable) - the monitoring source is unreachable\n- E2: Oldest message age at start of window - not measured (not_attempted)\n- E3: Average enqueue rate - not measured (not_attempted)\n- E4: Average dequeue rate - not measured (not_attempted)\n- E5: Ready worker replicas: 2 replicas - this is the only successful measurement\n- E6: Share of workers busy - not measured (not_attempted)\n- E7: Database connection wait p95 - not measured (not_attempted)\n- E8: Free database connections - not measured (not_attempted)\n\n**Key observations:**\n- The primary monitoring source (queue metrics) is unreachable (E1 says \"unreachable\")\n- We know there are 2 ready worker replicas (E5)\n- We don't know if workers are busy, if DB is a bottleneck, or if enqueue/dequeue rates are imbalanced\n\n**Possible causes for OldestMessageAgeHigh:**\n1. Workers are overwhelmed (too many messages, not enough workers) - would show high busy workers\n2. Database is a bottleneck (workers are waiting on DB) - would show high DB connection wait or low free connections\n3. Workers are down or not processing - but we have 2 ready replicas, so they're up\n4. Enqueue rate spiked (more messages coming in than can be processed)\n\n**Catalogue options:**\n- `database.pool_connections_by_client`: Database pool connections by client\n- `database.pool_connections_in_use`: Database connections in use\n- `worker.busy_workers`: Workers busy\n\n**Reasoning:**\n- The queue monitoring source is unreachable, so we can't get enqueue/dequeue rates or oldest message age directly.\n- We know workers are ready (2 replicas). The question is: are they actually processing?\n- `worker.busy_workers` would tell us if workers are actively processing or stuck. If all 2 are busy, it could mean they're overwhelmed or stuck on something (like DB). If 0 are busy, something else is wrong.\n- `database.pool_connections_in_use` would tell us if the DB is a bottleneck. If connections are maxed out, workers might be waiting on DB.\n- `database.pool_connections_by_client` is more granular but less directly useful for distinguishing the top-level cause.\n\nThe most useful reads to distinguish causes:\n1. `worker.busy_workers` - tells us if workers are actively working or stuck. This is the most direct next step: if workers are busy, the issue is throughput (either too many messages or slow processing). If workers are NOT busy, the issue is something else (messages not being picked up, etc.)\n2. `database.pool_connections_in_use` - if workers are busy, the next question is whether they're blocked on DB. This helps distinguish \"overwhelmed by volume\" from \"blocked on database.\"\n\nI'll go with `worker.busy_workers` first (most discriminating) and `database.pool_connections_in_use` second (helps narrow down if workers are busy)."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 375,
+      "prompt_tokens_details": {
+        "cached_tokens": 371
+      },
+      "completion_tokens": 721,
+      "total_tokens": 1096
+    }
+  }
+}
