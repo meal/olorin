@@ -47,6 +47,7 @@ spec:
     metadata:
       labels: {app: prometheus}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

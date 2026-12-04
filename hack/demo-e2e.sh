@@ -24,6 +24,7 @@ NAMESPACE=olorin-system
 DEMO_NAMESPACE=staging-demo
 MONITORING_NAMESPACE=demo-monitoring
 SERVICE=demo-worker
+DEPLOYMENT=demo-worker
 RELEASE=olorin
 SOURCE=grafana-demo
 TOKEN=demo-token-$RANDOM$RANDOM
@@ -55,7 +56,6 @@ case "$BREAK" in
 *) echo "$NAME: DEMO_E2E_BREAK must be empty or 'action', got '$BREAK'" >&2; exit 2 ;;
 esac
 
-diagnostics() {
 # on_keep runs when KEEP_CLUSTER=1 leaves the cluster: it brings the workload
 # back to its default (Prometheus up, reporting off; scenario C ends with the
 # opposite) and prints how to look at the Incidents and their briefs. Best
@@ -72,6 +72,7 @@ on_keep() {
   printf '  KUBECONFIG=%q kubectl -n %q exec deploy/%q -- /olorin brief <incident>\n' "$KUBECONFIG" "$NAMESPACE" "$RELEASE"
 }
 
+diagnostics() {
   echo "---- diagnostics ----" >&2
   kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
   kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
@@ -94,6 +95,7 @@ expr_of() {
     cur == id && $1 == "expr:" { sub(/^[^:]*expr: /, ""); print; exit }' "$KNOWLEDGE/queries.yaml")"
   [ -n "$e" ] || return 1
   e="${e//\{\{namespace\}\}/$DEMO_NAMESPACE}"
+  e="${e//\{\{deployment\}\}/$DEPLOYMENT}"
   printf '%s' "${e//\{\{service\}\}/$SERVICE}"
 }
 
@@ -281,7 +283,7 @@ config:
       cluster: demo
       environment: staging
       serviceLabel: service
-      services: [{name: $SERVICE, namespace: $DEMO_NAMESPACE, deployment: demo-worker}]
+      services: [{name: $SERVICE, namespace: $DEMO_NAMESPACE, deployment: $DEPLOYMENT}]
       storedLabels: [alertname, service]
   evidence:
     prometheus:
@@ -298,7 +300,8 @@ for d in demo-backend demo-worker demo-producer demo-reporting; do
   kubectl -n "$DEMO_NAMESPACE" rollout status "deployment/$d" --timeout=180s ||
     fail "the $d Deployment did not roll out"
 done
-kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeout=180s ||
+# The node pulls Prometheus from quay.io, which can be slow on a cold CI runner.
+kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeout=300s ||
   fail "the prometheus Deployment did not roll out"
 kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
   fail "the operator did not roll out"

@@ -50,10 +50,10 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   `olorin brief` in the operator pod and checks what the ServiceAccount may
   read. It needs Docker, `helm`, `kubectl`, `curl` and
   `go`, and downloads kind (through `go run`), a kind node image and the
-  `registry.k8s.io/pause` image. It uses
-  its own cluster and its own temporary kubeconfig, never `~/.kube/config`,
-  and deletes the cluster when it ends, also on failure; if that delete fails
-  it prints a warning naming the cluster.
+  `registry.k8s.io/pause` image. It uses its own cluster and its own
+  temporary kubeconfig, never `~/.kube/config`, and deletes the cluster when
+  it ends, also on failure; if that delete fails it prints a warning with the
+  command that deletes it, and keeps the kubeconfig that command needs.
 - `make demo-e2e` is the acceptance run of the [demo](#demo). It needs what
   `make e2e` needs, and `jq`.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
@@ -509,11 +509,10 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
 - in `staging-demo`: `demo-backend`, an in-memory queue and a pool of 20
   connections that stands in for a database, with metrics; `demo-worker`
   (2 replicas, 200 ms per message, one pool connection per message);
-  `demo-producer` (14 messages per second: more than the two workers'
-  10, less than the 15 that three would manage, so the proposed change would
-  keep up);
-  and `demo-reporting`, off by default, which holds 19 of the 20 connections
-  when scaled to one replica;
+  `demo-producer` (14 messages per second: more than the two workers' 10,
+  less than the 15 that three would manage, so the proposed change would
+  keep up); and `demo-reporting`, off by default, which holds 19 of the 20
+  connections when scaled to one replica;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
 It installs the chart with the demo knowledge (`examples/demo/knowledge/`)
@@ -548,7 +547,7 @@ What is simulated:
   configured ones, because its fifteen-minute window includes the start-up.
 
 ```sh
-make demo-e2e                  # builds both images, then runs all three scenarios
+make demo-e2e                  # builds both images, runs all three scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 

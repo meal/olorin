@@ -33,6 +33,7 @@ spec:
     metadata:
       labels: {app: demo-backend}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -71,6 +72,7 @@ spec:
     metadata:
       labels: {app: demo-worker}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -105,6 +107,7 @@ spec:
     metadata:
       labels: {app: demo-producer}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -139,6 +142,7 @@ spec:
     metadata:
       labels: {app: demo-reporting}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

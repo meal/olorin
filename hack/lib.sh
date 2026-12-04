@@ -33,16 +33,21 @@ cleanup() {
       on_keep || true
     fi
     echo "$NAME: kept kind cluster '$CLUSTER'. Use it with:"
-    echo "  export KUBECONFIG=$KUBECONFIG"
+    printf '  export KUBECONFIG=%q\n' "$KUBECONFIG"
     echo "Delete it with:"
-    echo "  go run sigs.k8s.io/kind@${KIND_VERSION} delete cluster --name $CLUSTER --kubeconfig $KUBECONFIG && rm -rf $WORK"
+    printf '  go run sigs.k8s.io/kind@%s delete cluster --name %q --kubeconfig %q && rm -rf %q\n' \
+      "$KIND_VERSION" "$CLUSTER" "$KUBECONFIG" "$WORK"
     exit "$status"
   fi
   if [ -n "$CLUSTER_CREATED" ] &&
     ! kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >"$WORK/kind-delete.log" 2>&1; then
+    # $WORK is kept: the command below needs its kubeconfig (without one,
+    # kind would edit the default kubeconfig).
     echo "WARNING: could not delete kind cluster '$CLUSTER'; delete it with:" >&2
-    echo "  go run sigs.k8s.io/kind@${KIND_VERSION} delete cluster --name $CLUSTER" >&2
+    printf '  go run sigs.k8s.io/kind@%s delete cluster --name %q --kubeconfig %q && rm -rf %q\n' \
+      "$KIND_VERSION" "$CLUSTER" "$KUBECONFIG" "$WORK" >&2
     cat "$WORK/kind-delete.log" >&2 || true
+    exit "$status"
   fi
   rm -rf "$WORK"
   exit "$status"
