@@ -27,7 +27,7 @@
       "queryID": "queue.enqueue_rate",
       "description": "Average enqueue rate",
       "state": "available",
-      "value": 12,
+      "value": 14,
       "unit": "msg/s"
     },
     {
@@ -35,7 +35,7 @@
       "queryID": "queue.dequeue_rate",
       "description": "Average dequeue rate",
       "state": "available",
-      "value": 3,
+      "value": 5,
       "unit": "msg/s"
     },
     {
@@ -51,7 +51,7 @@
       "queryID": "worker.busy_ratio",
       "description": "Share of workers busy",
       "state": "available",
-      "value": 0.5,
+      "value": 1,
       "unit": "ratio"
     },
     {
@@ -108,7 +108,7 @@
     },
     "worker.busy_workers": {
       "state": "available",
-      "value": 1,
+      "value": 2,
       "unit": "workers"
     }
   }

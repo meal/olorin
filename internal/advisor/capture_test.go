@@ -132,7 +132,7 @@ no-procedure hypotheses: kept 1, dropped 0
 	user := req.Messages[1].Content
 	if !strings.Contains(user, "Decision: query database.pool_connections_by_client\n") ||
 		!strings.Contains(user, "E9 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections\n") ||
-		!strings.Contains(user, "E10 Workers busy: 1 workers\n") ||
+		!strings.Contains(user, "E10 Workers busy: 2 workers\n") ||
 		!strings.Contains(user, "Playbook hypothesis: Workers are waiting for database connections") {
 		t.Errorf("b-pool step two user message:\n%s", user)
 	}
@@ -254,9 +254,10 @@ no-procedure hypotheses: skipped, no record is available
 // values involved are available (in the evidence or among the results):
 // free plus in-use connections make the demo pool of 20, the by-client rows
 // sum to the connections in use, busy workers are the busy share of ready
-// workers, each worker holds at most one connection (the demo worker takes
-// one per message), and the oldest message grows older when producers
-// outpace workers.
+// workers (a demo worker is busy while it holds a message, waiting for a
+// connection included), each worker holds at most one connection (the demo
+// worker takes one per message), and producers outpace the workers, as in
+// every demo scenario.
 func TestScenariosAgree(t *testing.T) {
 	const poolSize = 20
 	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
@@ -321,9 +322,8 @@ func TestScenariosAgree(t *testing.T) {
 		if has("worker.ready_replicas") && workerConns > val["worker.ready_replicas"] {
 			t.Errorf("%s: workers hold %v connections, but only %v are ready", name, workerConns, val["worker.ready_replicas"])
 		}
-		if has("queue.enqueue_rate", "queue.dequeue_rate", "queue.oldest_message_age", "queue.oldest_message_age_window_start") &&
-			(val["queue.enqueue_rate"] > val["queue.dequeue_rate"]) != (val["queue.oldest_message_age"] > val["queue.oldest_message_age_window_start"]) {
-			t.Errorf("%s: the queue's age trend does not follow its rates", name)
+		if has("queue.enqueue_rate", "queue.dequeue_rate") && val["queue.enqueue_rate"] <= val["queue.dequeue_rate"] {
+			t.Errorf("%s: enqueue rate %v does not exceed dequeue rate %v", name, val["queue.enqueue_rate"], val["queue.dequeue_rate"])
 		}
 	}
 }

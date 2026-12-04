@@ -57,22 +57,22 @@
   "results": {
     "queue.oldest_message_age": {
       "state": "available",
-      "value": 300,
+      "value": 240,
       "unit": "s"
     },
     "queue.oldest_message_age_window_start": {
       "state": "available",
-      "value": 30,
+      "value": 20,
       "unit": "s"
     },
     "queue.enqueue_rate": {
       "state": "available",
-      "value": 15,
+      "value": 14,
       "unit": "msg/s"
     },
     "queue.dequeue_rate": {
       "state": "available",
-      "value": 9,
+      "value": 10,
       "unit": "msg/s"
     },
     "worker.ready_replicas": {
@@ -87,7 +87,7 @@
     },
     "database.connection_wait_p95": {
       "state": "available",
-      "value": 15,
+      "value": 12,
       "unit": "ms"
     },
     "database.connection_headroom": {

@@ -27,7 +27,7 @@
       "queryID": "queue.enqueue_rate",
       "description": "Average enqueue rate",
       "state": "available",
-      "value": 12,
+      "value": 14,
       "unit": "msg/s"
     },
     {
@@ -35,7 +35,7 @@
       "queryID": "queue.dequeue_rate",
       "description": "Average dequeue rate",
       "state": "available",
-      "value": 8,
+      "value": 10,
       "unit": "msg/s"
     },
     {
