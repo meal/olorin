@@ -1,4 +1,4 @@
-.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e
+.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e demo-video
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
@@ -59,3 +59,11 @@ e2e: image
 # KEEP_CLUSTER=1.
 demo-e2e: image demo-image
 	hack/demo-e2e.sh
+
+# Records docs/demo.gif, the terminal recording in the README: runs the demo
+# as `make demo-e2e` does and, once it has passed, records real commands
+# against its cluster with vhs (hack/demo-video.tape). Needs what demo-e2e
+# needs, and vhs. The cluster is deleted on exit.
+demo-video: image demo-image
+	hack/demo-video.sh --check
+	DEMO_E2E_THEN=$(CURDIR)/hack/demo-video.sh hack/demo-e2e.sh

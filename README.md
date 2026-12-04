@@ -5,6 +5,12 @@ alert, the on-call engineer gets one brief with the service impact, the
 measurements behind it, the right procedure and a single next step. Every
 number in a brief points to the evidence it came from.
 
+![Terminal recording of the demo: one alert, four episodes, the next step of two of them, the facts of a brief with their evidence records, and the model assessment](docs/demo.gif)
+
+The recording shows real commands against the [demo](#demo) in a kind cluster;
+`make demo-video` records it again (it needs what `make demo-e2e` needs, and
+[vhs](https://github.com/charmbracelet/vhs)).
+
 ## Status
 
 **Stage 2: live investigation.** Olorin runs in a cluster as an
