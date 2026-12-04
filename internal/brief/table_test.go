@@ -1,6 +1,7 @@
 package brief
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,17 +69,51 @@ func TestBuildNeverUsesATableAsImpact(t *testing.T) {
 	}
 }
 
+func tableOf(labels ...string) []evidence.Evidence {
+	e := evidence.Evidence{State: evidence.StateAvailable}
+	for _, l := range labels {
+		e.Rows = append(e.Rows, evidence.Row{Label: l, Value: 1})
+	}
+	return []evidence.Evidence{e}
+}
+
 func TestStripLabels(t *testing.T) {
-	ev := []evidence.Evidence{
-		{State: evidence.StateAvailable, Rows: []evidence.Row{{Label: "worker", Value: 1}, {Label: "worker-2", Value: 2}}},
-		{State: evidence.StateAvailable, Value: 7}, // not a table: contributes no labels
+	for _, tc := range []struct {
+		name, text string
+		labels     []string
+		want       string // the text after stripping, spaces collapsed
+		numbers    []string
+	}{
+		{"label at start and end", "worker-2 and worker-2", []string{"worker-2"}, "and", nil},
+		{"sentence end", "held by worker-2.", []string{"worker-2"}, "held by .", nil},
+		{"followed by a comma", "worker-2, api", []string{"worker-2", "api"}, ",", nil},
+		{"longer label wins", "worker-2 worker", []string{"worker", "worker-2"}, "", nil},
+		{"partial match is not stripped", "worker-22 is busy", []string{"worker-2"}, "worker-22 is busy", []string{"22"}},
+		{"digit label inside a number", "11 connections", []string{"1"}, "11 connections", []string{"11"}},
+		{"digit label inside a decimal", "5.5 connections", []string{"5"}, "5.5 connections", []string{"5.5"}},
+		{"digit label before a decimal point and digit", "5.5", []string{"5"}, "5.5", []string{"5.5"}},
+		{"digit label as a token", "client 5 holds 7", []string{"5"}, "client holds 7", []string{"7"}},
+		{"preceded by a label character", "x-worker-2", []string{"worker-2"}, "x-worker-2", []string{"2"}},
+		{"preceded by a dot", "v1.worker-2", []string{"worker-2"}, "v1.worker-2", []string{"2"}},
+		{"followed by a slash", "worker-2/x", []string{"worker-2"}, "worker-2/x", []string{"2"}},
+		{"followed by a colon", "worker-2:x", []string{"worker-2"}, "worker-2:x", []string{"2"}},
+		{"followed by an underscore", "worker-2_x", []string{"worker-2"}, "worker-2_x", nil},
+		{"dot then a letter", "worker-2.x", []string{"worker-2"}, "worker-2.x", []string{"2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StripLabels(tc.text, tableOf(tc.labels...))
+			if f := strings.Join(strings.Fields(got), " "); f != tc.want {
+				t.Errorf("StripLabels(%q) = %q, want %q", tc.text, f, tc.want)
+			}
+			if nums := Numbers(got); !slices.Equal(nums, tc.numbers) {
+				t.Errorf("Numbers after stripping = %v, want %v", nums, tc.numbers)
+			}
+		})
 	}
-	got := StripLabels("worker-2 and worker-22 and worker", ev)
-	if want := "  and  2 and  "; strings.Join(strings.Fields(got), " ") != strings.Join(strings.Fields(want), " ") {
-		t.Errorf("StripLabels = %q, want the labels removed, longest first (%q)", got, want)
-	}
-	if nums := Numbers(StripLabels("worker-2 holds 31", ev)); len(nums) != 1 || nums[0] != "31" {
-		t.Errorf("numbers after stripping = %v, want [31]", nums)
+	// A record that is not a table contributes no labels.
+	plain := []evidence.Evidence{{State: evidence.StateAvailable, Value: 7}}
+	if got := StripLabels("worker-2", plain); got != "worker-2" {
+		t.Errorf("StripLabels with a scalar record = %q, want the text unchanged", got)
 	}
 	if got := StripLabels("worker-2", nil); got != "worker-2" {
 		t.Errorf("StripLabels without records = %q, want the text unchanged", got)
@@ -126,5 +161,26 @@ func TestValidateTableFact(t *testing.T) {
 	b.Evidence[0].Rows[0].Label = "bad\nlabel"
 	if err := Validate(b); err == nil || !strings.Contains(err.Error(), "control character") {
 		t.Errorf("a row label with a newline: %v, want a control-character error", err)
+	}
+}
+
+func TestValidateRefusesBadRowLabels(t *testing.T) {
+	// Constructed: a stored or collected row label outside the label set.
+	for _, label := range []string{"a b", "a,b", "a=b", "a(b)", "", strings.Repeat("a", 64), "é", "a;b"} {
+		e := tableEvidence(false)
+		e.Rows[0].Label = label
+		b := tableBrief(t, e)
+		if err := Validate(b); err == nil || !strings.Contains(err.Error(), "label") {
+			t.Errorf("label %q: Validate = %v, want a label error", label, err)
+		}
+	}
+}
+
+func TestTableZeroValueIsNotCitable(t *testing.T) {
+	// The table record's own Value is zero and means nothing; only row values are citable.
+	b := tableBrief(t, tableEvidence(false))
+	b.Hypotheses = []Hypothesis{{Text: "api holds 0 connections", EvidenceRefs: []string{"E9"}}}
+	if err := Validate(b); err == nil {
+		t.Error("the number 0 was accepted as a measurement of a table record")
 	}
 }

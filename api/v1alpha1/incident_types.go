@@ -238,11 +238,12 @@ type EvidenceRecord struct {
 }
 
 // EvidenceRow is one line of a table measurement. Label is text from a
-// metric label, cleaned and at most 63 bytes; Value is formatted like
-// EvidenceRecord.Value.
+// metric label reduced to letters, digits and _ . : / -, at most 63 bytes;
+// Value is formatted like EvidenceRecord.Value.
 type EvidenceRow struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_.:/-]+$`
 	Label string `json:"label"`
 	// +kubebuilder:validation:MaxLength=32
 	Value string `json:"value"`

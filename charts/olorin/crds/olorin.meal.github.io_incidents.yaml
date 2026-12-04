@@ -280,12 +280,13 @@ spec:
                           items:
                             description: |-
                               EvidenceRow is one line of a table measurement. Label is text from a
-                              metric label, cleaned and at most 63 bytes; Value is formatted like
-                              EvidenceRecord.Value.
+                              metric label reduced to letters, digits and _ . : / -, at most 63 bytes;
+                              Value is formatted like EvidenceRecord.Value.
                             properties:
                               label:
                                 maxLength: 63
                                 minLength: 1
+                                pattern: ^[A-Za-z0-9_.:/-]+$
                                 type: string
                               value:
                                 maxLength: 32

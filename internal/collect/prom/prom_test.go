@@ -550,33 +550,64 @@ func TestTableStaleSeries(t *testing.T) {
 	}
 }
 
-// TestTableLabels uses constructed label values: a newline and a long one.
+// TestTableLabels uses constructed label values: punctuation, a newline, a
+// non-ASCII one and a long one. Labels are reduced to letters, digits and
+// _ . : / - and cut to 63 bytes.
 func TestTableLabels(t *testing.T) {
-	long := strings.Repeat("é", 40) // 80 bytes; byte 63 is inside a rune
+	long := strings.Repeat("a", 80)
 	ev := collectTable(t, seriesBody(
+		[2]string{`{"client":"reporting 19, worker"}`, "1796318647"},
 		[2]string{`{"client":"line\none"}`, "1796318647"},
 		[2]string{`{"client":"` + long + `"}`, "1796318647"},
+		[2]string{`{"client":"a=b;(c)é"}`, "1796318647"},
+		[2]string{`{"client":"ok.name:1/x-y_z"}`, "1796318647"},
 	), 1796318647)
-	if ev.State != evidence.StateAvailable || len(ev.Rows) != 2 {
+	if ev.State != evidence.StateAvailable || len(ev.Rows) != 5 {
 		t.Fatalf("got %+v", ev)
 	}
 	got := map[string]bool{}
 	for _, r := range ev.Rows {
 		got[r.Label] = true
+		if !evidence.ValidLabel(r.Label) {
+			t.Errorf("label %q is not valid", r.Label)
+		}
 	}
-	if !got["line one"] {
-		t.Errorf("labels = %v, want the newline replaced by a space", ev.Rows)
-	}
-	cut := strings.Repeat("é", 31) // 62 bytes: 63 would split a rune
-	if !got[cut] {
-		t.Errorf("labels = %v, want the long label cut to %d bytes on a rune boundary", ev.Rows, len(cut))
+	for _, want := range []string{"reporting_19__worker", "line_one", strings.Repeat("a", 63), "a_b__c__", "ok.name:1/x-y_z"} {
+		if !got[want] {
+			t.Errorf("labels = %v, lack %q", ev.Rows, want)
+		}
 	}
 
-	ev = collectTable(t, seriesBody(
-		[2]string{`{"client":"a\nb"}`, "1796318647"},
-		[2]string{`{"client":"a b"}`, "1796318647"},
-	), 1796318647)
-	if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadResponse {
-		t.Errorf("labels equal after cleaning: %+v, want bad_response", ev)
+	for name, entries := range map[string][][2]string{
+		"equal after cleaning": {{`{"client":"a\nb"}`, "1796318647"}, {`{"client":"a b"}`, "1796318647"}},
+		"only replaced":        {{`{"client":"\n"}`, "1796318647"}},
+		"only punctuation":     {{`{"client":" , "}`, "1796318647"}},
+		"empty":                {{`{"client":""}`, "1796318647"}},
+	} {
+		ev = collectTable(t, seriesBody(entries...), 1796318647)
+		if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadResponse {
+			t.Errorf("%s: %+v, want bad_response", name, ev)
+		}
+	}
+}
+
+// TestTableObservedAtOfKeptRows is constructed: twelve series; the two
+// smallest, which are cut, carry the newest samples.
+func TestTableObservedAtOfKeptRows(t *testing.T) {
+	end := int64(1796318647)
+	var entries [][2]string
+	for i := 0; i < 12; i++ {
+		at := end - 30
+		if i < 2 { // values 1 and 2: dropped
+			at = end
+		}
+		entries = append(entries, [2]string{fmt.Sprintf(`{"client":"c%02d"}`, i), strconv.FormatInt(at, 10)})
+	}
+	ev := collectTable(t, seriesBody(entries...), end)
+	if len(ev.Rows) != evidence.MaxRows || !ev.Truncated {
+		t.Fatalf("got %d rows, truncated %v", len(ev.Rows), ev.Truncated)
+	}
+	if ev.ObservedAt.Unix() != end-30 {
+		t.Errorf("ObservedAt = %d, want %d (latest among the kept rows)", ev.ObservedAt.Unix(), end-30)
 	}
 }

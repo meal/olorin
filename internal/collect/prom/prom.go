@@ -31,8 +31,6 @@ const (
 	maxBody = 1 << 20
 	// maxDetail caps the error text kept in Evidence.Detail for the log.
 	maxDetail = 512
-	// maxLabel is the longest row label, in bytes.
-	maxLabel = 63
 )
 
 // Source reads catalogue queries from one Prometheus.
@@ -122,10 +120,8 @@ func fail(class, format string, args ...any) *readError {
 }
 
 // cut bounds a detail to maxDetail bytes on a rune boundary.
-func cut(s string) string { return cutTo(s, maxDetail) }
-
-// cutTo bounds s to n bytes on a rune boundary.
-func cutTo(s string, n int) string {
+func cut(s string) string {
+	n := maxDetail
 	if len(s) <= n {
 		return s
 	}
@@ -144,15 +140,15 @@ type series struct {
 // tableRows reduces every series with the query's aggregate and turns the
 // ones that have a current value into rows, largest value first. A series
 // without the by label, or two with the same label after cleaning, is a bad
-// response. observedAt is the newest observation among the rows; truncated
+// response. observedAt is the newest observation among the rows kept; truncated
 // says more than evidence.MaxRows rows existed.
 func tableRows(q evidence.Query, all []series, end time.Time) (rows []evidence.Row, observedAt time.Time, truncated bool, f *readError) {
 	labels := make([]string, len(all))
 	seen := make(map[string]bool, len(all))
 	for i, sr := range all {
-		raw, ok := sr.metric[q.By]
-		label := cutTo(kube.Printable(raw), maxLabel)
-		if !ok || label == "" {
+		raw := sr.metric[q.By]
+		label, ok := evidence.CleanLabel(kube.Printable(raw))
+		if !ok {
 			return nil, time.Time{}, false, fail(evidence.ClassBadResponse, "series %d has no usable %q label", i+1, q.By)
 		}
 		if seen[label] {
@@ -160,27 +156,34 @@ func tableRows(q evidence.Query, all []series, end time.Time) (rows []evidence.R
 		}
 		seen[label], labels[i] = true, label
 	}
+	type entry struct {
+		row evidence.Row
+		at  time.Time
+	}
+	var kept []entry
 	for i, sr := range all {
 		state, value, at, nonFinite := evidence.Reduce(q, sr.samples, end)
 		if nonFinite {
 			return nil, time.Time{}, false, fail(evidence.ClassNotANumber, "the value of series %q is NaN or infinite", labels[i])
 		}
-		if state != evidence.StateAvailable {
-			continue
-		}
-		rows = append(rows, evidence.Row{Label: labels[i], Value: value})
-		if at.After(observedAt) {
-			observedAt = at
+		if state == evidence.StateAvailable {
+			kept = append(kept, entry{evidence.Row{Label: labels[i], Value: value}, at})
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Value != rows[j].Value {
-			return rows[i].Value > rows[j].Value
+	sort.Slice(kept, func(i, j int) bool {
+		if kept[i].row.Value != kept[j].row.Value {
+			return kept[i].row.Value > kept[j].row.Value
 		}
-		return rows[i].Label < rows[j].Label
+		return kept[i].row.Label < kept[j].row.Label
 	})
-	if len(rows) > evidence.MaxRows {
-		rows, truncated = rows[:evidence.MaxRows], true
+	if len(kept) > evidence.MaxRows {
+		kept, truncated = kept[:evidence.MaxRows], true
+	}
+	for _, k := range kept {
+		rows = append(rows, k.row)
+		if k.at.After(observedAt) {
+			observedAt = k.at
+		}
 	}
 	return rows, observedAt, truncated, nil
 }

@@ -24,9 +24,13 @@ func Numbers(text string) []string { return number.FindAllString(text, -1) }
 
 func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-// StripLabels removes every exact occurrence of a row label of the table
-// records in ev, longest label first, so that digits inside a label ("worker-2")
-// are not read as measurements. Each occurrence becomes a space.
+// StripLabels removes the row labels of the table records in ev from text,
+// longest label first, so that digits inside a label ("worker-2") are not read
+// as measurements. A label is removed only where it stands as a whole token:
+// not preceded by a label character, and not followed by a label character
+// other than "."; a "." after it ends the token only when no letter or digit
+// follows, so a sentence may end with a label but "5.5" is not the label "5"
+// followed by ".5". Each removed label becomes a space.
 func StripLabels(text string, ev []evidence.Evidence) string {
 	var labels []string
 	for _, e := range ev {
@@ -40,10 +44,44 @@ func StripLabels(text string, ev []evidence.Evidence) string {
 	sort.SliceStable(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
 	for _, l := range labels {
 		if l != "" {
-			text = strings.ReplaceAll(text, l, " ")
+			text = stripToken(text, l)
 		}
 	}
 	return text
+}
+
+func alnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// stripToken replaces each whole-token occurrence of label in text with a space.
+func stripToken(text, label string) string {
+	var out strings.Builder
+	i := 0
+	for {
+		j := strings.Index(text[i:], label)
+		if j < 0 {
+			out.WriteString(text[i:])
+			return out.String()
+		}
+		start, end := i+j, i+j+len(label)
+		whole := start == 0 || !evidence.IsLabelChar(rune(text[start-1]))
+		if whole && end < len(text) {
+			switch c := text[end]; {
+			case c == '.':
+				whole = end+1 >= len(text) || !alnum(text[end+1])
+			case alnum(c) || c == '_' || c == ':' || c == '/' || c == '-':
+				whole = false
+			}
+		}
+		out.WriteString(text[i:start])
+		if whole {
+			out.WriteByte(' ')
+		} else {
+			out.WriteString(label)
+		}
+		i = end
+	}
 }
 
 // Validate checks that the brief says nothing it cannot back: every reference
@@ -67,7 +105,9 @@ func Validate(b Brief) error {
 				return fmt.Errorf("%s rests on evidence %s, which is %s", what, ref, e.State)
 			}
 			if e.State == evidence.StateAvailable {
-				allowed[formatValue(e.Value)] = true
+				if !isTable(e) {
+					allowed[formatValue(e.Value)] = true // a table's own Value is zero and means nothing
+				}
 				for _, r := range e.Rows {
 					allowed[formatValue(r.Value)] = true
 				}
@@ -86,6 +126,17 @@ func Validate(b Brief) error {
 		for _, r := range s {
 			if unicode.IsControl(r) {
 				return fmt.Errorf("text contains a control character and could forge brief lines: %q", s)
+			}
+		}
+	}
+	for _, e := range b.Evidence {
+		if !isTable(e) {
+			continue
+		}
+		for _, r := range e.Rows {
+			if !evidence.ValidLabel(r.Label) {
+				return fmt.Errorf("evidence %s has the row label %q, which is empty, longer than %d bytes or has characters outside %s",
+					e.ID, r.Label, evidence.MaxLabel, evidence.LabelChars)
 			}
 		}
 	}

@@ -203,8 +203,9 @@ func rowsOf(r v1alpha1.EvidenceRecord) ([]evidence.Row, error) {
 		if err != nil {
 			return nil, fmt.Errorf("evidence %s row %q has value %q, which is not a finite number", r.ID, row.Label, row.Value)
 		}
-		if row.Label == "" {
-			return nil, fmt.Errorf("evidence %s has a row without a label", r.ID)
+		if !evidence.ValidLabel(row.Label) {
+			return nil, fmt.Errorf("evidence %s has a row label %q that is empty, longer than %d bytes or has characters outside %s",
+				r.ID, row.Label, evidence.MaxLabel, evidence.LabelChars)
 		}
 		rows = append(rows, evidence.Row{Label: row.Label, Value: v})
 	}

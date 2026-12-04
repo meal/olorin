@@ -61,11 +61,18 @@ func TestEvidenceOfRefusesBadTables(t *testing.T) {
 				r.Rows = append(r.Rows, v1alpha1.EvidenceRow{Label: "c" + strconv.Itoa(i), Value: "1"})
 			}
 		}),
-		"NaN row value":      mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "NaN" }),
-		"infinite row value": mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "+Inf" }),
-		"text row value":     mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "many" }),
-		"neither":            mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows = nil }),
-		"empty row label":    mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "" }),
+		"NaN row value":          mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "NaN" }),
+		"infinite row value":     mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "+Inf" }),
+		"text row value":         mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Value = "many" }),
+		"neither":                mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows, r.Truncated = nil, false }),
+		"truncated without rows": mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows = nil }),
+		"empty row label":        mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "" }),
+		"64-byte label":          mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = strings.Repeat("a", 64) }),
+		"label with a space":     mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "a b" }),
+		"label with comma":       mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "a,b" }),
+		"label with newline":     mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "a\nb" }),
+		"label with equals":      mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "a=b" }),
+		"non-ASCII label":        mutate(func(r *v1alpha1.EvidenceRecord) { r.Rows[0].Label = "é" }),
 	}
 	for name, rec := range cases {
 		t.Run(name, func(t *testing.T) {
