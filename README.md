@@ -13,9 +13,10 @@ The recording shows real commands against the [demo](#demo) in a kind cluster;
 
 ## Status
 
-**Stage 2: live investigation.** Olorin runs in a cluster as an
-operator. It receives Grafana webhooks and keeps one `Incident` object per alert
-episode, with a phase that follows the alert from firing to resolved. Given a
+**Stage 3: live investigation with an optional model assessment.** Olorin
+runs in a cluster as an operator. It receives Grafana webhooks and keeps one
+`Incident` object per alert episode, with a phase that follows the alert from
+firing to resolved. Given a
 query catalogue and playbooks (the *knowledge*), it also investigates each
 firing incident once: it reads a fixed set of measurements from Prometheus and
 from the Kubernetes API, decides the next step with the playbook, and stores
