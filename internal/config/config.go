@@ -194,11 +194,11 @@ func (f *file) validate() (*Config, error) {
 	return cfg, nil
 }
 
-func (p *Prometheus) validate() error { return checkURL("evidence.prometheus.url", p.URL) }
+func (p *Prometheus) validate() error { return CheckURL("evidence.prometheus.url", p.URL) }
 
-// checkURL accepts an http or https URL with a host and no user info, query
+// CheckURL accepts an http or https URL with a host and no user info, query
 // string or fragment. The error starts with field.
-func checkURL(field, raw string) error {
+func CheckURL(field, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("%s: %q is not a URL: %w", field, raw, err)
@@ -219,7 +219,7 @@ func checkURL(field, raw string) error {
 }
 
 func (f *advisorFile) validate() (*Advisor, error) {
-	if err := checkURL("advisor.url", f.URL); err != nil {
+	if err := CheckURL("advisor.url", f.URL); err != nil {
 		return nil, err
 	}
 	if f.Model == "" {
@@ -236,16 +236,23 @@ func (f *advisorFile) validate() (*Advisor, error) {
 		}
 		a.Budget = d
 	}
-	for _, r := range []struct{ field, value string }{
-		{"reads", f.Reasoning.Reads},
-		{"hypotheses", f.Reasoning.Hypotheses},
-	} {
-		if r.value != "" && !reasoningLevel.MatchString(r.value) {
-			return nil, fmt.Errorf("advisor.reasoning.%s: %q must be lower-case letters only, such as low or medium", r.field, r.value)
-		}
+	if err := CheckReasoning("advisor.reasoning.reads", f.Reasoning.Reads); err != nil {
+		return nil, err
+	}
+	if err := CheckReasoning("advisor.reasoning.hypotheses", f.Reasoning.Hypotheses); err != nil {
+		return nil, err
 	}
 	a.Reasoning.Reads, a.Reasoning.Hypotheses = f.Reasoning.Reads, f.Reasoning.Hypotheses
 	return a, nil
+}
+
+// CheckReasoning accepts "" (not sent) or a reasoning_effort level made of
+// lower-case letters, such as low or medium. The error starts with field.
+func CheckReasoning(field, v string) error {
+	if v != "" && !reasoningLevel.MatchString(v) {
+		return fmt.Errorf("%s: %q must be lower-case letters only, such as low or medium", field, v)
+	}
+	return nil
 }
 
 func (s *Source) validate(i int) error {

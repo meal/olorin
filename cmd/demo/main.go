@@ -15,11 +15,11 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
 	"syscall"
 	"time"
 
 	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/demo"
 )
 
@@ -63,9 +63,6 @@ flags of advisor-capture:
   --scenarios <dir>      directory of scenario files
   --out <dir>            directory to write <scenario>.<step>.json into
 `
-
-// reasoningLevel matches a reasoning_effort value such as low or medium.
-var reasoningLevel = regexp.MustCompile(`^[a-z]+$`)
 
 const shutdownTimeout = 5 * time.Second
 
@@ -175,22 +172,22 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 // runCapture checks the advisor-capture flags and runs the capture. The
 // server's address is never printed.
 func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, stderr io.Writer) int {
-	if u, err := url.Parse(c.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return usageError(stderr, "--url must be an http(s) URL without user info, query or fragment")
+	if err := config.CheckURL("--url", c.URL); err != nil {
+		return usageError(stderr, err.Error())
 	}
 	if c.Model == "" {
 		return usageError(stderr, "--model is required")
 	}
-	for name, v := range map[string]string{"--reasoning-reads": c.Reasoning.Reads, "--reasoning-hypotheses": c.Reasoning.Hypotheses} {
-		if v != "" && !reasoningLevel.MatchString(v) {
-			return usageError(stderr, name+" must be lower-case letters, such as low or medium")
-		}
+	if err := config.CheckReasoning("--reasoning-reads", c.Reasoning.Reads); err != nil {
+		return usageError(stderr, err.Error())
+	}
+	if err := config.CheckReasoning("--reasoning-hypotheses", c.Reasoning.Hypotheses); err != nil {
+		return usageError(stderr, err.Error())
 	}
 	if scenarios == "" || out == "" {
 		return usageError(stderr, "--scenarios and --out are required")
 	}
-	if err := advisor.Capture(ctx, c, scenarios, out); err != nil {
+	if err := advisor.Capture(ctx, c, scenarios, out, stderr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "demo: advisor-capture: %v\n", err)
 		return 1
 	}

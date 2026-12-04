@@ -39,9 +39,9 @@ func TestRunUsageErrors(t *testing.T) {
 		{"bad connections", []string{"reporting", "--backend", "http://b", "--connections", "-1"}, "--connections must be positive"},
 		{"bad pool size", []string{"backend", "--pool-size", "0"}, "--pool-size must be positive"},
 		{"stray argument", []string{"backend", "extra"}, `unexpected argument "extra"`},
-		{"capture without url", []string{"advisor-capture", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
-		{"capture with a bad url", []string{"advisor-capture", "--url", "model:11434", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
-		{"capture with an empty query", []string{"advisor-capture", "--url", "http://m/v1?", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
+		{"capture without url", []string{"advisor-capture", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
+		{"capture with a bad url", []string{"advisor-capture", "--url", "model:11434", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
+		{"capture with an empty query", []string{"advisor-capture", "--url", "http://m/v1?", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
 		{"capture without model", []string{"advisor-capture", "--url", "http://m", "--scenarios", "s", "--out", "o"}, "--model is required"},
 		{"capture without scenarios", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--out", "o"}, "--scenarios and --out are required"},
 		{"capture without out", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s"}, "--scenarios and --out are required"},
@@ -165,6 +165,12 @@ func TestAdvisorCapture(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), srv.URL) || strings.Contains(stderr.String(), "secret") {
 		t.Errorf("stderr names the server or the token:\n%s", stderr.String())
+	}
+	for _, line := range []string{"a-scale reads: chose none\n", "a-scale hypotheses: kept 1, dropped 0\n",
+		"no-procedure hypotheses: skipped, no record is available\n"} {
+		if !strings.Contains(stderr.String(), line) {
+			t.Errorf("stderr lacks %q:\n%s", line, stderr.String())
+		}
 	}
 	if got := auth.Load(); got != "Bearer secret" {
 		t.Errorf("Authorization = %v", got)

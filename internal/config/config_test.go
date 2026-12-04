@@ -240,3 +240,24 @@ func TestLoadAdvisorBudgetBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckURLAndReasoning(t *testing.T) {
+	if err := CheckURL("--url", "http://model.example.invalid/v1"); err != nil {
+		t.Errorf("CheckURL on a good URL: %v", err)
+	}
+	for _, raw := range []string{"", "model:1", "ftp://h", "http:///v1", "http://u:p@h", "http://h/?x=1", "http://h/?", "http://h/#x"} {
+		if err := CheckURL("--url", raw); err == nil || !strings.HasPrefix(err.Error(), "--url: ") {
+			t.Errorf("CheckURL(%q) = %v, want an error starting with the field", raw, err)
+		}
+	}
+	for _, v := range []string{"", "low", "medium"} {
+		if err := CheckReasoning("--reasoning-reads", v); err != nil {
+			t.Errorf("CheckReasoning(%q) = %v", v, err)
+		}
+	}
+	for _, v := range []string{"Low", "low1", "very high", "-"} {
+		if err := CheckReasoning("--reasoning-reads", v); err == nil || !strings.HasPrefix(err.Error(), "--reasoning-reads: ") {
+			t.Errorf("CheckReasoning(%q) = %v, want an error starting with the field", v, err)
+		}
+	}
+}

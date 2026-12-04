@@ -178,7 +178,10 @@ func (s *scenario) input() Input {
 // the model chose, numbered with NextID in the model's order; it is skipped
 // when no record is available. Capture checks every scenario before the first
 // call and stops at the first failed call; a failed call writes no file.
-func Capture(ctx context.Context, c *Client, scenarioDir, outDir string) error {
+// For each scenario and step it writes one line to report: the reads chosen,
+// the hypotheses kept and dropped, or why a step was skipped. The server's
+// address is never written.
+func Capture(ctx context.Context, c *Client, scenarioDir, outDir string, report io.Writer) error {
 	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
 	if err != nil {
 		return err
@@ -203,23 +206,37 @@ func Capture(ctx context.Context, c *Client, scenarioDir, outDir string) error {
 		if aerr != nil {
 			return fmt.Errorf("%s: step %s: %w", name, StepReads, aerr)
 		}
-		if ex != nil {
+		if ex == nil {
+			_, _ = fmt.Fprintf(report, "%s %s: skipped, nothing is unread\n", name, StepReads)
+		} else {
 			if err := write(outDir, name, StepReads, ex); err != nil {
 				return err
 			}
+			chose := "none"
+			if len(reads) > 0 {
+				chose = strings.Join(reads, ", ")
+			}
+			_, _ = fmt.Fprintf(report, "%s %s: chose %s\n", name, StepReads, chose)
 		}
 		for _, id := range reads {
 			in.Evidence = append(in.Evidence, s.Results[id].evidence(NextID(in.Evidence), id))
 		}
-		_, _, ex, aerr = c.explain(ctx, in)
+		kept, dropped, ex, aerr := c.explain(ctx, in)
 		if aerr != nil {
 			return fmt.Errorf("%s: step %s: %w", name, StepHypotheses, aerr)
 		}
-		if ex != nil {
-			if err := write(outDir, name, StepHypotheses, ex); err != nil {
-				return err
-			}
+		if ex == nil {
+			_, _ = fmt.Fprintf(report, "%s %s: skipped, no record is available\n", name, StepHypotheses)
+			continue
 		}
+		if err := write(outDir, name, StepHypotheses, ex); err != nil {
+			return err
+		}
+		note := ""
+		if len(kept) == 0 {
+			note = " (every hypothesis failed the checks)"
+		}
+		_, _ = fmt.Fprintf(report, "%s %s: kept %d, dropped %d%s\n", name, StepHypotheses, len(kept), dropped, note)
 	}
 	return nil
 }

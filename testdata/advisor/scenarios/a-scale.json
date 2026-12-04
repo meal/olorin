@@ -67,7 +67,7 @@
       "queryID": "database.connection_headroom",
       "description": "Free database connections",
       "state": "available",
-      "value": 14,
+      "value": 18,
       "unit": "connections"
     }
   ],
@@ -93,14 +93,14 @@
       "rows": [
         {
           "label": "worker",
-          "value": 6
+          "value": 2
         }
       ],
       "unit": "connections"
     },
     "database.pool_connections_in_use": {
       "state": "available",
-      "value": 6,
+      "value": 2,
       "unit": "connections"
     },
     "worker.busy_workers": {

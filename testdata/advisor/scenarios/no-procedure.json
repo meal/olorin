@@ -92,7 +92,7 @@
     },
     "database.connection_headroom": {
       "state": "available",
-      "value": 12,
+      "value": 18,
       "unit": "connections"
     },
     "database.pool_connections_by_client": {
@@ -100,14 +100,14 @@
       "rows": [
         {
           "label": "worker",
-          "value": 8
+          "value": 2
         }
       ],
       "unit": "connections"
     },
     "database.pool_connections_in_use": {
       "state": "available",
-      "value": 8,
+      "value": 2,
       "unit": "connections"
     },
     "worker.busy_workers": {

@@ -51,7 +51,7 @@
       "queryID": "worker.busy_ratio",
       "description": "Share of workers busy",
       "state": "available",
-      "value": 0.35,
+      "value": 0.5,
       "unit": "ratio"
     },
     {

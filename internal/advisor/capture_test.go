@@ -1,6 +1,7 @@
 package advisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -75,8 +76,24 @@ func readExchange(t *testing.T, path string) Exchange {
 func TestCapture(t *testing.T) {
 	srv, _ := fakeModel(t)
 	out := t.TempDir()
-	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "some-model"}, scenarioDir, out); err != nil {
+	var report bytes.Buffer
+	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "some-model"}, scenarioDir, out, &report); err != nil {
 		t.Fatalf("Capture: %v", err)
+	}
+	wantReport := `a-scale reads: chose worker.busy_workers
+a-scale hypotheses: kept 1, dropped 0
+b-pool reads: chose worker.busy_workers
+b-pool hypotheses: kept 1, dropped 0
+c-prometheus-down reads: chose worker.busy_workers
+c-prometheus-down hypotheses: kept 1, dropped 0
+no-procedure reads: chose worker.busy_workers
+no-procedure hypotheses: kept 1, dropped 0
+`
+	if report.String() != wantReport {
+		t.Errorf("report:\n%s\nwant:\n%s", report.String(), wantReport)
+	}
+	if strings.Contains(report.String(), srv.URL) {
+		t.Error("the report names the server")
 	}
 	entries, err := os.ReadDir(out)
 	if err != nil {
@@ -153,7 +170,7 @@ func TestCapture(t *testing.T) {
 func TestCaptureStopsAtFirstError(t *testing.T) {
 	srv, rec := serve(t, 500, "boom")
 	out := t.TempDir()
-	err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, out)
+	err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, out, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "a-scale") || !strings.Contains(err.Error(), evidence.ClassBadResponse) {
 		t.Fatalf("Capture = %v, want an error naming a-scale and bad_response", err)
 	}
@@ -187,12 +204,126 @@ func TestCaptureRefusesBadScenarios(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := calls.Load()
-			if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, dir, t.TempDir()); err == nil {
+			if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, dir, t.TempDir(), io.Discard); err == nil {
 				t.Error("Capture accepted the scenario")
 			}
 			if calls.Load() != before {
 				t.Error("a call was made for a bad scenario")
 			}
 		})
+	}
+}
+
+// TestCaptureReportsRejectedAndSkippedSteps: a server whose answers are all
+// constructed to fail the checks (a number in every hypothesis) and that
+// chooses no reads. Every hypotheses step shows as fully rejected, and
+// no-procedure, with nothing measured and nothing read, as skipped.
+func TestCaptureReportsRejectedAndSkippedSteps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req decoded
+		_ = json.Unmarshal(body, &req)
+		content := `{"reads":[]}`
+		if req.ResponseFormat.JSONSchema.Name == StepHypotheses {
+			ids := schemaEnum(t, req.ResponseFormat.JSONSchema.Schema)
+			content = `{"hypotheses":[{"text":"About 100 wait.","evidence":["` + ids[0] + `"]},{"text":"The 2nd one.","evidence":["` + ids[0] + `"]}]}`
+		}
+		_, _ = io.WriteString(w, completion(content, "stop"))
+	}))
+	t.Cleanup(srv.Close)
+	var report bytes.Buffer
+	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, t.TempDir(), &report); err != nil {
+		t.Fatal(err)
+	}
+	want := `a-scale reads: chose none
+a-scale hypotheses: kept 0, dropped 2 (every hypothesis failed the checks)
+b-pool reads: chose none
+b-pool hypotheses: kept 0, dropped 2 (every hypothesis failed the checks)
+c-prometheus-down reads: chose none
+c-prometheus-down hypotheses: kept 0, dropped 2 (every hypothesis failed the checks)
+no-procedure reads: chose none
+no-procedure hypotheses: skipped, no record is available
+`
+	if report.String() != want {
+		t.Errorf("report:\n%s\nwant:\n%s", report.String(), want)
+	}
+}
+
+// TestScenariosAgree: the synthetic scenarios describe one situation each, so
+// a model has no contradiction between records to comment on. Where the
+// values involved are available (in the evidence or among the results):
+// free plus in-use connections make the demo pool of 20, the by-client rows
+// sum to the connections in use, busy workers are the busy share of ready
+// workers, each worker holds at most one connection (the demo worker takes
+// one per message), and the oldest message grows older when producers
+// outpace workers.
+func TestScenariosAgree(t *testing.T) {
+	const poolSize = 20
+	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no scenarios: %v", err)
+	}
+	for _, p := range paths {
+		s, err := loadScenario(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := map[string]float64{}
+		rows := map[string]float64{}
+		workerConns := -1.0
+		add := func(id string, r scenarioRecord) {
+			if r.State != evidence.StateAvailable {
+				return
+			}
+			if len(r.Rows) > 0 {
+				for _, row := range r.Rows {
+					rows[id] += row.Value
+					if row.Label == "worker" {
+						workerConns = row.Value
+					}
+				}
+				val[id] = rows[id]
+				return
+			}
+			val[id] = r.Value
+		}
+		for _, r := range s.Evidence {
+			add(r.QueryID, r)
+		}
+		for id, r := range s.Results {
+			add(id, r)
+		}
+		has := func(ids ...string) bool {
+			for _, id := range ids {
+				if _, ok := val[id]; !ok {
+					return false
+				}
+			}
+			return true
+		}
+		name := filepath.Base(p)
+		if has("database.connection_headroom", "database.pool_connections_in_use") &&
+			val["database.connection_headroom"]+val["database.pool_connections_in_use"] != poolSize {
+			t.Errorf("%s: free %v + in use %v != %d", name, val["database.connection_headroom"], val["database.pool_connections_in_use"], poolSize)
+		}
+		if has("database.pool_connections_by_client", "database.pool_connections_in_use") &&
+			val["database.pool_connections_by_client"] != val["database.pool_connections_in_use"] {
+			t.Errorf("%s: by-client rows sum to %v, in use is %v", name, val["database.pool_connections_by_client"], val["database.pool_connections_in_use"])
+		}
+		if has("database.pool_connections_by_client", "database.connection_headroom") &&
+			val["database.pool_connections_by_client"]+val["database.connection_headroom"] != poolSize {
+			t.Errorf("%s: by-client rows %v + free %v != %d", name, val["database.pool_connections_by_client"], val["database.connection_headroom"], poolSize)
+		}
+		if has("worker.busy_ratio", "worker.ready_replicas", "worker.busy_workers") &&
+			val["worker.busy_ratio"]*val["worker.ready_replicas"] != val["worker.busy_workers"] {
+			t.Errorf("%s: busy share %v of %v ready is not %v busy workers", name, val["worker.busy_ratio"], val["worker.ready_replicas"], val["worker.busy_workers"])
+		}
+		if has("worker.ready_replicas") && workerConns > val["worker.ready_replicas"] {
+			t.Errorf("%s: workers hold %v connections, but only %v are ready", name, workerConns, val["worker.ready_replicas"])
+		}
+		if has("queue.enqueue_rate", "queue.dequeue_rate", "queue.oldest_message_age", "queue.oldest_message_age_window_start") &&
+			(val["queue.enqueue_rate"] > val["queue.dequeue_rate"]) != (val["queue.oldest_message_age"] > val["queue.oldest_message_age_window_start"]) {
+			t.Errorf("%s: the queue's age trend does not follow its rates", name)
+		}
 	}
 }
