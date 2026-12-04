@@ -17,6 +17,7 @@ import (
 const (
 	MaxHypotheses = 3
 	MaxText       = 300 // characters of one hypothesis
+	MaxCitations  = 16  // records one hypothesis may cite
 )
 
 // Hypothesis is one explanation the model offered and the records it rests on.
@@ -50,8 +51,9 @@ func CheckReads(got []string, in Input) ([]string, error) {
 
 // CheckHypotheses keeps the hypotheses that pass every check, in order, and
 // counts the rest. Only the first MaxHypotheses are checked; any beyond are
-// dropped. A hypothesis passes when it cites at least one record and every
-// cited record exists in ev and is available, every evidence ID its text
+// dropped. A hypothesis passes when it cites at least one and at most
+// MaxCitations records, none twice, and every cited record exists in ev and
+// is available, every evidence ID its text
 // mentions is one it cites, and its text is non-blank,
 // valid printable UTF-8 of at most MaxText characters, and states no number
 // (brief.FreeOfNumbers) once the row labels of the tables it cites are removed.
@@ -71,13 +73,13 @@ func CheckHypotheses(got []Hypothesis, ev []evidence.Evidence) (kept []Hypothesi
 }
 
 func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
-	if len(h.Evidence) == 0 {
+	if len(h.Evidence) == 0 || len(h.Evidence) > MaxCitations {
 		return false
 	}
 	cited := make([]evidence.Evidence, 0, len(h.Evidence))
-	for _, id := range h.Evidence {
+	for i, id := range h.Evidence {
 		e, ok := byID[id]
-		if !ok || e.State != evidence.StateAvailable {
+		if !ok || e.State != evidence.StateAvailable || slices.Contains(h.Evidence[:i], id) {
 			return false
 		}
 		cited = append(cited, e)

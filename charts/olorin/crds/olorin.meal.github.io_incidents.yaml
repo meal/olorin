@@ -238,6 +238,7 @@ spec:
                             evidence:
                               items:
                                 type: string
+                              maxItems: 16
                               minItems: 1
                               type: array
                             text:

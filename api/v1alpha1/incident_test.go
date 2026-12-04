@@ -446,6 +446,12 @@ func TestAdviceIsBounded(t *testing.T) {
 		{"4 hypotheses", func(a *v1alpha1.Advice) { a.Hypotheses = append(a.Hypotheses, a.Hypotheses[0]) }},
 		{"301-character text", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = strings.Repeat("é", v1alpha1.MaxAdviceText+1) }},
 		{"hypothesis without evidence", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = []string{} }},
+		{"17 cited records", func(a *v1alpha1.Advice) {
+			a.Hypotheses[0].Evidence = nil
+			for i := range v1alpha1.MaxAdviceCitations + 1 {
+				a.Hypotheses[0].Evidence = append(a.Hypotheses[0].Evidence, fmt.Sprintf("E%d", i+1))
+			}
+		}},
 		{"6 reads", func(a *v1alpha1.Advice) {
 			r := a.Reads[4]
 			r.ID = "E14"

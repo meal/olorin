@@ -1,6 +1,8 @@
 package advisor
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,6 +123,36 @@ func TestCheckHypothesesMentionedIDs(t *testing.T) {
 		if (len(kept) == 1) != tc.kept || dropped+len(kept) != 1 {
 			t.Errorf("%q with evidence [E5]: kept %v, dropped %d; want kept=%v", tc.text, kept, dropped, tc.kept)
 		}
+	}
+}
+
+// TestCheckHypothesesCitations: a hypothesis cites each record once and at
+// most MaxCitations of them.
+func TestCheckHypothesesCitations(t *testing.T) {
+	var ev []evidence.Evidence
+	var ids []string
+	for i := 1; i <= MaxCitations+1; i++ {
+		id := "E" + strconv.Itoa(i)
+		ev = append(ev, evidence.Evidence{ID: id, QueryID: "worker.ready_replicas", State: evidence.StateAvailable, Value: 2})
+		ids = append(ids, id)
+	}
+	for _, tc := range []struct {
+		name string
+		cite []string
+		kept bool
+	}{
+		{"one record", ids[:1], true},
+		{"the most records", ids[:MaxCitations], true},
+		{"one record too many", ids, false},
+		{"a record twice", []string{"E1", "E2", "E1"}, false},
+		{"a record many times", slices.Repeat([]string{"E1"}, 5000), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kept, dropped := CheckHypotheses([]Hypothesis{{"Workers wait for a connection.", tc.cite}}, ev)
+			if (len(kept) == 1) != tc.kept || len(kept)+dropped != 1 {
+				t.Errorf("kept %d, dropped %d; want kept=%v", len(kept), dropped, tc.kept)
+			}
+		})
 	}
 }
 

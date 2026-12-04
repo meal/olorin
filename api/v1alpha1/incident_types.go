@@ -193,6 +193,7 @@ const (
 	MaxAdviceReads      = 5
 	MaxAdviceHypotheses = 3
 	MaxAdviceText       = 300 // characters
+	MaxAdviceCitations  = 16  // records one hypothesis cites
 )
 
 // AdviceState says how an assessment ended.
@@ -253,6 +254,7 @@ type AdviceHypothesis struct {
 	// +kubebuilder:validation:MaxLength=300
 	Text string `json:"text"`
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
 	Evidence []string `json:"evidence"`
 }
 

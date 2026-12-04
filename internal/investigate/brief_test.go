@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/brief"
 )
 
@@ -615,6 +616,13 @@ func TestBriefAssessmentSurvivesARevisionMismatch(t *testing.T) {
 // Tampered assessments: the rule-based brief prints as it would without the
 // advice, followed by the withheld line, and the records read for the
 // assessment are not shown.
+// The stored limit and the check's limit are one number.
+func TestCitationLimitsAgree(t *testing.T) {
+	if advisor.MaxCitations != v1alpha1.MaxAdviceCitations {
+		t.Errorf("advisor.MaxCitations = %d, v1alpha1.MaxAdviceCitations = %d", advisor.MaxCitations, v1alpha1.MaxAdviceCitations)
+	}
+}
+
 func TestBriefWithholdsATamperedAssessment(t *testing.T) {
 	k := knowledge(t)
 	tests := []struct {
@@ -650,6 +658,16 @@ func TestBriefWithholdsATamperedAssessment(t *testing.T) {
 		{"hypotheses on a rejected assessment", func(a *v1alpha1.Advice) { a.State = v1alpha1.AdviceRejected }},
 		{"an unknown error class", func(a *v1alpha1.Advice) {
 			a.State, a.ErrorClass, a.Hypotheses = v1alpha1.AdviceFailed, "boom\nx", nil
+		}},
+		{"a hypothesis citing a record twice", func(a *v1alpha1.Advice) {
+			a.Hypotheses[0].Evidence = append(a.Hypotheses[0].Evidence, a.Hypotheses[0].Evidence[0])
+		}},
+		// The fixture has fewer records: the cap itself is tested in advisor.
+		{"a hypothesis citing 17 records", func(a *v1alpha1.Advice) {
+			a.Hypotheses[0].Evidence = nil
+			for i := range v1alpha1.MaxAdviceCitations + 1 {
+				a.Hypotheses[0].Evidence = append(a.Hypotheses[0].Evidence, "E"+strconv.Itoa(i+1))
+			}
 		}},
 		{"too many reads", func(a *v1alpha1.Advice) {
 			for i := 0; i < v1alpha1.MaxAdviceReads; i++ {
