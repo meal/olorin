@@ -6,14 +6,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/advisor"
@@ -54,6 +58,7 @@ func configIn(ns string) *config.Config {
 type directAdvice struct {
 	t     *testing.T
 	c     client.Client
+	w     client.WithWatch // for interceptors
 	ns    string
 	know  *Knowledge
 	model *modelServer
@@ -64,12 +69,16 @@ type directAdvice struct {
 
 func newDirectAdvice(t *testing.T, promFile string) *directAdvice {
 	t.Helper()
-	_, _, c := testenv.Start(t)
+	_, rest, c := testenv.Start(t)
 	know, err := LoadKnowledge(filepath.Join("testdata", "knowledge"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &directAdvice{t: t, c: c, ns: testenv.Namespace(t, c), know: know, model: newModel(t, replay(t))}
+	w, err := client.NewWithWatch(rest, client.Options{Scheme: c.Scheme()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &directAdvice{t: t, c: c, w: w, ns: testenv.Namespace(t, c), know: know, model: newModel(t, replay(t))}
 	src, hits := promHits(t, promFile)
 	d.hits = hits
 	d.kube = &counting{LiveSource: &kube.Source{Reader: c}}
@@ -227,4 +236,88 @@ func TestAdviceRefusesATamperedRecord(t *testing.T) {
 			t.Errorf("advice = %+v, want Complete", adv)
 		}
 	})
+}
+
+// TestAdviceKeptAfterResolve: the first write of a finished assessment fails
+// (constructed) and the incident resolves before the retry. The kept result
+// is still written, once, and the model is not asked again.
+func TestAdviceKeptAfterResolve(t *testing.T) {
+	d := newDirectAdvice(t, "range-table.json")
+	var patches atomic.Int32
+	d.r.Client = interceptor.NewClient(d.w, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+			if patches.Add(1) == 1 {
+				// Constructed: the API server refuses the first write.
+				return apierrors.NewServiceUnavailable("injected")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
+		},
+	})
+	key := d.incident("inc-kept", "b-pool", nil)
+	if err := d.reconcile(context.Background(), key); err == nil {
+		t.Fatal("first reconcile: no error, want the injected write failure")
+	}
+
+	inc := d.get(key)
+	end := metav1.NewTime(time.Now())
+	inc.Spec.State, inc.Spec.EndsAt = v1alpha1.StateResolved, &end
+	if err := d.c.Update(context.Background(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := d.reconcile(context.Background(), key); err != nil {
+			t.Fatalf("reconcile %d after resolve: %v", i+1, err)
+		}
+	}
+
+	if adv := d.get(key).Status.Investigation.Advice; adv == nil || adv.State != v1alpha1.AdviceComplete {
+		t.Errorf("advice = %+v, want the kept Complete assessment", adv)
+	}
+	if n := patches.Load(); n != 2 {
+		t.Errorf("status patches = %d, want the failed one and one write", n)
+	}
+	if got := d.model.requests(); !slices.Equal(got, []string{advisor.StepReads, advisor.StepHypotheses}) {
+		t.Errorf("model requests = %v, want one pair", got)
+	}
+}
+
+// TestAdviceUnadvisableLoggedOnce: an incident that cannot be assessed is
+// logged once per process, and later events do not read it from the API
+// server again.
+func TestAdviceUnadvisableLoggedOnce(t *testing.T) {
+	d := newDirectAdvice(t, "range-table.json")
+	var gets atomic.Int32
+	d.r.reader = interceptor.NewClient(d.w, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			gets.Add(1)
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	key := d.incident("inc-unadvisable", "b-pool", func(inc *v1alpha1.Incident) {
+		if inv := inc.Status.Investigation; inv != nil {
+			inv.CatalogRevision = "sha256:000000000000"
+		}
+	})
+	var lines []string
+	ctx := ctrl.LoggerInto(context.Background(), capture(&lines))
+	for range 2 {
+		if err := d.reconcile(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var noAssessment []string
+	for _, l := range lines {
+		if strings.Contains(l, "no assessment") {
+			noAssessment = append(noAssessment, l)
+		}
+	}
+	if len(noAssessment) != 1 {
+		t.Errorf("log lines about the missing assessment = %q, want one", noAssessment)
+	}
+	if n := gets.Load(); n != 1 {
+		t.Errorf("API reads = %d, want one (the first event)", n)
+	}
+	if got := d.model.requests(); len(got) != 0 {
+		t.Errorf("model requests = %v, want none", got)
+	}
 }

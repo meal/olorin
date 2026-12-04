@@ -67,8 +67,11 @@ type AdviceReconciler struct {
 
 	// kept holds finished assessments whose write is not confirmed, so that a
 	// retry only writes: the model is never asked twice for one episode.
-	mu   sync.Mutex
-	kept map[types.NamespacedName]keptAdvice
+	// unusable holds the UID of each Incident found not assessable, so that it
+	// is logged once. Both lose an entry when its Incident is gone.
+	mu       sync.Mutex
+	kept     map[types.NamespacedName]keptAdvice
+	unusable map[types.NamespacedName]types.UID
 }
 
 type keptAdvice struct {
@@ -115,6 +118,7 @@ func (r *AdviceReconciler) defaults() {
 	}
 	r.model = &model
 	r.kept = map[types.NamespacedName]keptAdvice{}
+	r.unusable = map[types.NamespacedName]types.UID{}
 }
 
 // adviceDue reports whether inc still needs its assessment: it is firing,
@@ -132,48 +136,64 @@ func adviceDue(inc *v1alpha1.Incident) bool {
 	return false
 }
 
-// Reconcile assesses one Incident if it is due, or writes the assessment
-// kept from an earlier attempt whose write failed.
+// Reconcile writes the assessment kept from an earlier attempt whose write
+// failed, whatever the Incident's state, or assesses the Incident if it is
+// due.
 func (r *AdviceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	r.once.Do(r.defaults)
+	key := req.NamespacedName
 	var inc v1alpha1.Incident
-	if err := r.Client.Get(ctx, req.NamespacedName, &inc); err != nil {
+	if err := r.Client.Get(ctx, key, &inc); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.forget(req.NamespacedName)
+			r.forget(key)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !adviceDue(&inc) {
-		r.forget(req.NamespacedName)
-		return ctrl.Result{}, nil
+	if !r.hasKept(key) {
+		if !adviceDue(&inc) {
+			return ctrl.Result{}, nil
+		}
+		// Known not to be assessable: not read again, not logged again.
+		if _, why := r.usable(&inc); why != "" && r.noted(key, inc.UID) {
+			return ctrl.Result{}, nil
+		}
 	}
 	// The cache may not show the advice just written; confirm on the server.
 	if r.reader != nil {
 		var fresh v1alpha1.Incident
-		if err := r.reader.Get(ctx, req.NamespacedName, &fresh); err != nil {
+		if err := r.reader.Get(ctx, key, &fresh); err != nil {
 			if apierrors.IsNotFound(err) {
-				r.forget(req.NamespacedName)
+				r.forget(key)
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
-		}
-		if !adviceDue(&fresh) {
-			r.forget(req.NamespacedName)
-			return ctrl.Result{}, nil
 		}
 		inc = fresh
 	}
 
-	adv := r.keptFor(req.NamespacedName, inc.UID)
-	if adv == nil {
-		b, why := r.usable(&inc)
-		if why != "" {
-			ctrl.LoggerFrom(ctx).Info("no assessment: "+why, "outcome", inc.Status.Investigation.Outcome)
+	if adv := r.keptFor(key, inc.UID); adv != nil {
+		switch inv := inc.Status.Investigation; {
+		case inv == nil:
+			// Nothing to write it into; it stays kept until the Incident is gone.
+			return ctrl.Result{}, nil
+		case inv.Advice != nil:
+			r.forget(key)
 			return ctrl.Result{}, nil
 		}
-		adv = r.assess(ctx, &inc, b)
-		r.keep(req.NamespacedName, inc.UID, adv)
+		return r.write(ctx, key, &inc, adv)
 	}
-	return r.write(ctx, req.NamespacedName, &inc, adv)
+	if !adviceDue(&inc) {
+		return ctrl.Result{}, nil
+	}
+	b, why := r.usable(&inc)
+	if why != "" {
+		if r.note(key, inc.UID) {
+			ctrl.LoggerFrom(ctx).Info("no assessment: "+why, "outcome", inc.Status.Investigation.Outcome)
+		}
+		return ctrl.Result{}, nil
+	}
+	adv := r.assess(ctx, &inc, b)
+	r.keep(key, inc.UID, adv)
+	return r.write(ctx, key, &inc, adv)
 }
 
 // basis is what an assessment reads from: the stored evidence of the
@@ -388,8 +408,38 @@ func (r *AdviceReconciler) keep(key types.NamespacedName, uid types.UID, adv *v1
 	r.kept[key] = keptAdvice{uid: uid, advice: adv}
 }
 
+// hasKept reports whether an assessment is kept for key, of whichever
+// Incident of that name.
+func (r *AdviceReconciler) hasKept(key types.NamespacedName) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.kept[key]
+	return ok
+}
+
+// note records that the Incident uid of key cannot be assessed and reports
+// whether that is news.
+func (r *AdviceReconciler) note(key types.NamespacedName, uid types.UID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.unusable[key] == uid {
+		return false
+	}
+	r.unusable[key] = uid
+	return true
+}
+
+// noted reports whether the Incident uid of key is known not to be assessable.
+func (r *AdviceReconciler) noted(key types.NamespacedName, uid types.UID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unusable[key] == uid
+}
+
+// forget drops what is held for key: its Incident is gone or advised.
 func (r *AdviceReconciler) forget(key types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.kept, key)
+	delete(r.unusable, key)
 }
