@@ -137,6 +137,10 @@ func TestReplayRefusesWhatTheRecordingDoesNotFit(t *testing.T) {
 		if aerr == nil || aerr.Class != evidence.ClassBadResponse {
 			t.Errorf("error %v, want bad_response", aerr)
 		}
+		body, _ := hypothesesRequest("m", "", in)
+		if code, msg := post(t, srv, string(body)); code != 422 || !strings.Contains(msg, `"hypotheses"`) || !strings.Contains(msg, "query queue.oldest_message_age") {
+			t.Errorf("status %d, body %q; want 422 naming the step and the decision", code, msg)
+		}
 	})
 	t.Run("unknown decision", func(t *testing.T) {
 		_, in := scenarioInput(t, "a-scale", nil)
@@ -263,4 +267,22 @@ func TestLoadRecordingsErrors(t *testing.T) {
 			t.Errorf("%d recordings, error %v", len(rec), err)
 		}
 	})
+}
+
+func TestReplaySkipsAnUnusableRecordingWithAWarning(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	good := loadRecordingsT(t)
+	bad := Exchange{Scenario: "broken", Step: StepReads, Request: []byte(`{}`), Response: []byte(`{}`)}
+	srv := httptest.NewServer(NewReplay(append([]Exchange{bad}, good...)))
+	defer srv.Close()
+	if !strings.Contains(logs.String(), "scenario=broken") || !strings.Contains(logs.String(), "step=reads") {
+		t.Errorf("no warning naming the skipped recording:\n%s", logs.String())
+	}
+	if code, _ := post(t, srv, string(good[0].Request)); code != 200 {
+		t.Errorf("a usable recording is not served: status %d", code)
+	}
 }

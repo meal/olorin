@@ -317,7 +317,12 @@ func TestAdvisorReplayFails(t *testing.T) {
 		t.Errorf("exit code %d, stderr:\n%s\nwant 1 and a no-recordings error", code, stderr.String())
 	}
 	stderr.Reset()
-	code = runContext(context.Background(), []string{"advisor-replay", "--listen", "256.0.0.1:1", "--recordings", "../../testdata/advisor/recordings"}, &stderr)
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	code = runContext(context.Background(), []string{"advisor-replay", "--listen", held.Addr().String(), "--recordings", "../../testdata/advisor/recordings"}, &stderr)
 	if code != 1 {
 		t.Errorf("a bad listen address: exit code %d, want 1; stderr:\n%s", code, stderr.String())
 	}

@@ -189,13 +189,18 @@ func parseExchange(ex Exchange) (recorded, error) {
 // is answered, unchanged, only if every ID in the recorded answer is in the
 // request's enum. Anything else gets 422 naming the step and decision, and a
 // body that is not JSON or has no json_schema gets 400. Request bodies are
-// never logged.
+// never logged. NewReplay expects recordings as LoadRecordings returns them;
+// an exchange that cannot be indexed is skipped with a warning naming its
+// scenario and step.
 func NewReplay(rec []Exchange) http.Handler {
 	var index []recorded
 	for _, ex := range rec {
-		if r, err := parseExchange(ex); err == nil {
-			index = append(index, r)
+		r, err := parseExchange(ex)
+		if err != nil {
+			slog.Warn("advisor replay skips a recording", "scenario", ex.Scenario, "step", ex.Step, "error", err)
+			continue
 		}
+		index = append(index, r)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {

@@ -226,9 +226,7 @@ func Capture(ctx context.Context, c *Client, scenarioDir, outDir string, report 
 			}
 			_, _ = fmt.Fprintf(report, "%s %s: chose %s\n", name, StepReads, chose)
 		}
-		for _, id := range reads {
-			in.Evidence = append(in.Evidence, s.Results[id].evidence(NextID(in.Evidence), id))
-		}
+		s.addReads(&in, reads)
 		kept, dropped, ex, aerr := c.explain(ctx, in)
 		if aerr != nil {
 			return fmt.Errorf("%s: step %s: %w", name, StepHypotheses, aerr)
