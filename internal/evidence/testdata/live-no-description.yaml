@@ -1,0 +1,6 @@
+queries:
+  - id: queue.depth
+    unit: messages
+    aggregate: last
+    source: prometheus
+    expr: sum(queue_depth{namespace="{{namespace}}"})

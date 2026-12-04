@@ -90,7 +90,7 @@ func newHarness(t *testing.T, retention time.Duration) *harness {
 		Sources: []config.Source{{
 			Name: sourceName, Type: "grafana", TokenFile: tokenFile,
 			Cluster: "demo", Environment: "staging", ServiceLabel: "service",
-			Services: []string{"demo-worker"}, StoredLabels: []string{"alertname", "service", "shard"},
+			Services: []config.Service{{Name: "demo-worker", Namespace: "staging-demo"}}, StoredLabels: []string{"alertname", "service", "shard"},
 		}},
 	}
 	h.rec = &receiver.Receiver{

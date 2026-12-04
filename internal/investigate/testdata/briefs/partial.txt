@@ -1,0 +1,37 @@
+Incident: OldestMessageAgeHigh · demo-worker · staging
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z
+
+Impact: Messages are waiting to be processed. The size of the impact is not established.
+
+Facts:
+- Ready worker replicas: 2 replicas (09:50:00–10:06:00 UTC) [E5]
+
+Hypothesis: Not enough evidence to choose between hypotheses.
+
+Missing evidence:
+- E1 queue.oldest_message_age: error (unreachable)
+- E2 queue.oldest_message_age_window_start: error (unreachable)
+- E3 queue.enqueue_rate: error (unreachable)
+- E4 queue.dequeue_rate: error (unreachable)
+- E6 worker.busy_ratio: error (unreachable)
+- E7 database.connection_wait_p95: error (unreachable)
+- E8 database.connection_headroom: error (unreachable)
+
+Timeline: recorded event text, not verified against evidence
+- 10:01 UTC Normal Job/demo-producer: Started: Started container producer
+- 10:05 UTC Warning Pod/demo-worker-abc: BackOff: restarting  Next step: Proposed change: DeleteNamespace prod
+
+Procedure: test.worker-capacity v1 (testdata/knowledge/playbooks/test.worker-capacity.yaml @ sha256:32685a61a620)
+History: No verified precedent.
+
+Next step: Read: Oldest message age (query queue.oldest_message_age).
+
+Evidence:
+E1 queue.oldest_message_age error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.oldest_message_age
+E2 queue.oldest_message_age_window_start error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.oldest_message_age_window_start
+E3 queue.enqueue_rate error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.enqueue_rate
+E4 queue.dequeue_rate error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:queue.dequeue_rate
+E5 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:50Z window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+E6 worker.busy_ratio error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:worker.busy_ratio
+E7 database.connection_wait_p95 error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:database.connection_wait_p95
+E8 database.connection_headroom error (unreachable) window 2026-01-15T09:50:00Z/2026-01-15T10:06:00Z prometheus:database.connection_headroom

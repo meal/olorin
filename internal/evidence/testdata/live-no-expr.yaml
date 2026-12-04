@@ -1,0 +1,5 @@
+queries:
+  - id: queue.depth
+    unit: messages
+    aggregate: last
+    source: prometheus

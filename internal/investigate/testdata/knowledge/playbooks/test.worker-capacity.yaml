@@ -1,0 +1,57 @@
+# Playbook for the investigation tests: the demo playbook's logic under a test
+# ID. Scaling is proposed only when every condition holds on available evidence.
+id: test.worker-capacity
+version: 1
+match:
+  alert: OldestMessageAgeHigh
+  service: demo-worker
+evidence:
+  - queue.oldest_message_age
+  - queue.oldest_message_age_window_start
+  - queue.enqueue_rate
+  - queue.dequeue_rate
+  - worker.ready_replicas
+  - worker.busy_ratio
+  - database.connection_wait_p95
+  - database.connection_headroom
+impact:
+  statement: Messages are waiting to be processed.
+  symptom: queue.oldest_message_age
+  baseline: queue.oldest_message_age_window_start
+hypothesis: Producers add messages faster than the workers consume them and the database has headroom.
+# Checked in order; the first one that fails decides the next step.
+conditions:
+  - evidence: worker.ready_replicas
+    op: "=="
+    threshold: 2
+  - evidence: database.connection_wait_p95
+    op: "<="
+    threshold: 50
+    otherwise:
+      query: database.pool_connections_by_client
+      hypothesis: Workers are waiting for database connections; adding workers would add contention.
+  - evidence: database.connection_headroom
+    op: ">="
+    threshold: 5
+    otherwise:
+      query: database.pool_connections_by_client
+      hypothesis: The database connection pool has no headroom for another worker.
+  - evidence: worker.busy_ratio
+    op: ">="
+    threshold: 0.9
+    otherwise:
+      query: database.pool_connections_by_client
+      hypothesis: Workers are not saturated; they are likely waiting on a dependency.
+action:
+  id: test.scale-worker
+  type: SetDeploymentReplicas
+  target: staging-demo/demo-worker
+  from: 2
+  to: 3
+  requiresApproval: true
+verify:
+  within: 5m
+  checks:
+    - worker.three_replicas_ready
+    - queue.oldest_message_age_falling
+    - database.connections_within_limit

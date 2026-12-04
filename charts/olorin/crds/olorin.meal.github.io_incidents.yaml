@@ -27,6 +27,9 @@ spec:
     - jsonPath: .spec.startsAt
       name: StartsAt
       type: date
+    - jsonPath: .status.investigation.decision.kind
+      name: Decision
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -201,6 +204,196 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              investigation:
+                description: |-
+                  Investigation is written once, by the investigation controller, for a
+                  firing episode. The lifecycle controller never sets it.
+                properties:
+                  catalogRevision:
+                    description: CatalogRevision identifies the query catalogue the
+                      evidence was read with.
+                    type: string
+                  completedAt:
+                    format: date-time
+                    type: string
+                  decision:
+                    description: Decision is the single next step the playbook allows.
+                    properties:
+                      actionID:
+                        type: string
+                      failedCondition:
+                        description: FailedCondition is the query ID of the condition
+                          that blocked the action.
+                        type: string
+                      hypothesis:
+                        description: Hypothesis is the playbook's text, cut to 512
+                          characters.
+                        maxLength: 512
+                        type: string
+                      kind:
+                        enum:
+                        - action
+                        - query
+                        - none
+                        type: string
+                      missing:
+                        description: Missing lists the evidence IDs that were not
+                          available.
+                        items:
+                          type: string
+                        maxItems: 32
+                        type: array
+                      queryID:
+                        type: string
+                    required:
+                    - kind
+                    type: object
+                  evidence:
+                    description: Evidence holds one record per playbook query, E1…
+                      in playbook order.
+                    items:
+                      description: |-
+                        EvidenceRecord is one measurement. Value is a decimal string that parses
+                        back to the measured float exactly; only an error class is kept, never a
+                        source's error text.
+                      properties:
+                        errorClass:
+                          description: |-
+                            ErrorClass is set only when State is error: unreachable, timeout,
+                            bad_query, multiple_series, bad_response, not_a_number,
+                            source_disabled, forbidden, or not_attempted for a query that was not
+                            sent.
+                          type: string
+                        id:
+                          type: string
+                        observedAt:
+                          description: ObservedAt is the time of the point the value
+                            came from.
+                          format: date-time
+                          type: string
+                        queryID:
+                          type: string
+                        source:
+                          type: string
+                        state:
+                          enum:
+                          - available
+                          - missing
+                          - error
+                          type: string
+                        unit:
+                          type: string
+                        value:
+                          maxLength: 32
+                          type: string
+                      required:
+                      - id
+                      - queryID
+                      - source
+                      - state
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - id
+                    x-kubernetes-list-type: map
+                  outcome:
+                    description: InvestigationOutcome summarises how far an investigation
+                      got.
+                    enum:
+                    - Complete
+                    - Partial
+                    - NoProcedure
+                    - NoTarget
+                    type: string
+                  playbook:
+                    description: Playbook is the procedure that applied.
+                    properties:
+                      id:
+                        type: string
+                      revision:
+                        description: Revision is the digest of the playbook file.
+                        type: string
+                      version:
+                        format: int32
+                        type: integer
+                    required:
+                    - id
+                    - revision
+                    - version
+                    type: object
+                  startedAt:
+                    format: date-time
+                    type: string
+                  target:
+                    description: Target is the workload the evidence was read from.
+                    properties:
+                      deployment:
+                        type: string
+                      namespace:
+                        type: string
+                    required:
+                    - deployment
+                    - namespace
+                    type: object
+                  timeline:
+                    description: |-
+                      Timeline holds Kubernetes events about the target, oldest first. Their
+                      text is untrusted.
+                    items:
+                      description: |-
+                        TimelineEvent is one Kubernetes event, cleaned and cut. Its text is
+                        untrusted.
+                      properties:
+                        message:
+                          maxLength: 256
+                          type: string
+                        object:
+                          description: Object is "<Kind>/<name>".
+                          maxLength: 320
+                          type: string
+                        reason:
+                          maxLength: 128
+                          type: string
+                        time:
+                          format: date-time
+                          type: string
+                        type:
+                          maxLength: 32
+                          type: string
+                      required:
+                      - time
+                      type: object
+                    maxItems: 10
+                    type: array
+                  timelineState:
+                    description: |-
+                      TimelineState says whether the timeline is complete. Set when the
+                      investigation read evidence; absent for NoProcedure and NoTarget and in
+                      records written before the field existed.
+                    enum:
+                    - Complete
+                    - Truncated
+                    - Unavailable
+                    type: string
+                  window:
+                    description: Window is the time range the evidence covers.
+                    properties:
+                      end:
+                        format: date-time
+                        type: string
+                      start:
+                        format: date-time
+                        type: string
+                    required:
+                    - end
+                    - start
+                    type: object
+                required:
+                - completedAt
+                - outcome
+                - startedAt
+                type: object
               observedGeneration:
                 description: ObservedGeneration is the generation the controller last
                   acted on.

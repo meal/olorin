@@ -101,6 +101,171 @@ type IncidentStatus struct {
 	// ObservedGeneration is the generation the controller last acted on.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Investigation is written once, by the investigation controller, for a
+	// firing episode. The lifecycle controller never sets it.
+	// +optional
+	Investigation *Investigation `json:"investigation,omitempty"`
+}
+
+// Limits of the stored investigation.
+const (
+	MaxEvidenceRecords = 32
+	MaxTimelineEvents  = 10
+	MaxHypothesis      = 512 // characters
+)
+
+// InvestigationOutcome summarises how far an investigation got.
+// +kubebuilder:validation:Enum=Complete;Partial;NoProcedure;NoTarget
+type InvestigationOutcome string
+
+const (
+	// OutcomeComplete means every evidence record is available.
+	OutcomeComplete InvestigationOutcome = "Complete"
+	// OutcomePartial means at least one evidence record is not available.
+	OutcomePartial InvestigationOutcome = "Partial"
+	// OutcomeNoProcedure means no playbook applies; nothing was read.
+	OutcomeNoProcedure InvestigationOutcome = "NoProcedure"
+	// OutcomeNoTarget means the service is not in the configuration.
+	OutcomeNoTarget InvestigationOutcome = "NoTarget"
+)
+
+// TimelineState says how much of the event timeline could be read.
+// +kubebuilder:validation:Enum=Complete;Truncated;Unavailable
+type TimelineState string
+
+const (
+	// TimelineComplete means every event in the namespace was listed.
+	TimelineComplete TimelineState = "Complete"
+	// TimelineTruncated means the namespace held more events than were
+	// listed (2,000); the timeline holds those found and may be incomplete.
+	TimelineTruncated TimelineState = "Truncated"
+	// TimelineUnavailable means the events were not read: the list failed or
+	// the run's deadline had passed.
+	TimelineUnavailable TimelineState = "Unavailable"
+)
+
+// Investigation is the evidence read for one episode and the decision taken
+// from it.
+type Investigation struct {
+	Outcome     InvestigationOutcome `json:"outcome"`
+	StartedAt   metav1.Time          `json:"startedAt"`
+	CompletedAt metav1.Time          `json:"completedAt"`
+	// Window is the time range the evidence covers.
+	// +optional
+	Window *TimeWindow `json:"window,omitempty"`
+	// Target is the workload the evidence was read from.
+	// +optional
+	Target *InvestigationTarget `json:"target,omitempty"`
+	// Playbook is the procedure that applied.
+	// +optional
+	Playbook *PlaybookRef `json:"playbook,omitempty"`
+	// CatalogRevision identifies the query catalogue the evidence was read with.
+	// +optional
+	CatalogRevision string `json:"catalogRevision,omitempty"`
+	// Evidence holds one record per playbook query, E1… in playbook order.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=32
+	Evidence []EvidenceRecord `json:"evidence,omitempty"`
+	// Decision is the single next step the playbook allows.
+	// +optional
+	Decision *DecisionRecord `json:"decision,omitempty"`
+	// Timeline holds Kubernetes events about the target, oldest first. Their
+	// text is untrusted.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	Timeline []TimelineEvent `json:"timeline,omitempty"`
+	// TimelineState says whether the timeline is complete. Set when the
+	// investigation read evidence; absent for NoProcedure and NoTarget and in
+	// records written before the field existed.
+	// +optional
+	TimelineState TimelineState `json:"timelineState,omitempty"`
+}
+
+// TimeWindow is the closed range [start, end].
+type TimeWindow struct {
+	Start metav1.Time `json:"start"`
+	End   metav1.Time `json:"end"`
+}
+
+// InvestigationTarget is the Deployment an investigation read.
+type InvestigationTarget struct {
+	Namespace  string `json:"namespace"`
+	Deployment string `json:"deployment"`
+}
+
+// PlaybookRef names the playbook file an investigation used.
+type PlaybookRef struct {
+	ID      string `json:"id"`
+	Version int32  `json:"version"`
+	// Revision is the digest of the playbook file.
+	Revision string `json:"revision"`
+}
+
+// EvidenceRecord is one measurement. Value is a decimal string that parses
+// back to the measured float exactly; only an error class is kept, never a
+// source's error text.
+type EvidenceRecord struct {
+	ID      string `json:"id"`
+	QueryID string `json:"queryID"`
+	Source  string `json:"source"`
+	// +kubebuilder:validation:Enum=available;missing;error
+	State string `json:"state"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	Value string `json:"value,omitempty"`
+	// +optional
+	Unit string `json:"unit,omitempty"`
+	// ObservedAt is the time of the point the value came from.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+	// ErrorClass is set only when State is error: unreachable, timeout,
+	// bad_query, multiple_series, bad_response, not_a_number,
+	// source_disabled, forbidden, or not_attempted for a query that was not
+	// sent.
+	// +optional
+	ErrorClass string `json:"errorClass,omitempty"`
+}
+
+// DecisionRecord is the next step chosen from the evidence.
+type DecisionRecord struct {
+	// +kubebuilder:validation:Enum=action;query;none
+	Kind string `json:"kind"`
+	// +optional
+	ActionID string `json:"actionID,omitempty"`
+	// +optional
+	QueryID string `json:"queryID,omitempty"`
+	// Hypothesis is the playbook's text, cut to 512 characters.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	Hypothesis string `json:"hypothesis,omitempty"`
+	// Missing lists the evidence IDs that were not available.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	Missing []string `json:"missing,omitempty"`
+	// FailedCondition is the query ID of the condition that blocked the action.
+	// +optional
+	FailedCondition string `json:"failedCondition,omitempty"`
+}
+
+// TimelineEvent is one Kubernetes event, cleaned and cut. Its text is
+// untrusted.
+type TimelineEvent struct {
+	Time metav1.Time `json:"time"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	Type string `json:"type,omitempty"`
+	// Object is "<Kind>/<name>".
+	// +optional
+	// +kubebuilder:validation:MaxLength=320
+	Object string `json:"object,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	Reason string `json:"reason,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Message string `json:"message,omitempty"`
 }
 
 // Incident is one episode of an alert.
@@ -110,6 +275,7 @@ type IncidentStatus struct {
 // +kubebuilder:printcolumn:name="Service",type=string,JSONPath=`.spec.service`
 // +kubebuilder:printcolumn:name="AlertName",type=string,JSONPath=`.spec.alertName`
 // +kubebuilder:printcolumn:name="StartsAt",type=date,JSONPath=`.spec.startsAt`
+// +kubebuilder:printcolumn:name="Decision",type=string,JSONPath=`.status.investigation.decision.kind`
 type Incident struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

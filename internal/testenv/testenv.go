@@ -65,9 +65,13 @@ func Start(t *testing.T) (*envtest.Environment, *rest.Config, client.Client) {
 	crdDir := filepath.Join(repoRoot(t), "charts", "olorin", "crds")
 	shared.once.Do(func() {
 		shared.started.Store(true)
+		// Never an existing cluster, whatever USE_EXISTING_CLUSTER says:
+		// the tests install CRDs, create namespaces and run managers.
+		local := false
 		shared.env = &envtest.Environment{
 			CRDDirectoryPaths:     []string{crdDir},
 			ErrorIfCRDPathMissing: true,
+			UseExistingCluster:    &local,
 		}
 		shared.cfg, shared.err = shared.env.Start()
 		if shared.err != nil {

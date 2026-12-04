@@ -215,3 +215,17 @@ func TestStaleSampleIsMissingForCurrentStateQueries(t *testing.T) {
 		t.Errorf("sample 2 min before the window end is fresh: state %q", ev[2].State)
 	}
 }
+
+func TestIsClass(t *testing.T) {
+	for _, c := range []string{ClassUnreachable, ClassTimeout, ClassBadQuery, ClassMultipleSeries,
+		ClassBadResponse, ClassNotANumber, ClassSourceDisabled, ClassForbidden, "not_attempted"} {
+		if !IsClass(c) {
+			t.Errorf("IsClass(%q) = false", c)
+		}
+	}
+	for _, c := range []string{"", "Timeout", "connection refused", "x\ny"} {
+		if IsClass(c) {
+			t.Errorf("IsClass(%q) = true", c)
+		}
+	}
+}

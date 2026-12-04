@@ -1,0 +1,58 @@
+# Query catalogue for the investigation tests: the demo catalogue with live
+# sources. Ready replicas come from the Kubernetes API, the rest from Prometheus.
+queries:
+  - id: queue.oldest_message_age
+    unit: s
+    aggregate: last
+    description: Oldest message age
+    source: prometheus
+    expr: max(demo_queue_oldest_message_age_seconds{namespace="{{namespace}}"})
+  - id: queue.oldest_message_age_window_start
+    series: queue.oldest_message_age
+    unit: s
+    aggregate: first
+    description: Oldest message age at the start of the window
+    source: prometheus
+    expr: max(demo_queue_oldest_message_age_seconds{namespace="{{namespace}}"})
+  - id: queue.enqueue_rate
+    unit: msg/s
+    aggregate: avg
+    description: Average enqueue rate
+    source: prometheus
+    expr: sum(rate(demo_queue_enqueued_total{namespace="{{namespace}}"}[1m]))
+  - id: queue.dequeue_rate
+    unit: msg/s
+    aggregate: avg
+    description: Average dequeue rate
+    source: prometheus
+    expr: sum(rate(demo_queue_dequeued_total{namespace="{{namespace}}"}[1m]))
+  - id: worker.ready_replicas
+    unit: replicas
+    aggregate: last
+    description: Ready worker replicas
+    source: kubernetes
+    read: deployment.readyReplicas
+  - id: worker.busy_ratio
+    unit: ratio
+    aggregate: last
+    description: Share of workers busy
+    source: prometheus
+    expr: avg(demo_worker_busy{namespace="{{namespace}}",service="{{service}}"})
+  - id: database.connection_wait_p95
+    unit: ms
+    aggregate: last
+    description: Database connection wait p95
+    source: prometheus
+    expr: histogram_quantile(0.95, sum by (le) (rate(demo_pool_wait_milliseconds_bucket{namespace="{{namespace}}"}[1m])))
+  - id: database.connection_headroom
+    unit: connections
+    aggregate: last
+    description: Free database connections
+    source: prometheus
+    expr: sum(demo_pool_connections_free{namespace="{{namespace}}"})
+  - id: database.pool_connections_by_client
+    unit: connections
+    aggregate: last
+    description: Database pool connections by client
+    source: prometheus
+    expr: sum by (client) (demo_pool_connections_in_use{namespace="{{namespace}}"})

@@ -1,23 +1,56 @@
 package evidence
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
 
 	"github.com/meal/olorin/internal/yamlfile"
 )
 
-// Query is one catalogue entry: a fixed ID, unit and aggregate.
+// Sources a live query may read from.
+const (
+	SourcePrometheus = "prometheus"
+	SourceKubernetes = "kubernetes"
+)
+
+// DefaultMaxAge is how old the newest sample may be, relative to the end of
+// the window, for a measurement to count as the current state. An older
+// series is reported as missing rather than passed off as current.
+const DefaultMaxAge = 2 * time.Minute
+
+// kubernetesReads are the values a kubernetes query may read from a Deployment.
+var kubernetesReads = map[string]bool{
+	"deployment.readyReplicas":       true,
+	"deployment.desiredReplicas":     true,
+	"deployment.updatedReplicas":     true,
+	"deployment.unavailableReplicas": true,
+}
+
+// Query is one catalogue entry: a fixed ID, unit and aggregate. Source, Expr
+// and Read matter only to live collection; the replay ignores them.
 type Query struct {
 	ID          string `yaml:"id"`
 	Unit        string `yaml:"unit"`
 	Aggregate   string `yaml:"aggregate"`
 	Series      string `yaml:"series"` // series to read; defaults to ID
 	Description string `yaml:"description"`
+	Source      string `yaml:"source"`
+	Expr        string `yaml:"expr"` // PromQL template with {{namespace}}, {{service}}, {{deployment}}
+	Read        string `yaml:"read"` // Deployment field for kubernetes queries
+	// MaxAge comes from the `maxAge` key; DefaultMaxAge when absent.
+	MaxAge time.Duration `yaml:"-"`
 }
 
 // Catalog is the set of queries an installation allows.
 type Catalog struct {
-	byID map[string]Query
+	byID     map[string]Query
+	order    []string
+	revision string
 }
 
 var aggregates = map[string]bool{"first": true, "last": true, "min": true, "max": true, "avg": true}
@@ -25,13 +58,25 @@ var aggregates = map[string]bool{"first": true, "last": true, "min": true, "max"
 // LoadCatalog reads a query catalogue file.
 func LoadCatalog(path string) (*Catalog, error) {
 	var doc struct {
-		Queries []Query `yaml:"queries"`
+		Queries []struct {
+			Query  `yaml:",inline"`
+			MaxAge string `yaml:"maxAge"`
+		} `yaml:"queries"`
 	}
 	if err := yamlfile.Load(path, &doc); err != nil {
 		return nil, err
 	}
-	c := &Catalog{byID: make(map[string]Query, len(doc.Queries))}
-	for _, q := range doc.Queries {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	sum := sha256.Sum256(data)
+	c := &Catalog{
+		byID:     make(map[string]Query, len(doc.Queries)),
+		revision: "sha256:" + hex.EncodeToString(sum[:])[:12],
+	}
+	for _, raw := range doc.Queries {
+		q := raw.Query
 		switch {
 		case q.ID == "":
 			return nil, fmt.Errorf("%s: query without id", path)
@@ -43,10 +88,19 @@ func LoadCatalog(path string) (*Catalog, error) {
 		if _, dup := c.byID[q.ID]; dup {
 			return nil, fmt.Errorf("%s: duplicate query %q", path, q.ID)
 		}
+		q.MaxAge = DefaultMaxAge
+		if raw.MaxAge != "" {
+			d, err := time.ParseDuration(raw.MaxAge)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("%s: query %q has invalid maxAge %q", path, q.ID, raw.MaxAge)
+			}
+			q.MaxAge = d
+		}
 		if q.Series == "" {
 			q.Series = q.ID
 		}
 		c.byID[q.ID] = q
+		c.order = append(c.order, q.ID)
 	}
 	return c, nil
 }
@@ -55,4 +109,106 @@ func LoadCatalog(path string) (*Catalog, error) {
 func (c *Catalog) Query(id string) (Query, bool) {
 	q, ok := c.byID[id]
 	return q, ok
+}
+
+// Queries returns the catalogue entries in file order.
+func (c *Catalog) Queries() []Query {
+	out := make([]Query, 0, len(c.order))
+	for _, id := range c.order {
+		out = append(out, c.byID[id])
+	}
+	return out
+}
+
+// Revision identifies the catalogue file's exact content: "sha256:" and the
+// first 12 hex digits of the digest of its bytes.
+func (c *Catalog) Revision() string { return c.revision }
+
+var placeholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+
+var knownPlaceholders = map[string]bool{"{{namespace}}": true, "{{service}}": true, "{{deployment}}": true}
+
+// strayBraces returns the offset of the first "{{" that does not start a
+// known placeholder or "}}" that does not end one, or -1. Overlapping pairs
+// count, so "{{namespace}}}" and "{{{namespace}}" are both refused.
+func strayBraces(expr string) int {
+	for i := 0; i+1 < len(expr); i++ {
+		switch expr[i : i+2] {
+		case "{{":
+			if !knownAt(expr[i:], strings.HasPrefix) {
+				return i
+			}
+		case "}}":
+			if !knownAt(expr[:i+2], strings.HasSuffix) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// knownAt reports whether at(s, p) holds for one of the known placeholders p.
+func knownAt(s string, at func(s, p string) bool) bool {
+	for p := range knownPlaceholders {
+		if at(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckLive applies the rules only the operator needs: every query names a
+// source, carries what that source reads and has a description. The error
+// names the query.
+func (c *Catalog) CheckLive() error {
+	for _, id := range c.order {
+		q := c.byID[id]
+		switch q.Source {
+		case SourcePrometheus:
+			if q.Expr == "" {
+				return fmt.Errorf("query %q: source prometheus needs expr", id)
+			}
+			if q.Read != "" {
+				return fmt.Errorf("query %q: has both expr and read", id)
+			}
+			for _, p := range placeholder.FindAllString(q.Expr, -1) {
+				if !knownPlaceholders[p] {
+					return fmt.Errorf("query %q: unknown placeholder %s", id, p)
+				}
+			}
+			if i := strayBraces(q.Expr); i >= 0 {
+				return fmt.Errorf("query %q: %q at byte %d of expr is not part of {{namespace}}, {{service}} or {{deployment}}", id, q.Expr[i:i+2], i)
+			}
+		case SourceKubernetes:
+			if q.Read == "" {
+				return fmt.Errorf("query %q: source kubernetes needs read", id)
+			}
+			if q.Expr != "" {
+				return fmt.Errorf("query %q: has both expr and read", id)
+			}
+			if !kubernetesReads[q.Read] {
+				return fmt.Errorf("query %q: unknown read %q", id, q.Read)
+			}
+		case "":
+			return fmt.Errorf("query %q: no source", id)
+		default:
+			return fmt.Errorf("query %q: unknown source %q", id, q.Source)
+		}
+		if q.Description == "" {
+			// The description is what a brief shows for the measurement.
+			return fmt.Errorf("query %q: no description", id)
+		}
+	}
+	return nil
+}
+
+// Expand replaces the placeholders in the query's expression with the
+// target's names. It is plain text replacement; names are validated where the
+// configuration is loaded.
+func (q Query) Expand(t Target) string {
+	return strings.NewReplacer(
+		"{{namespace}}", t.Namespace,
+		"{{service}}", t.Service,
+		"{{deployment}}", t.Deployment,
+	).Replace(q.Expr)
 }

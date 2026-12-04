@@ -3,6 +3,7 @@ package replay
 import (
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -271,5 +272,20 @@ func TestAlertMatchingNoProcedureStillYieldsBrief(t *testing.T) {
 	out := run(t, Config{IncidentsDir: dir, KnowledgeDir: c.KnowledgeDir}, "worker-capacity")
 	if !strings.Contains(out, "Procedure: no matching procedure.") || strings.Contains(out, "→") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestReplayImportsNoClusterClients(t *testing.T) {
+	t.Chdir("../..")
+	out, err := exec.Command("go", "list", "-deps", "./cmd/replay").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range strings.Fields(string(out)) {
+		for _, bad := range []string{"k8s.io/", "sigs.k8s.io/", "github.com/prometheus/"} {
+			if strings.HasPrefix(p, bad) {
+				t.Errorf("cmd/replay depends on %s", p)
+			}
+		}
 	}
 }

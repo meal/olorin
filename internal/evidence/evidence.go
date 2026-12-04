@@ -33,5 +33,6 @@ type Evidence struct {
 	Unit       string
 	State      State
 	Link       string
-	Detail     string // error text when State is StateError
+	Detail     string // underlying error text when State is StateError; for logs only, never stored or rendered
+	ErrorClass string // one of the Class* constants when State is StateError on a live source
 }

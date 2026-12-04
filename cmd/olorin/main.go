@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,16 +11,26 @@ import (
 	"os"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/brief"
 	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/operator"
 )
 
 const usage = `usage: olorin controller --config <file> [flags]
+       olorin brief <incident> [flags]
 
 commands:
   controller   run the webhook receiver and the Incident controller
+  brief        print the brief of an investigated Incident
 
 flags of controller:
   --config <file>        operator configuration (required)
@@ -28,15 +39,27 @@ flags of controller:
   --metrics-addr <addr>  metrics listen address, "0" disables (default :8081)
   --health-addr <addr>   health probe listen address, "" disables (default :8082)
   --leader-elect         elect one active controller among replicas
+  --knowledge <dir>      query catalogue and playbooks; enables investigations
+                         (default $OLORIN_KNOWLEDGE; empty: no investigations)
+
+flags of brief:
+  --namespace <name>     namespace of the Incident (default $POD_NAMESPACE)
+  --knowledge <dir>      query catalogue and playbooks (default $OLORIN_KNOWLEDGE)
+  --kubeconfig <file>    client configuration (default: in-cluster, else the
+                         default kubeconfig)
 `
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run executes one command line and returns the process exit code: 0 on a
-// clean stop, 1 on a runtime or configuration error, 2 on a usage error.
-func run(args []string, stderr io.Writer) int {
+// clean stop or a printed brief, 1 on a runtime or configuration error, 2 on
+// a usage error. Only a brief writes to stdout.
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "brief" {
+		return runBrief(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "controller" {
 		_, _ = fmt.Fprint(stderr, usage)
 		return 2
@@ -51,6 +74,7 @@ func run(args []string, stderr io.Writer) int {
 		metricsAddr = fs.String("metrics-addr", ":8081", "metrics listen address")
 		healthAddr  = fs.String("health-addr", ":8082", "health probe listen address")
 		leaderElect = fs.Bool("leader-elect", false, "elect one active controller")
+		knowledge   = fs.String("knowledge", os.Getenv("OLORIN_KNOWLEDGE"), "knowledge directory")
 	)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -60,14 +84,114 @@ func run(args []string, stderr io.Writer) int {
 		return 2
 	}
 
-	if err := runController(*configPath, *namespace, *webhookAddr, *metricsAddr, *healthAddr, *leaderElect); err != nil {
+	opts := operator.Options{
+		Namespace: *namespace, WebhookAddr: *webhookAddr, MetricsAddr: *metricsAddr, HealthAddr: *healthAddr,
+		LeaderElect: *leaderElect,
+	}
+	if err := runController(*configPath, *knowledge, opts); err != nil {
 		_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func runController(configPath, namespace, webhookAddr, metricsAddr, healthAddr string, leaderElect bool) error {
+// runBrief prints the brief of one stored investigation. Nothing reaches
+// stdout unless the whole brief rendered.
+func runBrief(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("brief", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		namespace  = fs.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the Incident")
+		knowledge  = fs.String("knowledge", os.Getenv("OLORIN_KNOWLEDGE"), "knowledge directory")
+		kubeconfig = fs.String("kubeconfig", "", "client configuration file")
+	)
+	// The incident name comes first or last; flags may follow either way.
+	var names []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		names, rest = append(names, fs.Arg(0)), fs.Args()[1:]
+	}
+	switch {
+	case len(names) == 0:
+		_, _ = fmt.Fprintf(stderr, "an incident name is required\n%s", usage)
+		return 2
+	case len(names) > 1:
+		_, _ = fmt.Fprintf(stderr, "unexpected argument %q\n%s", names[1], usage)
+		return 2
+	}
+
+	out, err := briefText(names[0], *namespace, *knowledge, *kubeconfig)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
+		return 1
+	}
+	_, _ = io.WriteString(stdout, out)
+	return 0
+}
+
+func briefText(name, namespace, knowledgeDir, kubeconfig string) (string, error) {
+	if namespace == "" {
+		return "", errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
+	}
+	if knowledgeDir == "" {
+		return "", errors.New("--knowledge or OLORIN_KNOWLEDGE is required")
+	}
+	know, err := investigate.LoadKnowledge(knowledgeDir)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := clientConfig(kubeconfig)
+	if err != nil {
+		return "", fmt.Errorf("load Kubernetes client configuration: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return "", err
+	}
+	// An uncached client: one `get` of one Incident, nothing watched or listed.
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return "", err
+	}
+	var inc v1alpha1.Incident
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: name}, &inc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("incident %q not found in namespace %q", name, namespace)
+		}
+		return "", fmt.Errorf("read incident %q: %w", name, err)
+	}
+	b, err := investigate.Brief(&inc, know)
+	if errors.Is(err, investigate.ErrNoInvestigation) {
+		return "", fmt.Errorf("incident %s has no investigation yet", name)
+	}
+	if err != nil {
+		return "", fmt.Errorf("incident %s: %w", name, err)
+	}
+	return brief.Render(b)
+}
+
+// clientConfig is the file when one is named, else the in-cluster
+// configuration, else the default kubeconfig loading rules.
+func clientConfig(kubeconfig string) (*rest.Config, error) {
+	if kubeconfig != "" {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	}
+	if cfg, err := rest.InClusterConfig(); err == nil {
+		return cfg, nil
+	}
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
+}
+
+// runController loads the configuration and the knowledge, checks that the
+// knowledge can apply to the configuration, then runs the manager described
+// by opts until a signal stops it.
+func runController(configPath, knowledgeDir string, opts operator.Options) error {
 	if configPath == "" {
 		return errors.New("--config is required")
 	}
@@ -75,20 +199,26 @@ func runController(configPath, namespace, webhookAddr, metricsAddr, healthAddr s
 	if err != nil {
 		return err
 	}
-	if namespace == "" {
+	opts.Config = cfg
+	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
+	if knowledgeDir != "" {
+		if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {
+			return err
+		}
+		// Refused here, before any cluster is contacted.
+		if err := investigate.CheckApplicable(opts.Knowledge, cfg, ctrl.Log.WithName("knowledge")); err != nil {
+			return err
+		}
+	}
+	if opts.Namespace == "" {
 		return errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
 	}
 
-	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
 	restCfg, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("load Kubernetes client configuration: %w", err)
 	}
-	mgr, err := operator.New(restCfg, operator.Options{
-		Namespace: namespace, Config: cfg,
-		WebhookAddr: webhookAddr, MetricsAddr: metricsAddr, HealthAddr: healthAddr,
-		LeaderElect: leaderElect,
-	})
+	mgr, err := operator.New(restCfg, opts)
 	if err != nil {
 		return err
 	}

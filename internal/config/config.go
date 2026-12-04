@@ -4,33 +4,58 @@ package config
 
 import (
 	"fmt"
+	"net/url"
+	"os"
+	"regexp"
 	"time"
 
 	"github.com/meal/olorin/internal/yamlfile"
+	"go.yaml.in/yaml/v4"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // maxStoredLabels bounds how many alert label keys a source may store.
 const maxStoredLabels = 16
 
+// serviceName bounds a service name to characters that are safe to substitute
+// into a query as plain text: no quotes, braces or whitespace.
+var serviceName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+
 // Config is the validated operator configuration.
 type Config struct {
 	Retention        time.Duration
 	MaxOpenIncidents int
 	Sources          []Source
+	// Prometheus is nil when the file has no evidence.prometheus block.
+	Prometheus *Prometheus
+}
+
+// Prometheus is where the operator queries metrics. TokenFile is optional.
+type Prometheus struct {
+	URL       string `yaml:"url"`
+	TokenFile string `yaml:"tokenFile"`
+}
+
+// Service is one workload a source may raise incidents for. Namespace and
+// Deployment are substituted into queries and used to read the workload, so
+// both are DNS labels; Deployment defaults to Name.
+type Service struct {
+	Name       string `yaml:"name"`
+	Namespace  string `yaml:"namespace"`
+	Deployment string `yaml:"deployment"`
 }
 
 // Source is one webhook sender. Cluster and Environment are the identity every
 // incident from it carries; they never come from the alert.
 type Source struct {
-	Name         string   `yaml:"name"`
-	Type         string   `yaml:"type"`
-	TokenFile    string   `yaml:"tokenFile"`
-	Cluster      string   `yaml:"cluster"`
-	Environment  string   `yaml:"environment"`
-	ServiceLabel string   `yaml:"serviceLabel"`
-	Services     []string `yaml:"services"`
-	StoredLabels []string `yaml:"storedLabels"`
+	Name         string    `yaml:"name"`
+	Type         string    `yaml:"type"`
+	TokenFile    string    `yaml:"tokenFile"`
+	Cluster      string    `yaml:"cluster"`
+	Environment  string    `yaml:"environment"`
+	ServiceLabel string    `yaml:"serviceLabel"`
+	Services     []Service `yaml:"services"`
+	StoredLabels []string  `yaml:"storedLabels"`
 }
 
 // file is the on-disk shape; retention is a string so a bad value is reported
@@ -39,6 +64,9 @@ type file struct {
 	Retention        string   `yaml:"retention"`
 	MaxOpenIncidents int      `yaml:"maxOpenIncidents"`
 	Sources          []Source `yaml:"sources"`
+	Evidence         *struct {
+		Prometheus *Prometheus `yaml:"prometheus"`
+	} `yaml:"evidence"`
 }
 
 // Load reads and validates the configuration at path. Every error names the
@@ -46,6 +74,9 @@ type file struct {
 func Load(path string) (*Config, error) {
 	var f file
 	if err := yamlfile.Load(path, &f); err != nil {
+		if hint := oldServicesForm(path); hint != nil {
+			return nil, hint
+		}
 		return nil, err
 	}
 	cfg, err := f.validate()
@@ -53,6 +84,33 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+// oldServicesForm reports a services entry written as a plain string, the
+// form before services became objects, so the error names the field instead
+// of a YAML construction failure. It returns nil when there is no such entry.
+func oldServicesForm(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var probe struct {
+		Sources []struct {
+			Services []yaml.Node `yaml:"services"`
+		} `yaml:"sources"`
+	}
+	if yaml.Load(data, &probe) != nil {
+		return nil
+	}
+	for i, src := range probe.Sources {
+		for j, n := range src.Services {
+			if n.Kind != yaml.MappingNode {
+				return fmt.Errorf("%s: sources[%d].services[%d]: must be an object with name and namespace; "+
+					"services is no longer a list of names (see the README configuration section)", path, i, j)
+			}
+		}
+	}
+	return nil
 }
 
 func (f *file) validate() (*Config, error) {
@@ -80,7 +138,34 @@ func (f *file) validate() (*Config, error) {
 		}
 		seen[s.Name] = true
 	}
-	return &Config{Retention: retention, MaxOpenIncidents: f.MaxOpenIncidents, Sources: f.Sources}, nil
+	cfg := &Config{Retention: retention, MaxOpenIncidents: f.MaxOpenIncidents, Sources: f.Sources}
+	if f.Evidence != nil && f.Evidence.Prometheus != nil {
+		if err := f.Evidence.Prometheus.validate(); err != nil {
+			return nil, err
+		}
+		cfg.Prometheus = f.Evidence.Prometheus
+	}
+	return cfg, nil
+}
+
+func (p *Prometheus) validate() error {
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return fmt.Errorf("evidence.prometheus.url: %q is not a URL: %w", p.URL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("evidence.prometheus.url: %q must start with http:// or https://", p.URL)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("evidence.prometheus.url: %q has no host", p.URL)
+	}
+	if u.User != nil {
+		return fmt.Errorf("evidence.prometheus.url: must not contain user info; use tokenFile for credentials")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("evidence.prometheus.url: must not contain a query string or fragment")
+	}
+	return nil
 }
 
 func (s *Source) validate(i int) error {
@@ -103,8 +188,40 @@ func (s *Source) validate(i int) error {
 	if len(s.Services) == 0 {
 		return fmt.Errorf("sources[%d].services: at least one service is required", i)
 	}
+	seen := map[string]bool{}
+	for j := range s.Services {
+		svc := &s.Services[j]
+		if err := svc.validate(); err != nil {
+			return fmt.Errorf("sources[%d].services[%d].%w", i, j, err)
+		}
+		if seen[svc.Name] {
+			return fmt.Errorf("sources[%d].services[%d].name: duplicate service name %q", i, j, svc.Name)
+		}
+		seen[svc.Name] = true
+	}
 	if len(s.StoredLabels) > maxStoredLabels {
 		return fmt.Errorf("sources[%d].storedLabels: %d entries, at most %d allowed", i, len(s.StoredLabels), maxStoredLabels)
+	}
+	return nil
+}
+
+// validate checks the service and defaults Deployment to Name. The error
+// starts with the field name.
+func (v *Service) validate() error {
+	if !serviceName.MatchString(v.Name) {
+		return fmt.Errorf("name: %q must match %s", v.Name, serviceName)
+	}
+	if v.Namespace == "" {
+		return fmt.Errorf("namespace: must not be empty")
+	}
+	if errs := validation.IsDNS1123Label(v.Namespace); len(errs) > 0 {
+		return fmt.Errorf("namespace: %q is not a DNS label: %s", v.Namespace, errs[0])
+	}
+	if v.Deployment == "" {
+		v.Deployment = v.Name
+	}
+	if errs := validation.IsDNS1123Label(v.Deployment); len(errs) > 0 {
+		return fmt.Errorf("deployment: %q is not a DNS label: %s (set deployment explicitly)", v.Deployment, errs[0])
 	}
 	return nil
 }
@@ -121,10 +238,17 @@ func (c *Config) Source(name string) (*Source, bool) {
 
 // AllowsService reports whether the source accepts alerts for service.
 func (s *Source) AllowsService(service string) bool {
-	for _, allowed := range s.Services {
-		if allowed == service {
-			return true
+	_, ok := s.Service(service)
+	return ok
+}
+
+// Service returns the configured service with the given name; Deployment is
+// already defaulted.
+func (s *Source) Service(name string) (Service, bool) {
+	for _, svc := range s.Services {
+		if svc.Name == name {
+			return svc, true
 		}
 	}
-	return false
+	return Service{}, false
 }

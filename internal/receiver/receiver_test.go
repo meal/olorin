@@ -72,7 +72,7 @@ func newHarness(t *testing.T, maxOpen int) *harness {
 		Sources: []config.Source{{
 			Name: sourceName, Type: "grafana", TokenFile: h.tokenFile,
 			Cluster: "demo", Environment: "staging", ServiceLabel: "service",
-			Services: []string{"demo-worker"}, StoredLabels: []string{"alertname", "service", "shard"},
+			Services: []config.Service{{Name: "demo-worker", Namespace: "staging-demo"}}, StoredLabels: []string{"alertname", "service", "shard"},
 		}},
 	}
 	h.metrics = NewMetrics(prometheus.NewRegistry())

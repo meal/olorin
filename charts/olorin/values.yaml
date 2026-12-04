@@ -18,8 +18,19 @@ config:
       cluster: example
       environment: staging
       serviceLabel: service
-      services: [example-service]
+      services: [{name: example-service, namespace: example}]
       storedLabels: [alertname, service]
+
+# The knowledge the operator investigates with: the query catalogue and the
+# playbooks, as the text of the files, byte for byte (the operator and
+# `olorin brief` identify them by file hash). Set them from files; the
+# playbooks key is the file name, its dots escaped:
+#   --set-file knowledge.queries=my-knowledge/queries.yaml
+#   --set-file 'knowledge.playbooks.my-playbook\.yaml=my-knowledge/playbooks/my-playbook.yaml'
+# Both empty (the default): the operator starts no investigations.
+knowledge:
+  queries: ""
+  playbooks: {}
 
 tokens:
   # Name of an existing Secret holding one key per source token file.

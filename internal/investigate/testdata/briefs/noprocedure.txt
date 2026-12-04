@@ -1,0 +1,19 @@
+Incident: DiskFull · demo-worker · staging
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:01Z
+
+Impact: No procedure matches this alert, so its impact has not been assessed.
+
+Facts: none
+
+Hypothesis: none
+
+Missing evidence: none
+
+Timeline: none
+
+Procedure: no matching procedure.
+History: No verified precedent.
+
+Next step: none.
+
+Evidence: none
