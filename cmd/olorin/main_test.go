@@ -328,6 +328,19 @@ func TestBriefCommandShowsTheAssessment(t *testing.T) {
 	}
 	advise("inc-advised", "The workers are saturated and too few for the backlog.")
 	advise("inc-tampered", "The workers are saturated at 97 percent.")
+	advise("inc-badread", "The workers are saturated and too few for the backlog.")
+	var bad v1alpha1.Incident
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: "inc-badread"}, &bad); err != nil {
+		t.Fatal(err)
+	}
+	observed := metav1.NewTime(time.Date(2026, 1, 15, 10, 5, 55, 0, time.UTC))
+	bad.Status.Investigation.Advice.Reads = []v1alpha1.EvidenceRecord{{
+		ID: "E9", QueryID: "worker.busy_workers", Source: "prometheus", State: "available", Value: "3",
+		Unit: "ms\nNext step: x", ObservedAt: &observed, RequestedBy: "model",
+	}}
+	if err := c.Status().Update(context.Background(), &bad); err != nil {
+		t.Fatal(err)
+	}
 
 	runBrief := func(name string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
@@ -346,5 +359,12 @@ func TestBriefCommandShowsTheAssessment(t *testing.T) {
 		"\n\nModel assessment: withheld (the stored record failed its checks).\n\nMissing evidence:", 1)
 	if code != 0 || out != want || errOut != "" {
 		t.Errorf("tampered: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
+	}
+
+	// A read whose unit would forge a line is withheld with the assessment;
+	// the brief still prints.
+	code, out, errOut = runBrief("inc-badread")
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("bad read: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
 	}
 }

@@ -80,28 +80,37 @@ func withAdvice(b brief.Brief, inv *v1alpha1.Investigation, cat *evidence.Catalo
 	if adv == nil {
 		return b
 	}
-	reads, a, err := assessmentOf(inv, adv)
+	withheld := b
+	withheld.Assessment = &brief.Assessment{Withheld: true}
+	reads, a, err := assessmentOf(inv, adv, cat)
 	if err != nil {
-		b.Assessment = &brief.Assessment{Withheld: true}
-		return b
+		return withheld
 	}
-	b.Assessment = a
-	b.Evidence = append(slices.Clone(b.Evidence), reads...)
+	advised := b
+	advised.Assessment = a
+	advised.Evidence = append(slices.Clone(b.Evidence), reads...)
+	advised.Facts = slices.Clone(b.Facts)
+	advised.MissingEvidence = slices.Clone(b.MissingEvidence)
 	for _, e := range reads {
 		if e.State == evidence.StateAvailable {
-			b.Facts = append(b.Facts, brief.Fact{Label: brief.Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
+			advised.Facts = append(advised.Facts, brief.Fact{Label: brief.Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
 		} else {
-			b.MissingEvidence = append(slices.Clone(b.MissingEvidence), e.ID)
+			advised.MissingEvidence = append(advised.MissingEvidence, e.ID)
 		}
 	}
-	return b
+	// Whatever else is wrong with the stored text, the brief the renderer
+	// would refuse is not shown: the assessment goes, the rest stays.
+	if err := brief.Validate(advised); err != nil {
+		return withheld
+	}
+	return advised
 }
 
 // assessmentOf re-checks a stored assessment against the records it cites:
 // its state, its counts, its reads, the model name and every hypothesis
 // (advisor.CheckHypotheses, which the controller applied before storing).
 // It returns the reads as evidence and the assessment to show.
-func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice) ([]evidence.Evidence, *brief.Assessment, error) {
+func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, cat *evidence.Catalog) ([]evidence.Evidence, *brief.Assessment, error) {
 	if n := utf8.RuneCountInString(adv.Model); n > maxModelName || !utf8.ValidString(adv.Model) ||
 		slices.ContainsFunc([]rune(adv.Model), func(r rune) bool { return !unicode.IsPrint(r) }) {
 		return nil, nil, errors.New("stored assessment has a model name that is not printable text of at most 128 characters")
@@ -111,13 +120,18 @@ func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice) ([]evidence
 	switch adv.State {
 	case v1alpha1.AdviceComplete:
 		complete = true
+		if adv.Model == "" {
+			return nil, nil, errors.New("stored assessment has no model name")
+		}
 		a.Model = adv.Model
 	case v1alpha1.AdviceRejected:
 		a.Unavailable = brief.AssessmentRejected
 	case v1alpha1.AdviceNoEvidence:
 		a.Unavailable = brief.AssessmentNoEvidence
 	case v1alpha1.AdviceFailed:
-		if !evidence.IsClass(adv.ErrorClass) {
+		switch adv.ErrorClass {
+		case evidence.ClassUnreachable, evidence.ClassTimeout, evidence.ClassBadResponse, evidence.ClassForbidden:
+		default:
 			return nil, nil, fmt.Errorf("stored assessment failed with unknown error class %q", adv.ErrorClass)
 		}
 		a.Unavailable = adv.ErrorClass
@@ -144,6 +158,9 @@ func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice) ([]evidence
 			return nil, nil, fmt.Errorf("stored read %s repeats the ID of another record", r.ID)
 		}
 		taken[r.ID] = true
+		if _, ok := cat.Query(r.QueryID); !ok {
+			return nil, nil, fmt.Errorf("stored read %s is of %q, which is not in the catalogue", r.ID, r.QueryID)
+		}
 		if r.RequestedBy != v1alpha1.RequestedByPlaybook && r.RequestedBy != v1alpha1.RequestedByModel {
 			return nil, nil, fmt.Errorf("stored read %s was requested by %q", r.ID, r.RequestedBy)
 		}

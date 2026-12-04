@@ -190,7 +190,7 @@ func Validate(b Brief) error {
 	}
 	// Records read for the assessment may fail without touching the
 	// decision: only the investigation's own count against an action.
-	ownMissing := 0
+	var ownMissing []string
 	for _, id := range b.MissingEvidence {
 		e, ok := byID[id]
 		if !ok {
@@ -200,7 +200,7 @@ func Validate(b Brief) error {
 			return fmt.Errorf("evidence %s is listed as missing but is available", id)
 		}
 		if e.RequestedBy == "" {
-			ownMissing++
+			ownMissing = append(ownMissing, id)
 		}
 	}
 	if err := checkText("next step", b.NextStep.Summary, nil, false); err != nil {
@@ -221,8 +221,8 @@ func Validate(b Brief) error {
 		switch {
 		case own == 0:
 			return fmt.Errorf("an action cannot be proposed without evidence")
-		case ownMissing > 0:
-			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
+		case len(ownMissing) > 0:
+			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", ownMissing)
 		case b.NextStep.Withheld:
 			if b.NextStep.ID == "" || b.NextStep.Action != nil || b.NextStep.Verify != nil {
 				return fmt.Errorf("a withheld action must name its ID and carry no typed action or verification")

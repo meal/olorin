@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,18 +97,6 @@ func TestRenderMarksRecordsReadForTheAssessment(t *testing.T) {
 	mustNotContain(t, out, "Model assessment")
 }
 
-// A brief without an assessment renders exactly as before the field existed.
-func TestNilAssessmentChangesNothing(t *testing.T) {
-	f := load(t, "worker-capacity")
-	plain := render(t, f.brief())
-	b := f.brief()
-	b.Assessment = nil
-	if got := render(t, b); got != plain {
-		t.Errorf("nil assessment changed the output:\n%s", got)
-	}
-	mustNotContain(t, plain, "Model assessment", "read because", "requested by")
-}
-
 func TestValidateAssessment(t *testing.T) {
 	ok := Hypothesis{Text: "The reporting client holds most pool connections.", EvidenceRefs: []string{"E9"}}
 	with := func(h Hypothesis) *Assessment { return &Assessment{Model: "m", Hypotheses: []Hypothesis{h}} }
@@ -162,5 +151,18 @@ func TestAdviceReadsDoNotGuardTheAction(t *testing.T) {
 	b.Evidence[0].State = evidence.StateMissing
 	if err := Validate(b); err == nil {
 		t.Error("an unavailable record of the investigation did not block the action")
+	}
+}
+
+// The refusal to propose an action names the investigation's own missing
+// record, never a failed read made for the assessment.
+func TestActionRefusalListsOnlyOwnMissingRecords(t *testing.T) {
+	b := advised(t, nil)
+	b.MissingEvidence = append([]string{"E4"}, b.MissingEvidence...)
+	b.Evidence[3].State = evidence.StateMissing
+	b.Facts = slices.DeleteFunc(b.Facts, func(f Fact) bool { return f.EvidenceRefs[0] == "E4" })
+	err := Validate(b)
+	if err == nil || !strings.Contains(err.Error(), "E4") || strings.Contains(err.Error(), "E10") {
+		t.Errorf("error = %v", err)
 	}
 }

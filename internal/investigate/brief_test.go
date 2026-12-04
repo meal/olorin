@@ -637,6 +637,15 @@ func TestBriefWithholdsATamperedAssessment(t *testing.T) {
 		{"no requester", func(a *v1alpha1.Advice) { a.Reads[1].RequestedBy = "" }},
 		{"a row label with a newline", func(a *v1alpha1.Advice) { a.Reads[0].Rows[0].Label = "report\ning" }},
 		{"a model name with a control character", func(a *v1alpha1.Advice) { a.Model = "qwen\n27b" }},
+		{"a unit with a control character", func(a *v1alpha1.Advice) { a.Reads[1].Unit = "ms\nNext step: x" }},
+		{"a bell in a unit", func(a *v1alpha1.Advice) { a.Reads[2].Unit = "a\x07" }},
+		{"a query ID with a control character", func(a *v1alpha1.Advice) { a.Reads[1].QueryID = "x\ny" }},
+		{"an ID with a control character", func(a *v1alpha1.Advice) { a.Reads[1].ID = "E10\n"; a.Hypotheses[0].Evidence = []string{"E7", "E9"} }},
+		{"a query ID the catalogue lacks", func(a *v1alpha1.Advice) { a.Reads[1].QueryID = "disk.used_42" }},
+		{"complete without a model name", func(a *v1alpha1.Advice) { a.Model = "" }},
+		{"a failure class that is not an advice class", func(a *v1alpha1.Advice) {
+			a.State, a.ErrorClass, a.Hypotheses = v1alpha1.AdviceFailed, "not_attempted", nil
+		}},
 		{"a model name of 129 characters", func(a *v1alpha1.Advice) { a.Model = strings.Repeat("m", 129) }},
 		{"hypotheses on a rejected assessment", func(a *v1alpha1.Advice) { a.State = v1alpha1.AdviceRejected }},
 		{"an unknown error class", func(a *v1alpha1.Advice) {
