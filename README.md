@@ -556,14 +556,17 @@ Once the images are built, a run takes about two to two and a half minutes on
 a laptop, most of it waiting for scenario A's symptom; the first run also
 downloads the kind node image and Prometheus.
 
-With `KEEP_CLUSTER=1` the cluster is kept, also after a failure, and the run
-prints an `export KUBECONFIG=…` line for its own kubeconfig and the command
-that deletes the cluster and the run's temporary directory, which also holds
-the posted alert payloads and the Helm values file. The next run deletes a
-kept `olorin-demo` cluster before it starts. Otherwise the cluster is deleted when the run ends,
-also on failure and on Ctrl-C. Like `make e2e` it never reads or writes
-`~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job on before
-scenario A, so A must fail: it shows the checks can fail.
+With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
+then scales Prometheus back to one replica and `demo-reporting` to zero
+(scenario C leaves them the other way round), and prints the commands that
+list the Incidents and run `olorin brief <incident>` in the operator pod, an
+`export KUBECONFIG=…` line for its own kubeconfig, and the command that
+deletes the cluster and the run's temporary directory, which also holds the
+posted alert payloads and the Helm values file. The next run deletes a kept
+`olorin-demo` cluster before it starts. Otherwise the cluster is deleted when
+the run ends, also on failure and on Ctrl-C. Like `make e2e` it never reads
+or writes `~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job
+on before scenario A, so A must fail: it shows the checks can fail.
 
 ## Layout
 

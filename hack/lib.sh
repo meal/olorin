@@ -9,7 +9,8 @@
 #   NAMESPACE, RELEASE, SOURCE   operator namespace, Helm release, source name
 #   PF_PID="" CLUSTER_CREATED="" PF_LOG="$WORK/port-forward.log" PORT=""
 #   KEEP_ON_EXIT    non-empty: leave the cluster (and $WORK) on exit
-# and defines diagnostics(), which fail() calls.
+# and defines diagnostics(), which fail() calls, and optionally on_keep(),
+# which cleanup calls before it reports a kept cluster.
 
 kind() { go run "sigs.k8s.io/kind@${KIND_VERSION}" "$@"; }
 
@@ -26,6 +27,11 @@ cleanup() {
   trap - EXIT INT TERM
   stop_pf
   if [ -n "$CLUSTER_CREATED" ] && [ -n "${KEEP_ON_EXIT:-}" ]; then
+    # A script may restore its workload and print more commands first; that
+    # is best effort and never changes the exit status.
+    if declare -F on_keep >/dev/null; then
+      on_keep || true
+    fi
     echo "$NAME: kept kind cluster '$CLUSTER'. Use it with:"
     echo "  export KUBECONFIG=$KUBECONFIG"
     echo "Delete it with:"

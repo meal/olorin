@@ -56,6 +56,22 @@ case "$BREAK" in
 esac
 
 diagnostics() {
+# on_keep runs when KEEP_CLUSTER=1 leaves the cluster: it brings the workload
+# back to its default (Prometheus up, reporting off; scenario C ends with the
+# opposite) and prints how to look at the Incidents and their briefs. Best
+# effort: lib.sh's cleanup ignores its failures and keeps the run's status.
+on_keep() {
+  kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=1 --request-timeout=20s >/dev/null 2>&1 ||
+    echo "$NAME: could not scale prometheus back to 1" >&2
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-reporting --replicas=0 --request-timeout=20s >/dev/null 2>&1 ||
+    echo "$NAME: could not scale demo-reporting back to 0" >&2
+  echo "$NAME: Prometheus is scaled back to 1 and demo-reporting to 0."
+  echo "List the Incidents with:"
+  printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.meal.github.io\n' "$KUBECONFIG" "$NAMESPACE"
+  echo "Print the brief of one with:"
+  printf '  KUBECONFIG=%q kubectl -n %q exec deploy/%q -- /olorin brief <incident>\n' "$KUBECONFIG" "$NAMESPACE" "$RELEASE"
+}
+
   echo "---- diagnostics ----" >&2
   kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
   kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
