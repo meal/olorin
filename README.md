@@ -551,8 +551,8 @@ make demo-e2e                  # builds both images, runs all three scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 
-Once the images are built, a run takes about two to two and a half minutes on
-a laptop, most of it waiting for scenario A's symptom; the first run also
+Once the images are built, a run takes about two and a half to three minutes
+on a laptop, most of it waiting for scenario A's symptom; the first run also
 downloads the kind node image and Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
