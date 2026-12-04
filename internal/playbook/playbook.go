@@ -147,8 +147,14 @@ func (pb *Playbook) validate(cat *evidence.Catalog) error {
 		if listed[id] {
 			return fmt.Errorf("evidence query %q is listed twice", id)
 		}
-		if _, ok := cat.Query(id); !ok {
+		q, ok := cat.Query(id)
+		if !ok {
 			return fmt.Errorf("evidence query %q is not in the catalogue", id)
+		}
+		if q.IsTable() {
+			// Conditions and impact compare one number; a table has none.
+			// It may only be read as an otherwise.query.
+			return fmt.Errorf("evidence query %q is a table and cannot be listed under evidence, in a condition or as impact evidence", id)
 		}
 		listed[id] = true
 	}

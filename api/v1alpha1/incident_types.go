@@ -212,12 +212,21 @@ type EvidenceRecord struct {
 	Source  string `json:"source"`
 	// +kubebuilder:validation:Enum=available;missing;error
 	State string `json:"state"`
+	// Value is set for a single measurement; a table has Rows instead.
 	// +optional
 	// +kubebuilder:validation:MaxLength=32
 	Value string `json:"value,omitempty"`
+	// Rows is a table measurement, largest value first.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	Rows []EvidenceRow `json:"rows,omitempty"`
+	// Truncated is set when the table had more rows than are kept.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
 	// +optional
 	Unit string `json:"unit,omitempty"`
-	// ObservedAt is the time of the point the value came from.
+	// ObservedAt is the time of the point the value came from; for a table,
+	// the latest among its rows.
 	// +optional
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 	// ErrorClass is set only when State is error: unreachable, timeout,
@@ -226,6 +235,17 @@ type EvidenceRecord struct {
 	// sent.
 	// +optional
 	ErrorClass string `json:"errorClass,omitempty"`
+}
+
+// EvidenceRow is one line of a table measurement. Label is text from a
+// metric label, cleaned and at most 63 bytes; Value is formatted like
+// EvidenceRecord.Value.
+type EvidenceRow struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Label string `json:"label"`
+	// +kubebuilder:validation:MaxLength=32
+	Value string `json:"value"`
 }
 
 // DecisionRecord is the next step chosen from the evidence.

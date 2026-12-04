@@ -108,12 +108,16 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 		}
 	}
 
-	available := make(map[string]string, len(ev)) // query ID -> evidence ID
+	available := make(map[string]string, len(ev)) // query ID -> evidence ID of a single value
 	for _, e := range ev {
 		if e.State != evidence.StateAvailable {
 			continue
 		}
-		available[e.QueryID] = e.ID
+		if !isTable(e) {
+			// A table is a fact like any other, but never impact evidence
+			// or the basis of a condition.
+			available[e.QueryID] = e.ID
+		}
 		b.Facts = append(b.Facts, Fact{Label: Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
 	}
 
@@ -146,6 +150,11 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 		b.Hypotheses = []Hypothesis{h}
 	}
 	return b
+}
+
+// isTable reports whether e is an available table measurement.
+func isTable(e evidence.Evidence) bool {
+	return e.State == evidence.StateAvailable && len(e.Rows) > 0
 }
 
 func appendRef(refs []string, id string) []string {

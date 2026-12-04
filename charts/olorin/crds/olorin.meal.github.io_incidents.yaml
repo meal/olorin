@@ -267,12 +267,35 @@ spec:
                         id:
                           type: string
                         observedAt:
-                          description: ObservedAt is the time of the point the value
-                            came from.
+                          description: |-
+                            ObservedAt is the time of the point the value came from; for a table,
+                            the latest among its rows.
                           format: date-time
                           type: string
                         queryID:
                           type: string
+                        rows:
+                          description: Rows is a table measurement, largest value
+                            first.
+                          items:
+                            description: |-
+                              EvidenceRow is one line of a table measurement. Label is text from a
+                              metric label, cleaned and at most 63 bytes; Value is formatted like
+                              EvidenceRecord.Value.
+                            properties:
+                              label:
+                                maxLength: 63
+                                minLength: 1
+                                type: string
+                              value:
+                                maxLength: 32
+                                type: string
+                            required:
+                            - label
+                            - value
+                            type: object
+                          maxItems: 10
+                          type: array
                         source:
                           type: string
                         state:
@@ -281,9 +304,15 @@ spec:
                           - missing
                           - error
                           type: string
+                        truncated:
+                          description: Truncated is set when the table had more rows
+                            than are kept.
+                          type: boolean
                         unit:
                           type: string
                         value:
+                          description: Value is set for a single measurement; a table
+                            has Rows instead.
                           maxLength: 32
                           type: string
                       required:

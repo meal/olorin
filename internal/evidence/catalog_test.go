@@ -149,3 +149,73 @@ func TestRevision(t *testing.T) {
 		t.Errorf("one byte changed but revision stayed %q", r1)
 	}
 }
+
+// shapeCatalog writes a one-query catalogue with the given extra YAML lines.
+func shapeCatalog(t *testing.T, source string, extra ...string) string {
+	t.Helper()
+	body := "queries:\n  - id: db.by_client\n    description: Connections by client\n    unit: connections\n    aggregate: last\n"
+	if source == SourceKubernetes {
+		body += "    source: kubernetes\n    read: deployment.readyReplicas\n"
+	} else {
+		body += "    source: prometheus\n    expr: sum by (client) (conns{namespace=\"{{namespace}}\"})\n"
+	}
+	for _, l := range extra {
+		body += "    " + l + "\n"
+	}
+	path := filepath.Join(t.TempDir(), "queries.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCatalogTableShape(t *testing.T) {
+	c, err := LoadCatalog(shapeCatalog(t, SourcePrometheus, "shape: table", "by: client"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckLive(); err != nil {
+		t.Fatal(err)
+	}
+	q, _ := c.Query("db.by_client")
+	if !q.IsTable() || q.By != "client" || q.Shape != "table" {
+		t.Errorf("query = %+v, want a table by client", q)
+	}
+	for _, shape := range []string{"", "shape: scalar"} {
+		lines := []string{}
+		if shape != "" {
+			lines = append(lines, shape)
+		}
+		c, err := LoadCatalog(shapeCatalog(t, SourcePrometheus, lines...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q, _ := c.Query("db.by_client"); q.IsTable() {
+			t.Errorf("%q: IsTable() = true, want false", shape)
+		}
+	}
+}
+
+func TestCatalogRejectsBadShape(t *testing.T) {
+	cases := []struct {
+		name, source string
+		extra        []string
+		field        string
+	}{
+		{"unknown shape", SourcePrometheus, []string{"shape: grid", "by: client"}, "shape"},
+		{"table without by", SourcePrometheus, []string{"shape: table"}, "by"},
+		{"by without table", SourcePrometheus, []string{"by: client"}, "by"},
+		{"by with scalar", SourcePrometheus, []string{"shape: scalar", "by: client"}, "by"},
+		{"table on kubernetes", SourceKubernetes, []string{"shape: table", "by: client"}, "shape"},
+		{"by is not a label name", SourcePrometheus, []string{"shape: table", `by: "1client"`}, "by"},
+		{"by with a dash", SourcePrometheus, []string{"shape: table", "by: my-label"}, "by"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadCatalog(shapeCatalog(t, tc.source, tc.extra...))
+			if err == nil || !strings.Contains(err.Error(), "db.by_client") || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("err = %v, want an error naming db.by_client and %q", err, tc.field)
+			}
+		})
+	}
+}

@@ -192,6 +192,34 @@ func decisionOf(r *v1alpha1.DecisionRecord) (playbook.Decision, error) {
 	return playbook.Decision{}, fmt.Errorf("stored decision has unknown kind %q", r.Kind)
 }
 
+// rowsOf checks and converts the rows of a stored table record.
+func rowsOf(r v1alpha1.EvidenceRecord) ([]evidence.Row, error) {
+	if len(r.Rows) > evidence.MaxRows {
+		return nil, fmt.Errorf("evidence %s has %d rows, at most %d are stored", r.ID, len(r.Rows), evidence.MaxRows)
+	}
+	rows := make([]evidence.Row, 0, len(r.Rows))
+	for _, row := range r.Rows {
+		v, err := finite(row.Value)
+		if err != nil {
+			return nil, fmt.Errorf("evidence %s row %q has value %q, which is not a finite number", r.ID, row.Label, row.Value)
+		}
+		if row.Label == "" {
+			return nil, fmt.Errorf("evidence %s has a row without a label", r.ID)
+		}
+		rows = append(rows, evidence.Row{Label: row.Label, Value: v})
+	}
+	return rows, nil
+}
+
+// finite parses a stored number, refusing NaN and ±Inf.
+func finite(s string) (float64, error) {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("not a finite number")
+	}
+	return v, nil
+}
+
 func evidenceOf(inv *v1alpha1.Investigation) ([]evidence.Evidence, error) {
 	if len(inv.Evidence) > 0 && inv.Window == nil {
 		return nil, errors.New("stored investigation has evidence but no window")
@@ -213,16 +241,33 @@ func evidenceOf(inv *v1alpha1.Investigation) ([]evidence.Evidence, error) {
 		default:
 			return nil, fmt.Errorf("evidence %s has unknown source %q", r.ID, r.Source)
 		}
+		if e.State != evidence.StateAvailable && (len(r.Rows) > 0 || r.Truncated) {
+			return nil, fmt.Errorf("evidence %s is %s but has table rows", r.ID, e.State)
+		}
 		switch e.State {
 		case evidence.StateAvailable:
-			v, err := strconv.ParseFloat(r.Value, 64)
-			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-				return nil, fmt.Errorf("evidence %s has value %q, which is not a finite number", r.ID, r.Value)
-			}
 			if r.ObservedAt == nil {
 				return nil, fmt.Errorf("evidence %s is available but has no observation time", r.ID)
 			}
-			e.Value, e.ObservedAt = v, r.ObservedAt.Time
+			e.ObservedAt = r.ObservedAt.Time
+			switch {
+			case len(r.Rows) > 0 && r.Value != "":
+				return nil, fmt.Errorf("evidence %s has both a value and rows", r.ID)
+			case len(r.Rows) > 0:
+				rows, err := rowsOf(r)
+				if err != nil {
+					return nil, err
+				}
+				e.Rows, e.Truncated = rows, r.Truncated
+			case r.Truncated:
+				return nil, fmt.Errorf("evidence %s is marked truncated but has no rows", r.ID)
+			default:
+				v, err := finite(r.Value)
+				if err != nil {
+					return nil, fmt.Errorf("evidence %s has value %q, which is not a finite number", r.ID, r.Value)
+				}
+				e.Value = v
+			}
 		case evidence.StateMissing:
 		case evidence.StateError:
 			if !evidence.IsClass(r.ErrorClass) {

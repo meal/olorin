@@ -300,13 +300,21 @@ func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence
 	return out, state, nil
 }
 
-// record is the stored form of one measurement. Value and ObservedAt are set
-// only for available evidence; the error class only for an error.
+// record is the stored form of one measurement. Value (or Rows for a table)
+// and ObservedAt are set only for available evidence; the error class only
+// for an error.
 func record(e evidence.Evidence) v1alpha1.EvidenceRecord {
 	rec := v1alpha1.EvidenceRecord{ID: e.ID, QueryID: e.QueryID, Source: e.Source, State: string(e.State), Unit: e.Unit}
 	switch e.State {
 	case evidence.StateAvailable:
-		rec.Value = strconv.FormatFloat(e.Value, 'g', -1, 64)
+		if len(e.Rows) > 0 {
+			for _, r := range e.Rows {
+				rec.Rows = append(rec.Rows, v1alpha1.EvidenceRow{Label: r.Label, Value: formatNumber(r.Value)})
+			}
+			rec.Truncated = e.Truncated
+		} else {
+			rec.Value = formatNumber(e.Value)
+		}
 		if !e.ObservedAt.IsZero() {
 			at := metav1.NewTime(e.ObservedAt)
 			rec.ObservedAt = &at
@@ -316,6 +324,9 @@ func record(e evidence.Evidence) v1alpha1.EvidenceRecord {
 	}
 	return rec
 }
+
+// formatNumber is how a stored value is written; it parses back exactly.
+func formatNumber(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 
 // decisionRecord is the stored form of a decision; the hypothesis is cut to
 // v1alpha1.MaxHypothesis characters.

@@ -1,0 +1,1 @@
+{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"client":"worker-2","job":"demo"},"values":[[1796318637,"8"],[1796318642,"9"],[1796318647,"9"]]},{"metric":{"client":"report","job":"demo"},"values":[[1796318632,"3"],[1796318637,"4"],[1796318642,"4"]]},{"metric":{"client":"api","job":"demo"},"values":[[1796318637,"9"],[1796318642,"9"],[1796318647,"9"]]}]}}

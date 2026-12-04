@@ -3,6 +3,7 @@ package brief
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -23,6 +24,28 @@ func Numbers(text string) []string { return number.FindAllString(text, -1) }
 
 func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
+// StripLabels removes every exact occurrence of a row label of the table
+// records in ev, longest label first, so that digits inside a label ("worker-2")
+// are not read as measurements. Each occurrence becomes a space.
+func StripLabels(text string, ev []evidence.Evidence) string {
+	var labels []string
+	for _, e := range ev {
+		if !isTable(e) {
+			continue
+		}
+		for _, r := range e.Rows {
+			labels = append(labels, r.Label)
+		}
+	}
+	sort.SliceStable(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
+	for _, l := range labels {
+		if l != "" {
+			text = strings.ReplaceAll(text, l, " ")
+		}
+	}
+	return text
+}
+
 // Validate checks that the brief says nothing it cannot back: every reference
 // resolves, facts rest on available evidence, free text holds no number that
 // is not a referenced measurement, and no action or precedent is offered
@@ -34,6 +57,7 @@ func Validate(b Brief) error {
 	}
 	checkText := func(what, text string, refs []string, needAvailable bool) error {
 		allowed := map[string]bool{}
+		var cited []evidence.Evidence
 		for _, ref := range refs {
 			e, ok := byID[ref]
 			if !ok {
@@ -44,9 +68,13 @@ func Validate(b Brief) error {
 			}
 			if e.State == evidence.StateAvailable {
 				allowed[formatValue(e.Value)] = true
+				for _, r := range e.Rows {
+					allowed[formatValue(r.Value)] = true
+				}
+				cited = append(cited, e)
 			}
 		}
-		for _, tok := range Numbers(text) {
+		for _, tok := range Numbers(StripLabels(text, cited)) {
 			if !allowed[tok] {
 				return fmt.Errorf("%s contains the number %s, which is not a referenced measurement: %q", what, tok, text)
 			}
@@ -63,6 +91,11 @@ func Validate(b Brief) error {
 	}
 	if err := checkText("impact", b.Impact.Label, b.Impact.EvidenceRefs, true); err != nil {
 		return err
+	}
+	for _, ref := range b.Impact.EvidenceRefs {
+		if isTable(byID[ref]) {
+			return fmt.Errorf("impact references %s, a table", ref)
+		}
 	}
 	if n := len(b.Impact.EvidenceRefs); n != 0 && n != 2 {
 		return fmt.Errorf("impact must reference baseline and symptom evidence, or none; got %d", n)
@@ -162,7 +195,20 @@ func Render(b Brief) (string, error) {
 		}
 		return " [" + strings.Join(ids, ", ") + "]"
 	}
-	measured := func(e evidence.Evidence) string { return formatValue(e.Value) + " " + e.Unit }
+	measured := func(e evidence.Evidence) string {
+		if !isTable(e) {
+			return formatValue(e.Value) + " " + e.Unit
+		}
+		rows := make([]string, len(e.Rows))
+		for i, r := range e.Rows {
+			rows[i] = r.Label + " " + formatValue(r.Value)
+		}
+		out := strings.Join(rows, ", ") + " " + e.Unit
+		if e.Truncated {
+			out += " (more not shown)"
+		}
+		return out
+	}
 
 	var w strings.Builder
 	if b.Notice != "" {
@@ -204,6 +250,10 @@ func Render(b Brief) (string, error) {
 	w.WriteString("\n")
 	for _, f := range b.Facts {
 		e := byID[f.EvidenceRefs[0]]
+		if isTable(e) {
+			fmt.Fprintf(&w, "- %s: %s%s\n", f.Label, measured(e), refs(f.EvidenceRefs))
+			continue
+		}
 		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s\n", f.Label, measured(e),
 			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs))
 	}
@@ -314,6 +364,9 @@ func (b Brief) renderedText() []string {
 	}
 	for _, e := range b.Evidence {
 		out = append(out, e.ID, e.QueryID, e.Unit, e.Link, e.ErrorClass)
+		for _, r := range e.Rows {
+			out = append(out, r.Label)
+		}
 	}
 	if r := b.RunbookRef; r != nil {
 		out = append(out, r.ID, r.Path, r.Revision)
