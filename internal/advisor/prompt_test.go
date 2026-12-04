@@ -235,7 +235,7 @@ func TestSystemPromptsExplainNotMeasured(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"Do not build a hypothesis on a record that was not measured",
-		"Mention an evidence ID only if it is in that hypothesis's evidence list", "give fewer"} {
+		"a hypothesis with a digit in it is discarded", "listing its IDs in the evidence list, not in the text", "give fewer"} {
 		if !strings.Contains(systemHypotheses, want) {
 			t.Errorf("hypotheses prompt lacks %q", want)
 		}

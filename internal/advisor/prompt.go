@@ -33,7 +33,7 @@ You are given the alert, the next step an automatic procedure decided on, the me
 A record marked "not measured" means the monitoring source could not be read; it says nothing about the system being monitored.
 Give one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.
 Use only what the evidence shows. Do not build a hypothesis on a record that was not measured.
-Never write digits or numbers: refer to evidence by its ID instead, and list the IDs each hypothesis rests on. Mention an evidence ID only if it is in that hypothesis's evidence list.
+Write in words only. The text of a hypothesis must not contain any digit or number, not even one copied from the evidence: a hypothesis with a digit in it is discarded. Say "most", "few", "all" or "none" instead, and point to the evidence by listing its IDs in the evidence list, not in the text.
 Reply with JSON only, matching the given schema.`
 )
 
