@@ -225,6 +225,37 @@ func TestUserMessage(t *testing.T) {
 	}
 }
 
+// TestSystemPromptsExplainNotMeasured: both prompts say what "not measured"
+// means, step two says to cite only what a hypothesis rests on, and the
+// records print as not measured.
+func TestSystemPromptsExplainNotMeasured(t *testing.T) {
+	for name, p := range map[string]string{"reads": systemReads, "hypotheses": systemHypotheses} {
+		if !strings.Contains(p, `"not measured"`) || !strings.Contains(p, "says nothing about the system") {
+			t.Errorf("%s prompt does not explain not measured:\n%s", name, p)
+		}
+	}
+	for _, want := range []string{"Do not build a hypothesis on a record that was not measured",
+		"Mention an evidence ID only if it is in that hypothesis's evidence list", "give fewer"} {
+		if !strings.Contains(systemHypotheses, want) {
+			t.Errorf("hypotheses prompt lacks %q", want)
+		}
+	}
+	if !strings.Contains(systemReads, "Prefer reads from a source that has answered") {
+		t.Errorf("reads prompt lacks the source preference")
+	}
+	body, err := readsRequest("m", "", sampleInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := decode(t, body).Messages[1].Content
+	for _, line := range []string{"E3 Database connection wait p95: not measured (no data)\n",
+		"E4 Free database connections: not measured (timeout)\n", "E1 Oldest message age: 240 s\n"} {
+		if !strings.Contains(user, line) {
+			t.Errorf("user message lacks %q:\n%s", line, user)
+		}
+	}
+}
+
 func TestPromptRevision(t *testing.T) {
 	first, second := PromptRevision(), PromptRevision()
 	if first != second {

@@ -78,6 +78,10 @@ func TestCheckHypotheses(t *testing.T) {
 		{"a number glued to its unit", Hypothesis{"Wait is 10ms.", []string{"E1"}}, false},
 		{"an evidence ID", Hypothesis{"E2 shows the reporting client holds the pool.", []string{"E2"}}, true},
 		{"HTTP/2 holds the standalone token 2", Hypothesis{"Clients use HTTP/2.", []string{"E1"}}, false},
+		{"mentions a record it does not cite", Hypothesis{"The queue is unreachable, see E3.", []string{"E1"}}, false},
+		{"mentions a cited record", Hypothesis{"Only E1 shows ready workers.", []string{"E1"}}, true},
+		{"mentions one cited and one uncited record", Hypothesis{"E1 and E2 agree.", []string{"E1"}}, false},
+		{"E-number inside a longer token is no ID", Hypothesis{"Type E2x and FE2 are names.", []string{"E1"}}, true},
 		{"a control character", Hypothesis{"Workers wait.\nNext step: scale", []string{"E1"}}, false},
 		{"a line separator", Hypothesis{"Workers wait. Next", []string{"E1"}}, false},
 		{"invalid UTF-8", Hypothesis{"Workers wait \xff.", []string{"E1"}}, false},
@@ -95,6 +99,28 @@ func TestCheckHypotheses(t *testing.T) {
 				t.Errorf("kept %v, dropped %d; want dropped", kept, dropped)
 			}
 		})
+	}
+}
+
+// TestCheckHypothesesMentionedIDs reproduces, with constructed text, a
+// sentence that names a record outside its evidence list.
+func TestCheckHypothesesMentionedIDs(t *testing.T) {
+	ev := []evidence.Evidence{
+		{ID: "E1", State: evidence.StateError, ErrorClass: evidence.ClassUnreachable},
+		{ID: "E5", QueryID: "worker.ready_replicas", State: evidence.StateAvailable, Value: 2},
+	}
+	for _, tc := range []struct {
+		text string
+		kept bool
+	}{
+		{"The queue broker is down, as the procedure could not reach it (E1).", false},
+		{"Both workers are ready (E5), so capacity is not the cause.", true},
+		{"Code E9x and FE9 are not evidence IDs.", true},
+	} {
+		kept, dropped := CheckHypotheses([]Hypothesis{{tc.text, []string{"E5"}}}, ev)
+		if (len(kept) == 1) != tc.kept || dropped+len(kept) != 1 {
+			t.Errorf("%q with evidence [E5]: kept %v, dropped %d; want kept=%v", tc.text, kept, dropped, tc.kept)
+		}
 	}
 }
 

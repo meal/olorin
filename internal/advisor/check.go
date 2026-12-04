@@ -2,6 +2,8 @@ package advisor
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -49,7 +51,8 @@ func CheckReads(got []string, in Input) ([]string, error) {
 // CheckHypotheses keeps the hypotheses that pass every check, in order, and
 // counts the rest. Only the first MaxHypotheses are checked; any beyond are
 // dropped. A hypothesis passes when it cites at least one record and every
-// cited record exists in ev and is available, and its text is non-blank,
+// cited record exists in ev and is available, every evidence ID its text
+// mentions is one it cites, and its text is non-blank,
 // valid printable UTF-8 of at most MaxText characters, and states no number
 // (brief.FreeOfNumbers) once the row labels of the tables it cites are removed.
 func CheckHypotheses(got []Hypothesis, ev []evidence.Evidence) (kept []Hypothesis, dropped int) {
@@ -80,6 +83,11 @@ func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
 		cited = append(cited, e)
 	}
 	t := h.Text
+	for _, id := range mentionedID.FindAllString(t, -1) {
+		if !slices.Contains(h.Evidence, id) {
+			return false
+		}
+	}
 	if strings.TrimSpace(t) == "" || !utf8.ValidString(t) || utf8.RuneCountInString(t) > MaxText {
 		return false
 	}
@@ -90,6 +98,9 @@ func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
 	}
 	return brief.FreeOfNumbers(brief.StripLabels(t, cited))
 }
+
+// mentionedID matches an evidence ID standing as its own token in text.
+var mentionedID = regexp.MustCompile(`\bE[0-9]+\b`)
 
 // NextID returns "E<n+1>" for the highest E<n> among ev, "E1" when there is
 // none. Capture and the advice controller both number new records with it,

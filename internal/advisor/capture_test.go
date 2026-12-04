@@ -148,7 +148,7 @@ no-procedure hypotheses: kept 1, dropped 0
 	// offered for citing.
 	ex = readExchange(t, filepath.Join(out, "c-prometheus-down.hypotheses.json"))
 	req = decode(t, ex.Request)
-	if !strings.Contains(req.Messages[1].Content, "E9 Workers busy: error not_attempted\n") {
+	if !strings.Contains(req.Messages[1].Content, "E9 Workers busy: not measured (not_attempted)\n") {
 		t.Errorf("c step two user message:\n%s", req.Messages[1].Content)
 	}
 	if got := schemaEnum(t, req.ResponseFormat.JSONSchema.Schema); !slices.Equal(got, []string{"E5"}) {

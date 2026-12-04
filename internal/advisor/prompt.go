@@ -23,13 +23,17 @@ import (
 const (
 	systemReads = `You help an on-call engineer investigate a Kubernetes incident.
 You are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.
+A record marked "not measured" means the monitoring source could not be read; it says nothing about the system being monitored.
 Choose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.
+Prefer reads from a source that has answered: a read from a source whose records are all "not measured" will fail the same way.
 Reply with JSON only, matching the given schema.`
 
 	systemHypotheses = `You help an on-call engineer understand a Kubernetes incident.
 You are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.
-Give one to three hypotheses about the cause, most likely first, one sentence each.
-Use only what the evidence shows. Never write digits or numbers: refer to evidence by its ID instead, and list the IDs each hypothesis rests on.
+A record marked "not measured" means the monitoring source could not be read; it says nothing about the system being monitored.
+Give one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.
+Use only what the evidence shows. Do not build a hypothesis on a record that was not measured.
+Never write digits or numbers: refer to evidence by its ID instead, and list the IDs each hypothesis rests on. Mention an evidence ID only if it is in that hypothesis's evidence list.
 Reply with JSON only, matching the given schema.`
 )
 
@@ -59,9 +63,9 @@ const (
 	layoutRowSep     = "; "
 	layoutMoreRows   = "; more rows not shown"
 	layoutValue      = ": %s %s" // value, unit
-	layoutErrorClass = ": error %s"
-	layoutError      = ": error"
-	layoutMissing    = ": no data"
+	layoutErrorClass = ": not measured (%s)"
+	layoutError      = ": not measured (error)"
+	layoutMissing    = ": not measured (no data)"
 	layoutCatalogue  = "Catalogue of further reads:\n"
 	layoutUnread     = "%s: %s\n" // ID, description
 	layoutLimit      = "Choose at most %d.\n"
