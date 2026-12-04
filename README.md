@@ -509,7 +509,9 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
 - in `staging-demo`: `demo-backend`, an in-memory queue and a pool of 20
   connections that stands in for a database, with metrics; `demo-worker`
   (2 replicas, 200 ms per message, one pool connection per message);
-  `demo-producer` (20 messages per second, twice what the workers manage);
+  `demo-producer` (14 messages per second: more than the two workers'
+  10, less than the 15 that three would manage, so the proposed change would
+  keep up);
   and `demo-reporting`, off by default, which holds 19 of the 20 connections
   when scaled to one replica;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.

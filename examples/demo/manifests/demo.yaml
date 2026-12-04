@@ -1,8 +1,10 @@
 # The demo workload (image olorin-demo:dev, built with `make demo-image`): a
 # backend holding a queue and a 20-connection pool that stands in for a
 # database, two workers that take one message and one connection at a time,
-# a producer faster than the two workers, and a reporting job, off by default,
-# that holds 19 of the 20 connections when scaled to one replica.
+# a producer faster than the two workers but slower than three (14 messages
+# per second; each worker manages 5), so the proposed 2 -> 3 would keep up,
+# and a reporting job, off by default, that holds 19 of the 20 connections
+# when scaled to one replica.
 # Namespace staging-demo must exist; hack/demo-e2e.sh creates it.
 apiVersion: v1
 kind: Service
@@ -112,7 +114,7 @@ spec:
         - name: producer
           image: olorin-demo:dev
           imagePullPolicy: IfNotPresent
-          args: [producer, --rate=20]
+          args: [producer, --rate=14]
           env:
             - {name: DEMO_BACKEND, value: "http://demo-backend.staging-demo.svc:8080"}
           securityContext:

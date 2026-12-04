@@ -306,10 +306,10 @@ T=$SECONDS
 # With DEMO_E2E_BREAK=action the playbook's conditions cannot hold, so only
 # the symptom is awaited: the alert is posted and the decision check must fail.
 if [ "$BREAK" = action ]; then
-  wait_symptoms 240 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+  wait_symptoms 360 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
     "database.connection_wait_p95 finite"
 else
-  wait_symptoms 240 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+  wait_symptoms 360 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
     "database.connection_wait_p95 <= 50" "database.connection_headroom >= 5" \
     "worker.busy_ratio >= 0.9"
 fi
