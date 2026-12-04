@@ -395,15 +395,17 @@ func fullAdvice() *v1alpha1.Advice {
 		State: v1alpha1.AdviceComplete, Model: "some-model", PromptRevision: "sha256:0123456789ab",
 		StartedAt: at(11), CompletedAt: at(12), Dropped: 1,
 	}
-	for i := 9; i <= 13; i++ {
+	for i := 9; i < 9+v1alpha1.MaxAdviceReads; i++ {
 		adv.Reads = append(adv.Reads, v1alpha1.EvidenceRecord{
 			ID: fmt.Sprintf("E%d", i), QueryID: "q", Source: "prometheus", State: "available", Value: "1", Unit: "s",
 			ObservedAt: &observed, RequestedBy: v1alpha1.RequestedByModel,
 		})
 	}
 	adv.Reads[0].RequestedBy = v1alpha1.RequestedByPlaybook
-	for range 3 {
-		adv.Hypotheses = append(adv.Hypotheses, v1alpha1.AdviceHypothesis{Text: strings.Repeat("é", 300), Evidence: []string{"E1", "E9"}})
+	for range v1alpha1.MaxAdviceHypotheses {
+		adv.Hypotheses = append(adv.Hypotheses, v1alpha1.AdviceHypothesis{
+			Text: strings.Repeat("é", v1alpha1.MaxAdviceText), Evidence: []string{"E1", "E9"},
+		})
 	}
 	return adv
 }
@@ -442,8 +444,8 @@ func TestAdviceIsBounded(t *testing.T) {
 	}{
 		{"unknown state", func(a *v1alpha1.Advice) { a.State = "Maybe" }},
 		{"4 hypotheses", func(a *v1alpha1.Advice) { a.Hypotheses = append(a.Hypotheses, a.Hypotheses[0]) }},
-		{"301-character text", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = strings.Repeat("é", 301) }},
-		{"hypothesis without evidence", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = nil }},
+		{"301-character text", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = strings.Repeat("é", v1alpha1.MaxAdviceText+1) }},
+		{"hypothesis without evidence", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = []string{} }},
 		{"6 reads", func(a *v1alpha1.Advice) {
 			r := a.Reads[4]
 			r.ID = "E14"
