@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -275,31 +276,35 @@ func TestNoAdvisorByDefault(t *testing.T) {
 }
 
 // TestAdvisorPassesThrough: config.advisor reaches the operator unchanged,
-// including values YAML would retype if they lost their quotes (a URL, a
-// model name that reads as a number), and its token file lies in the mounted
-// tokens Secret under the key advisor.
+// including model names YAML would retype or cut if they lost their quotes (a
+// number, a float in exponent form, a ": " and a " #"), and its token file
+// lies in the mounted tokens Secret under the key advisor.
 func TestAdvisorPassesThrough(t *testing.T) {
 	requireHelm(t)
-	values := filepath.Join(t.TempDir(), "advisor.yaml")
-	if err := os.WriteFile(values, []byte(`config:
+	var objs []*unstructured.Unstructured
+	var want config.Advisor
+	for _, model := range []string{"3.8", "1e3", "qwen: 27b", "qwen #27b"} {
+		values := filepath.Join(t.TempDir(), "advisor.yaml")
+		if err := os.WriteFile(values, []byte(`config:
   advisor:
     url: "http://model.internal:11434/v1"
-    model: "3.8"
+    model: `+strconv.Quote(model)+`
     tokenFile: /etc/olorin/tokens/advisor
     budget: 2m
     reasoning:
       reads: low
       hypotheses: medium
 `), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	objs := renderWith(t, "any", append([]string{"-f", values}, knowledgeArgs(testKnowledge)...)...)
-	cfg, text := loadConfig(t, objs)
+			t.Fatal(err)
+		}
+		objs = renderWith(t, "any", append([]string{"-f", values}, knowledgeArgs(testKnowledge)...)...)
+		cfg, text := loadConfig(t, objs)
 
-	want := config.Advisor{URL: "http://model.internal:11434/v1", Model: "3.8", TokenFile: "/etc/olorin/tokens/advisor", Budget: 2 * time.Minute}
-	want.Reasoning.Reads, want.Reasoning.Hypotheses = "low", "medium"
-	if cfg.Advisor == nil || *cfg.Advisor != want {
-		t.Fatalf("Advisor = %+v, want %+v; config:\n%s", cfg.Advisor, want, text)
+		want = config.Advisor{URL: "http://model.internal:11434/v1", Model: model, TokenFile: "/etc/olorin/tokens/advisor", Budget: 2 * time.Minute}
+		want.Reasoning.Reads, want.Reasoning.Hypotheses = "low", "medium"
+		if cfg.Advisor == nil || *cfg.Advisor != want {
+			t.Errorf("model %q: Advisor = %+v, want %+v; config:\n%s", model, cfg.Advisor, want, text)
+		}
 	}
 	var mounted bool
 	for _, m := range container(t, objs)["volumeMounts"].([]any) {
