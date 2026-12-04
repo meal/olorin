@@ -22,6 +22,22 @@ var number = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
 // references none, may hold none.
 func Numbers(text string) []string { return number.FindAllString(text, -1) }
 
+// gluedNumber matches an ASCII digit run that starts a token and runs straight
+// into a letter: "3x", "2nd", "10ms". A letter before the digits ("p95",
+// "E9") makes a name and does not match.
+var gluedNumber = regexp.MustCompile(`(^|[^A-Za-z0-9_])[0-9]+[A-Za-z]`)
+
+// FreeOfNumbers reports whether model-written text states no number at all:
+// Numbers finds none, no digit is glued to a following letter, and no rune
+// outside ASCII is a number (fullwidth or Arabic-Indic digits, "½", "Ⅻ").
+// Row labels the text may name are removed before calling it (StripLabels).
+func FreeOfNumbers(text string) bool {
+	if len(Numbers(text)) > 0 || gluedNumber.MatchString(text) {
+		return false
+	}
+	return !strings.ContainsFunc(text, func(r rune) bool { return r > unicode.MaxASCII && unicode.IsNumber(r) })
+}
+
 func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 // StripLabels removes the row labels of the table records in ev from text,

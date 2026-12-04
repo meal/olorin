@@ -50,8 +50,8 @@ func CheckReads(got []string, in Input) ([]string, error) {
 // counts the rest. Only the first MaxHypotheses are checked; any beyond are
 // dropped. A hypothesis passes when it cites at least one record and every
 // cited record exists in ev and is available, and its text is non-blank,
-// valid printable UTF-8 of at most MaxText characters, and holds no
-// standalone number once the row labels of the tables it cites are removed.
+// valid printable UTF-8 of at most MaxText characters, and states no number
+// (brief.FreeOfNumbers) once the row labels of the tables it cites are removed.
 func CheckHypotheses(got []Hypothesis, ev []evidence.Evidence) (kept []Hypothesis, dropped int) {
 	byID := make(map[string]evidence.Evidence, len(ev))
 	for _, e := range ev {
@@ -88,7 +88,7 @@ func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
 			return false
 		}
 	}
-	return len(brief.Numbers(brief.StripLabels(t, cited))) == 0
+	return brief.FreeOfNumbers(brief.StripLabels(t, cited))
 }
 
 // NextID returns "E<n+1>" for the highest E<n> among ev, "E1" when there is

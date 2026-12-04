@@ -187,3 +187,31 @@ func TestTableZeroValueIsNotCitable(t *testing.T) {
 		t.Error("the number 0 was accepted as a measurement of a table record")
 	}
 }
+
+// TestFreeOfNumbers: the inputs are constructed; they are the ways a number
+// can be written that the ASCII pattern of Numbers does not see.
+func TestFreeOfNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		free bool
+	}{
+		{"Workers wait for a connection.", true},
+		{"The connection wait p95 is high.", true},
+		{"E9 shows the reporting client holds the pool.", true},
+		{"Client x86_64 builds.", true},
+		{"About 19 connections are held.", false},
+		{"Workers are 0.5 busy.", false},
+		{"About １９ connections are held.", false}, // fullwidth digits
+		{"About ١٩ are held.", false},             // Arabic-Indic digits
+		{"Load is 3x normal.", false},
+		{"The 2nd worker waits.", false},
+		{"Half (½) are busy.", false},
+		{"Wait is 10ms.", false},
+		{"Roman Ⅻ workers.", false},
+		{"Uses HTTP/2 to connect.", false}, // the standalone token 2 is a number
+	} {
+		if got := FreeOfNumbers(tc.text); got != tc.free {
+			t.Errorf("FreeOfNumbers(%q) = %v, want %v", tc.text, got, tc.free)
+		}
+	}
+}
