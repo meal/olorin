@@ -200,7 +200,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	down := map[string]string{} // source → class of the failure that took it out of this run
 	for i, id := range pb.Evidence {
 		q, _ := r.Knowledge.Catalog.Query(id) // playbook.Load checked every ID
-		ev := r.collect(ctx, q, target, w, down)
+		ev := collect(ctx, r.Sources, r.queryTimeout, q, target, w, down)
 		ev.ID = "E" + strconv.Itoa(i+1)
 		if ev.State != evidence.StateAvailable {
 			outcome = v1alpha1.OutcomePartial
@@ -228,11 +228,14 @@ func (r *Reconciler) service(inc *v1alpha1.Incident) (config.Service, bool) {
 	return src.Service(inc.Spec.Service)
 }
 
-// collect answers one query. A query not started before the deadline is not
-// sent. Once a source is unreachable or times out, down holds its class and
-// its remaining queries in this run are not sent either. A query not sent is
-// recorded as not_attempted.
-func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
+// collect answers one query from sources, each read bounded by timeout (0 →
+// 5s). A query not started before ctx's deadline is not sent. Once a source
+// is unreachable or times out, down holds its class and its remaining
+// queries in this run are not sent either. A query not sent is recorded as
+// not_attempted. Both the investigation and the advice controller read
+// through it.
+func collect(ctx context.Context, sources map[string]evidence.LiveSource, timeout time.Duration,
+	q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
 	unsent := func(why string) evidence.Evidence {
 		return evidence.Evidence{
 			Source: q.Source, QueryID: q.ID, Unit: q.Unit, Start: w.Start, End: w.End,
@@ -245,11 +248,10 @@ func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.T
 	if class, ok := down[q.Source]; ok {
 		return unsent("an earlier query to this source failed as " + class)
 	}
-	src, ok := r.Sources[q.Source]
+	src, ok := sources[q.Source]
 	if !ok || src == nil {
 		src = evidence.DisabledSource{Name: q.Source}
 	}
-	timeout := r.queryTimeout
 	if timeout <= 0 {
 		timeout = defaultQueryTimeout
 	}

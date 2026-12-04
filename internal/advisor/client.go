@@ -33,6 +33,10 @@ type Client struct {
 	// HTTP is the client to send with; nil means a default one. Redirects are
 	// never followed, whatever its policy.
 	HTTP *http.Client
+	// OnUsage, when set, is called with the step (StepReads or
+	// StepHypotheses) and the token counts of every response that reports
+	// them, whether or not its answer then passes the checks.
+	OnUsage func(step string, promptTokens, completionTokens int)
 }
 
 // Error is a failed call. Class is one of the evidence.Class* strings
@@ -76,7 +80,7 @@ func (c *Client) chooseReads(ctx context.Context, in Input) ([]string, *exchange
 	var out struct {
 		Reads *[]string `json:"reads"`
 	}
-	ex, aerr := c.call(ctx, body, &out)
+	ex, aerr := c.call(ctx, StepReads, body, &out)
 	if aerr != nil {
 		return nil, nil, aerr
 	}
@@ -101,7 +105,7 @@ func (c *Client) explain(ctx context.Context, in Input) ([]Hypothesis, int, *exc
 	var out struct {
 		Hypotheses *[]Hypothesis `json:"hypotheses"`
 	}
-	ex, aerr := c.call(ctx, body, &out)
+	ex, aerr := c.call(ctx, StepHypotheses, body, &out)
 	if aerr != nil {
 		return nil, 0, nil, aerr
 	}
@@ -121,11 +125,16 @@ type completionResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 }
 
-// call posts body to {URL}/chat/completions and decodes the first choice's
-// message content strictly into out: no unknown field, no trailing data.
-func (c *Client) call(ctx context.Context, body []byte, out any) (*exchange, *Error) {
+// call posts body, a request for step, to {URL}/chat/completions and decodes
+// the first choice's message content strictly into out: no unknown field, no
+// trailing data.
+func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*exchange, *Error) {
 	token := ""
 	if c.TokenFile != "" {
 		b, err := os.ReadFile(c.TokenFile)
@@ -178,6 +187,9 @@ func (c *Client) call(ctx context.Context, body []byte, out any) (*exchange, *Er
 	var cr completionResponse
 	if err := json.Unmarshal(raw, &cr); err != nil {
 		return nil, fail(evidence.ClassBadResponse, "decode response: %v", err)
+	}
+	if c.OnUsage != nil && cr.Usage != nil {
+		c.OnUsage(step, cr.Usage.PromptTokens, cr.Usage.CompletionTokens)
 	}
 	if len(cr.Choices) == 0 {
 		return nil, fail(evidence.ClassBadResponse, "the response has no choices")

@@ -40,7 +40,8 @@ flags of controller:
   --health-addr <addr>   health probe listen address, "" disables (default :8082)
   --leader-elect         elect one active controller among replicas
   --knowledge <dir>      query catalogue and playbooks; enables investigations
-                         (default $OLORIN_KNOWLEDGE; empty: no investigations)
+                         (default $OLORIN_KNOWLEDGE; empty: no investigations;
+                         required when the configuration has an advisor)
 
 flags of brief:
   --namespace <name>     namespace of the Incident (default $POD_NAMESPACE)
@@ -200,6 +201,9 @@ func runController(configPath, knowledgeDir string, opts operator.Options) error
 		return err
 	}
 	opts.Config = cfg
+	if cfg.Advisor != nil && knowledgeDir == "" {
+		return errors.New("advisor requires --knowledge")
+	}
 	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
 	if knowledgeDir != "" {
 		if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {

@@ -323,3 +323,54 @@ func TestErrorString(t *testing.T) {
 		t.Errorf("Error() = %q", got)
 	}
 }
+
+// TestClientReportsUsage: the token counts a response carries are passed to
+// OnUsage with the step, also when the answer then fails the checks; a
+// response without usage reports nothing.
+func TestClientReportsUsage(t *testing.T) {
+	type report struct {
+		step               string
+		prompt, completion int
+	}
+	withUsage := func(content string) string {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(completion(content, "stop")), &body); err != nil {
+			t.Fatal(err)
+		}
+		body["usage"] = map[string]any{"prompt_tokens": 388, "completion_tokens": 1162, "total_tokens": 1550}
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	var got []report
+	record := func(step string, prompt, completion int) { got = append(got, report{step, prompt, completion}) }
+
+	srv, _ := serve(t, 200, withUsage(`{"reads":["worker.busy_workers"]}`))
+	c := &Client{URL: srv.URL, Model: "some-model", OnUsage: record}
+	if _, err := c.ChooseReads(context.Background(), sampleInput()); err != nil {
+		t.Fatalf("ChooseReads: %v", err)
+	}
+	// Constructed: a read that was not offered fails the checks, after the
+	// tokens were spent.
+	srv, _ = serve(t, 200, withUsage(`{"reads":["not.offered"]}`))
+	c.URL = srv.URL
+	if _, err := c.ChooseReads(context.Background(), sampleInput()); err == nil || err.Class != evidence.ClassBadResponse {
+		t.Fatalf("ChooseReads of an unoffered read: %v, want bad_response", err)
+	}
+	srv, _ = serve(t, 200, withUsage(`{"hypotheses":[{"text":"Workers wait for the database.","evidence":["E1"]}]}`))
+	c.URL = srv.URL
+	if _, _, err := c.Explain(context.Background(), sampleInput()); err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	srv, _ = serve(t, 200, completion(`{"reads":[]}`, "stop"))
+	c.URL = srv.URL
+	if _, err := c.ChooseReads(context.Background(), sampleInput()); err != nil {
+		t.Fatalf("ChooseReads without usage: %v", err)
+	}
+	want := []report{{StepReads, 388, 1162}, {StepReads, 388, 1162}, {StepHypotheses, 388, 1162}}
+	if !slices.Equal(got, want) {
+		t.Errorf("usage reports = %+v, want %+v", got, want)
+	}
+}

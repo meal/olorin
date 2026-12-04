@@ -12,6 +12,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -22,9 +23,8 @@ import (
 	"github.com/meal/olorin/internal/testenv"
 )
 
-// stage1CRD is the chart's Incident CRD with status.investigation removed from
-// its schema: what a cluster still has when the CRD was not applied on upgrade.
-func stage1CRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
+// chartCRD is the chart's Incident CRD.
+func chartCRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "..", "charts", "olorin", "crds", "olorin.meal.github.io_incidents.yaml"))
 	if err != nil {
@@ -34,6 +34,14 @@ func stage1CRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 	if err := yaml.UnmarshalStrict(b, &crd); err != nil {
 		t.Fatal(err)
 	}
+	return &crd
+}
+
+// stage1CRD is the chart's Incident CRD with status.investigation removed from
+// its schema: what a cluster still has when the CRD was not applied on upgrade.
+func stage1CRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
+	t.Helper()
+	crd := chartCRD(t)
 	for i := range crd.Spec.Versions {
 		status := crd.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties["status"]
 		if _, ok := status.Properties["investigation"]; !ok {
@@ -42,13 +50,38 @@ func stage1CRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 		delete(status.Properties, "investigation")
 		crd.Spec.Versions[i].Schema.OpenAPIV3Schema.Properties["status"] = status
 	}
-	return &crd
+	return crd
 }
 
 // oldCRDHarness runs a harness against an API server of its own whose
-// Incident CRD lacks status.investigation. The shared server cannot be used:
-// replacing its CRD would change what every other test sees.
+// Incident CRD lacks status.investigation.
 func oldCRDHarness(t *testing.T) *harness {
+	t.Helper()
+	cfg, c := envWithCRD(t, stage1CRD(t))
+	know, err := LoadKnowledge(filepath.Join("testdata", "knowledge"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{
+		t: t, rest: cfg, c: c, ns: testenv.Namespace(t, c), clock: &clock{t: clockStart},
+		cfg:  newHarnessConfig(),
+		know: know,
+		prom: &stub{name: evidence.SourcePrometheus, values: healthy},
+		kube: &stub{name: evidence.SourceKubernetes, values: healthy},
+	}
+	// Registered after env.Stop's cleanup, so it runs first.
+	t.Cleanup(func() {
+		if h.stopped != nil {
+			h.stopped()
+		}
+	})
+	return h
+}
+
+// envWithCRD starts an API server of its own with crd as the Incident CRD.
+// The shared server cannot be used: replacing its CRD would change what every
+// other test sees.
+func envWithCRD(t *testing.T, crd *apiextensionsv1.CustomResourceDefinition) (*rest.Config, client.Client) {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS is not set; run `make test-envtest` to run tests that need an API server")
@@ -57,7 +90,7 @@ func oldCRDHarness(t *testing.T) *harness {
 	// would replace a real cluster's Incident CRD with the pruned one.
 	local := false
 	env := &envtest.Environment{
-		CRDs:               []*apiextensionsv1.CustomResourceDefinition{stage1CRD(t)},
+		CRDs:               []*apiextensionsv1.CustomResourceDefinition{crd},
 		UseExistingCluster: &local,
 	}
 	cfg, err := env.Start()
@@ -80,24 +113,7 @@ func oldCRDHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	know, err := LoadKnowledge(filepath.Join("testdata", "knowledge"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &harness{
-		t: t, rest: cfg, c: c, ns: testenv.Namespace(t, c), clock: &clock{t: clockStart},
-		cfg:  newHarnessConfig(),
-		know: know,
-		prom: &stub{name: evidence.SourcePrometheus, values: healthy},
-		kube: &stub{name: evidence.SourceKubernetes, values: healthy},
-	}
-	// Registered after env.Stop's cleanup, so it runs first.
-	t.Cleanup(func() {
-		if h.stopped != nil {
-			h.stopped()
-		}
-	})
-	return h
+	return cfg, c
 }
 
 // TestOldCRDIsReported: with a CRD that prunes status.investigation the

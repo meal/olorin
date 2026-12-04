@@ -53,6 +53,16 @@ func TestRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	// An advisor block needs knowledge to read with.
+	advised := filepath.Join(t.TempDir(), "advised.yaml")
+	base, err := os.ReadFile(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := "advisor:\n  url: http://model.example.invalid/v1\n  model: some-model\n"
+	if err := os.WriteFile(advised, append(base, block...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -70,6 +80,8 @@ func TestRun(t *testing.T) {
 		{"ambiguous playbooks", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", ambiguous}, 1, `matches both playbook "test.worker-capacity" and "test.worker-capacity-twin"`},
 		{"playbook that can never apply", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", elsewhere}, 1, "production/demo-worker"},
 		{"applicable knowledge passes the check", []string{"controller", "--config", valid, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
+		{"advisor without knowledge", []string{"controller", "--config", advised, "--namespace", "olorin"}, 1, "advisor requires --knowledge"},
+		{"advisor with knowledge passes the check", []string{"controller", "--config", advised, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
 		{"usage lists the knowledge flag", nil, 2, "--knowledge <dir>"},
 		{"usage lists the brief command", nil, 2, "olorin brief <incident>"},
 	}
