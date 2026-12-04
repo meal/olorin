@@ -46,18 +46,50 @@ const (
 		`"required":["hypotheses"],"additionalProperties":false}`
 )
 
+// The fixed wording of the user message. Every string here is part of
+// PromptRevision, so a recording made with other wording is detected.
+const (
+	layoutAlert      = "Alert: %s on %s (%s).\n"
+	layoutDecision   = "Decision: %s\n"
+	layoutEvidence   = "Evidence:\n"
+	layoutNoEvidence = "(nothing has been measured)\n"
+	layoutRecord     = "%s %s" // ID, description
+	layoutTable      = ", table: %s"
+	layoutRow        = "%s = %s %s" // label, value, unit
+	layoutRowSep     = "; "
+	layoutMoreRows   = "; more rows not shown"
+	layoutValue      = ": %s %s" // value, unit
+	layoutErrorClass = ": error %s"
+	layoutError      = ": error"
+	layoutMissing    = ": no data"
+	layoutCatalogue  = "Catalogue of further reads:\n"
+	layoutUnread     = "%s: %s\n" // ID, description
+	layoutLimit      = "Choose at most %d.\n"
+	layoutHypothesis = "Playbook hypothesis: %s\n"
+)
+
+// promptParts lists every fixed text a request is built from, in a fixed
+// order: the system prompts, the schema templates and the user-message
+// layout.
+func promptParts() []string {
+	return []string{
+		systemReads, systemHypotheses, readsSchema, hypothesesSchema,
+		layoutAlert, layoutDecision, layoutEvidence, layoutNoEvidence, layoutRecord, layoutTable, layoutRow,
+		layoutRowSep, layoutMoreRows, layoutValue, layoutErrorClass, layoutError, layoutMissing,
+		layoutCatalogue, layoutUnread, layoutLimit, layoutHypothesis,
+	}
+}
+
 // Step names: the schema name of each request and the Step of an Exchange.
 const (
 	StepReads      = "reads"
 	StepHypotheses = "hypotheses"
 )
 
-// PromptRevision identifies the system prompts and schema templates the
-// requests are built from: "sha256:" and the first 12 hex digits of a digest
-// over all four.
-func PromptRevision() string {
-	return revision(systemReads, systemHypotheses, readsSchema, hypothesesSchema)
-}
+// PromptRevision identifies the system prompts, schema templates and
+// user-message layout the requests are built from: "sha256:" and the first 12
+// hex digits of a digest over all of them.
+func PromptRevision() string { return revision(promptParts()...) }
 
 // revision digests the parts, each preceded by its length so that moving
 // text from one part to the next changes the result.
@@ -134,11 +166,11 @@ func readsRequest(model, effort string, in Input) ([]byte, error) {
 	}
 	var w strings.Builder
 	header(&w, in)
-	w.WriteString("Catalogue of further reads:\n")
+	w.WriteString(layoutCatalogue)
 	for _, q := range in.Unread {
-		fmt.Fprintf(&w, "%s: %s\n", kube.Printable(q.ID), describe(in, q.ID))
+		fmt.Fprintf(&w, layoutUnread, kube.Printable(q.ID), describe(in, q.ID))
 	}
-	fmt.Fprintf(&w, "Choose at most %d.\n", in.MaxReads)
+	fmt.Fprintf(&w, layoutLimit, in.MaxReads)
 	return build(model, effort, StepReads, systemReads, readsSchema, in.MaxReads, ids, w.String())
 }
 
@@ -152,7 +184,7 @@ func hypothesesRequest(model, effort string, in Input) ([]byte, error) {
 	var w strings.Builder
 	header(&w, in)
 	if in.Hypothesis != "" {
-		fmt.Fprintf(&w, "Playbook hypothesis: %s\n", kube.Printable(in.Hypothesis))
+		fmt.Fprintf(&w, layoutHypothesis, kube.Printable(in.Hypothesis))
 	}
 	return build(model, effort, StepHypotheses, systemHypotheses, hypothesesSchema, 0, ids, w.String())
 }
@@ -180,33 +212,33 @@ func build(model, effort, name, system, schema string, maxItems int, ids []strin
 // description, and value, rows, "no data" or error class, never error text.
 func header(w *strings.Builder, in Input) {
 	a := in.Alert
-	fmt.Fprintf(w, "Alert: %s on %s (%s).\n", kube.Printable(a.Name), kube.Printable(a.Service), kube.Printable(a.Environment))
-	fmt.Fprintf(w, "Decision: %s\n", kube.Printable(in.Decision))
-	w.WriteString("Evidence:\n")
+	fmt.Fprintf(w, layoutAlert, kube.Printable(a.Name), kube.Printable(a.Service), kube.Printable(a.Environment))
+	fmt.Fprintf(w, layoutDecision, kube.Printable(in.Decision))
+	w.WriteString(layoutEvidence)
 	if len(in.Evidence) == 0 {
-		w.WriteString("(nothing has been measured)\n")
+		w.WriteString(layoutNoEvidence)
 	}
 	for _, e := range in.Evidence {
-		fmt.Fprintf(w, "%s %s", kube.Printable(e.ID), describe(in, e.QueryID))
+		fmt.Fprintf(w, layoutRecord, kube.Printable(e.ID), describe(in, e.QueryID))
 		unit := kube.Printable(e.Unit)
 		switch {
 		case e.State == evidence.StateAvailable && len(e.Rows) > 0:
 			rows := make([]string, len(e.Rows))
 			for i, r := range e.Rows {
-				rows[i] = fmt.Sprintf("%s = %s %s", kube.Printable(r.Label), formatValue(r.Value), unit)
+				rows[i] = fmt.Sprintf(layoutRow, kube.Printable(r.Label), formatValue(r.Value), unit)
 			}
-			fmt.Fprintf(w, ", table: %s", strings.Join(rows, "; "))
+			fmt.Fprintf(w, layoutTable, strings.Join(rows, layoutRowSep))
 			if e.Truncated {
-				w.WriteString("; more rows not shown")
+				w.WriteString(layoutMoreRows)
 			}
 		case e.State == evidence.StateAvailable:
-			fmt.Fprintf(w, ": %s %s", formatValue(e.Value), unit)
+			fmt.Fprintf(w, layoutValue, formatValue(e.Value), unit)
 		case e.State == evidence.StateError && e.ErrorClass != "":
-			fmt.Fprintf(w, ": error %s", kube.Printable(e.ErrorClass))
+			fmt.Fprintf(w, layoutErrorClass, kube.Printable(e.ErrorClass))
 		case e.State == evidence.StateError:
-			w.WriteString(": error")
+			w.WriteString(layoutError)
 		default:
-			w.WriteString(": no data")
+			w.WriteString(layoutMissing)
 		}
 		w.WriteString("\n")
 	}

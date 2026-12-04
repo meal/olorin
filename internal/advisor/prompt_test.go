@@ -226,21 +226,33 @@ func TestUserMessage(t *testing.T) {
 }
 
 func TestPromptRevision(t *testing.T) {
-	if PromptRevision() != PromptRevision() {
+	first, second := PromptRevision(), PromptRevision()
+	if first != second {
 		t.Fatal("PromptRevision is not stable across calls")
 	}
 	if !strings.HasPrefix(PromptRevision(), "sha256:") {
 		t.Errorf("PromptRevision = %q, want a sha256: prefix", PromptRevision())
 	}
-	if got := revision(systemReads, systemHypotheses, readsSchema, hypothesesSchema); got != PromptRevision() {
+	if got := revision(promptParts()...); got != PromptRevision() {
 		t.Errorf("revision of the current texts = %s, PromptRevision = %s", got, PromptRevision())
 	}
-	base := []string{systemReads, systemHypotheses, readsSchema, hypothesesSchema}
-	for i, name := range []string{"reads prompt", "hypotheses prompt", "reads schema", "hypotheses schema"} {
+	base := promptParts()
+	named := map[string]string{
+		"reads prompt": systemReads, "hypotheses prompt": systemHypotheses,
+		"reads schema": readsSchema, "hypotheses schema": hypothesesSchema,
+		"evidence heading": layoutEvidence, "catalogue heading": layoutCatalogue,
+		"read limit line": layoutLimit, "missing record": layoutMissing,
+	}
+	for name, part := range named {
+		if !slices.Contains(base, part) {
+			t.Errorf("the %s is not part of the revision", name)
+		}
+	}
+	for i := range base {
 		altered := slices.Clone(base)
 		altered[i] += " "
 		if revision(altered...) == PromptRevision() {
-			t.Errorf("altering the %s leaves the revision unchanged", name)
+			t.Errorf("altering part %d (%q) leaves the revision unchanged", i, base[i])
 		}
 	}
 	// Moving text from one part to the next is a change too.
