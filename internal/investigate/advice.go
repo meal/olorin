@@ -43,7 +43,8 @@ const (
 // hypotheses. Nothing it does changes the decision.
 type AdviceReconciler struct {
 	Client client.Client
-	// Config supplies the budget when Budget is 0.
+	// Config names the target of each service, as for the investigation
+	// controller, and supplies the budget when Budget is 0.
 	Config    *config.Config
 	Knowledge *Knowledge
 	// Sources answer catalogue queries, as for the investigation controller.
@@ -79,8 +80,8 @@ type keptAdvice struct {
 // investigation arrives as a status write, which changes no generation.
 // Whether there is anything to do is decided in Reconcile.
 func (r *AdviceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.Knowledge == nil || r.Advisor == nil {
-		return errors.New("advice controller needs knowledge and an advisor")
+	if r.Config == nil || r.Knowledge == nil || r.Advisor == nil {
+		return errors.New("advice controller needs configuration, knowledge and an advisor")
 	}
 	r.once.Do(r.defaults)
 	r.reader = mgr.GetAPIReader()
@@ -164,36 +165,66 @@ func (r *AdviceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	adv := r.keptFor(req.NamespacedName, inc.UID)
 	if adv == nil {
-		stored, why := r.usable(&inc)
+		b, why := r.usable(&inc)
 		if why != "" {
 			ctrl.LoggerFrom(ctx).Info("no assessment: "+why, "outcome", inc.Status.Investigation.Outcome)
 			return ctrl.Result{}, nil
 		}
-		adv = r.assess(ctx, &inc, stored)
+		adv = r.assess(ctx, &inc, b)
 		r.keep(req.NamespacedName, inc.UID, adv)
 	}
 	return r.write(ctx, req.NamespacedName, &inc, adv)
 }
 
-// usable returns the stored evidence of inc's investigation, or why it cannot
-// be assessed by this operator: a record without a window (written before
-// windows were stored for every known target) or read with another catalogue.
-func (r *AdviceReconciler) usable(inc *v1alpha1.Incident) ([]evidence.Evidence, string) {
+// basis is what an assessment reads from: the stored evidence of the
+// investigation, and the target and window of new reads. The target comes
+// from configuration and the window is one Window could have produced; status
+// supplies neither unchecked, since both are substituted into queries.
+type basis struct {
+	stored []evidence.Evidence
+	target evidence.Target
+	window evidence.Window
+}
+
+// usable returns the basis of inc's assessment, or why this operator does not
+// assess it: the service is not configured, the stored target is not the
+// configured one, the window is missing (a record written before windows were
+// stored for every known target) or one Window never produces, or the
+// evidence was read with another catalogue.
+func (r *AdviceReconciler) usable(inc *v1alpha1.Incident) (basis, string) {
 	inv := inc.Status.Investigation
+	svc, ok := configuredService(r.Config, inc)
 	switch {
-	case inv.Window == nil:
-		return nil, "the investigation has no window; it was written by an earlier version"
+	case !ok:
+		return basis{}, "the incident's service is not configured"
 	case inv.Target == nil:
-		return nil, "the investigation has no target"
+		return basis{}, "the investigation has no target"
+	case inv.Target.Namespace != svc.Namespace || inv.Target.Deployment != svc.Deployment:
+		return basis{}, "the investigation's target is not the service's configured target"
+	case inv.Window == nil:
+		return basis{}, "the investigation has no window; it was written by an earlier version"
+	}
+	w := evidence.Window{Start: inv.Window.Start.Time, End: inv.Window.End.Time}
+	switch {
+	case w.Start.After(w.End):
+		return basis{}, "the investigation's window ends before it starts"
+	case w.End.Sub(w.Start) > maxWindow:
+		return basis{}, fmt.Sprintf("the investigation's window is longer than %s", maxWindow)
+	case w.End.After(r.Now()):
+		return basis{}, "the investigation's window ends in the future"
 	case inv.CatalogRevision != r.Knowledge.Catalog.Revision():
-		return nil, fmt.Sprintf("the investigation was read with catalogue %s, the loaded one is %s",
+		return basis{}, fmt.Sprintf("the investigation was read with catalogue %s, the loaded one is %s",
 			inv.CatalogRevision, r.Knowledge.Catalog.Revision())
 	}
 	stored, err := evidenceOf(inv)
 	if err != nil {
-		return nil, err.Error()
+		return basis{}, err.Error()
 	}
-	return stored, ""
+	return basis{
+		stored: stored,
+		target: evidence.Target{Namespace: svc.Namespace, Service: svc.Name, Deployment: svc.Deployment},
+		window: w,
+	}, ""
 }
 
 // write patches adv into status.investigation.advice and reads it back.
@@ -232,12 +263,11 @@ func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, 
 
 // assess makes the playbook's read, asks the model which reads to add, makes
 // them, and asks for hypotheses. It always returns a result with a state.
-func (r *AdviceReconciler) assess(ctx context.Context, inc *v1alpha1.Incident, stored []evidence.Evidence) *v1alpha1.Advice {
+func (r *AdviceReconciler) assess(ctx context.Context, inc *v1alpha1.Incident, b basis) *v1alpha1.Advice {
 	log := ctrl.LoggerFrom(ctx)
 	inv := inc.Status.Investigation
 	cat := r.Knowledge.Catalog
-	w := evidence.Window{Start: inv.Window.Start.Time, End: inv.Window.End.Time}
-	target := evidence.Target{Namespace: inv.Target.Namespace, Service: inc.Spec.Service, Deployment: inv.Target.Deployment}
+	stored, target, w := b.stored, b.target, b.window
 
 	adv := &v1alpha1.Advice{Model: r.Advisor.Model, PromptRevision: advisor.PromptRevision(), StartedAt: metav1.NewTime(r.Now())}
 	finish := func(state v1alpha1.AdviceState, class string) *v1alpha1.Advice {

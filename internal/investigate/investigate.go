@@ -163,7 +163,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 		return inv, n
 	}
 
-	svc, ok := r.service(inc)
+	svc, ok := configuredService(r.Config, inc)
 	if !ok {
 		return finish(v1alpha1.OutcomeNoTarget)
 	}
@@ -219,9 +219,14 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	return finish(outcome)
 }
 
-// service returns the configured target of the incident's service.
-func (r *Reconciler) service(inc *v1alpha1.Incident) (config.Service, bool) {
-	src, ok := r.Config.Source(inc.Spec.Source)
+// configuredService returns the configured target of the incident's service:
+// the only target either controller reads. Without configuration there is
+// none.
+func configuredService(cfg *config.Config, inc *v1alpha1.Incident) (config.Service, bool) {
+	if cfg == nil {
+		return config.Service{}, false
+	}
+	src, ok := cfg.Source(inc.Spec.Source)
 	if !ok {
 		return config.Service{}, false
 	}

@@ -295,10 +295,12 @@ type adviceRig struct {
 }
 
 // newAdviceRig reads Prometheus from promSource and Kubernetes from the test
-// API server; the model is m.
+// API server; the model is m. demo-worker is configured in the test
+// namespace, where the stored investigations name it.
 func newAdviceRig(t *testing.T, m *modelServer, promSource evidence.LiveSource) *adviceRig {
 	t.Helper()
 	h := newHarness(t)
+	h.cfg = configIn(h.ns)
 	return &adviceRig{
 		harness: h, model: m, budget: 20 * time.Second, now: time.Now,
 		promReads: &counting{LiveSource: promSource},
@@ -861,7 +863,7 @@ func TestAdviceOldCRD(t *testing.T) {
 	}
 
 	r := &AdviceReconciler{
-		Client: c, reader: c, Config: newHarnessConfig(), Knowledge: know,
+		Client: c, reader: c, Config: configIn(ns), Knowledge: know,
 		Sources: map[string]evidence.LiveSource{evidence.SourcePrometheus: prometheusDown(t), evidence.SourceKubernetes: &kube.Source{Reader: c}},
 		Advisor: &advisor.Client{URL: m.URL, Model: "recorded"},
 		Now:     time.Now, Metrics: NewMetrics(prometheus.NewRegistry()),
@@ -903,7 +905,8 @@ func (c *tickingClock) Now() time.Time {
 
 func TestAdviceWriteRetried(t *testing.T) {
 	rig := newAdviceRig(t, newModel(t, replay(t)), prometheusDown(t))
-	rig.now = (&tickingClock{t: clockStart}).Now
+	// The stored window ends at captureEnd; the clock runs on from there.
+	rig.now = (&tickingClock{t: captureEnd}).Now
 	var mu sync.Mutex
 	var patches [][]byte
 	rig.wrap = func(c client.WithWatch) client.Client {
@@ -1032,6 +1035,9 @@ func TestAdviceConcurrentWriters(t *testing.T) {
 	rig.kube = &stub{name: evidence.SourceKubernetes, values: values}
 	// The advice controller's playbook read goes to the same stub.
 	rig.promReads = &counting{LiveSource: rig.prom}
+	// The investigation controller stores the configured target; the test
+	// playbook acts on staging-demo/demo-worker.
+	rig.cfg = newHarnessConfig()
 	rig.lifecycle, rig.investigate = true, true
 	rig.start()
 
