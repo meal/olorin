@@ -169,6 +169,11 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	}
 	target := evidence.Target{Namespace: svc.Namespace, Service: svc.Name, Deployment: svc.Deployment}
 	inv.Target = &v1alpha1.InvestigationTarget{Namespace: target.Namespace, Deployment: target.Deployment}
+	// With a known target the window and catalogue are stored even when no
+	// playbook applies: the advice controller reads over them.
+	w := Window(inc.Spec.StartsAt.Time, started)
+	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
+	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
 
 	pb, err := playbook.Match(r.Knowledge.Playbooks, inc.Spec.AlertName, inc.Spec.Service)
 	if err != nil {
@@ -188,10 +193,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 		return finish(v1alpha1.OutcomeNoProcedure)
 	}
 
-	w := Window(inc.Spec.StartsAt.Time, started)
-	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
 	inv.Playbook = &v1alpha1.PlaybookRef{ID: pb.ID, Version: int32(pb.Version), Revision: pb.Revision}
-	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
 
 	evs := make([]evidence.Evidence, 0, len(pb.Evidence))
 	outcome := v1alpha1.OutcomeComplete
