@@ -1,0 +1,26 @@
+Incident: DiskFull · demo-worker · staging
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z
+
+Impact: No procedure matches this alert, so its impact has not been assessed.
+
+Facts:
+- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E1] (requested by the model)
+- Share of workers busy: 0.97 ratio (09:51:00–10:06:00 UTC) [E2] (requested by the model)
+
+Hypothesis: none
+
+Model assessment (qwen-27b; not verified, may be wrong):
+- The workers are saturated, which fits a backlog but not a full disk. [E1, E2]
+
+Missing evidence: none
+
+Timeline: none
+
+Procedure: no matching procedure.
+History: No verified precedent.
+
+Next step: none.
+
+Evidence:
+E1 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:55Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker (requested by the model)
+E2 worker.busy_ratio available 0.97 ratio observed 2026-01-15T10:05:55Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z prometheus:worker.busy_ratio (requested by the model)

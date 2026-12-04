@@ -38,6 +38,30 @@ type Hypothesis struct {
 	EvidenceRefs []string
 }
 
+// Assessment is a language model's reading of the evidence. It is shown
+// after the rule-based hypothesis and never changes anything above it.
+// Unavailable, when set, says why there is no assessment; Withheld means a
+// stored assessment failed its checks and is not shown. Otherwise
+// Hypotheses hold the model's text, each citing available records.
+type Assessment struct {
+	Model       string
+	Unavailable string
+	Withheld    bool
+	Hypotheses  []Hypothesis
+}
+
+// Who asked for a record read for the assessment (Evidence.RequestedBy).
+const (
+	RequestedByPlaybook = "playbook"
+	RequestedByModel    = "model"
+)
+
+// Why an assessment is not shown, as the brief words it.
+const (
+	AssessmentRejected   = "the answer failed the checks"
+	AssessmentNoEvidence = "nothing could be measured"
+)
+
 // RunbookRef pins the procedure a recommendation comes from.
 type RunbookRef struct {
 	ID       string
@@ -68,7 +92,8 @@ type Brief struct {
 	Impact          Fact // statement; refs are [baseline, symptom] when both are available
 	Facts           []Fact
 	Hypotheses      []Hypothesis
-	MissingEvidence []string // evidence IDs
+	Assessment      *Assessment // nil: no model was asked, nothing is printed
+	MissingEvidence []string    // evidence IDs
 	RunbookRef      *RunbookRef
 	HistoryRefs     []string // verified outcome records; none exist yet
 	NextStep        NextStep

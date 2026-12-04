@@ -185,6 +185,12 @@ func Validate(b Brief) error {
 			return err
 		}
 	}
+	if err := validateAssessment(b, byID); err != nil {
+		return err
+	}
+	// Records read for the assessment may fail without touching the
+	// decision: only the investigation's own count against an action.
+	ownMissing := 0
 	for _, id := range b.MissingEvidence {
 		e, ok := byID[id]
 		if !ok {
@@ -193,21 +199,29 @@ func Validate(b Brief) error {
 		if e.State == evidence.StateAvailable {
 			return fmt.Errorf("evidence %s is listed as missing but is available", id)
 		}
+		if e.RequestedBy == "" {
+			ownMissing++
+		}
 	}
 	if err := checkText("next step", b.NextStep.Summary, nil, false); err != nil {
 		return err
 	}
 	switch b.NextStep.Kind {
 	case playbook.StepAction:
+		own := 0
 		for _, e := range b.Evidence {
+			if e.RequestedBy != "" {
+				continue
+			}
+			own++
 			if e.State != evidence.StateAvailable {
 				return fmt.Errorf("an action cannot be proposed while evidence %s is %s", e.ID, e.State)
 			}
 		}
 		switch {
-		case len(b.Evidence) == 0:
+		case own == 0:
 			return fmt.Errorf("an action cannot be proposed without evidence")
-		case len(b.MissingEvidence) > 0:
+		case ownMissing > 0:
 			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
 		case b.NextStep.Withheld:
 			if b.NextStep.ID == "" || b.NextStep.Action != nil || b.NextStep.Verify != nil {
@@ -247,6 +261,50 @@ func Validate(b Brief) error {
 		}
 	default:
 		return fmt.Errorf("unknown timeline state %q", b.TimelineState)
+	}
+	return nil
+}
+
+// validateAssessment checks the model's text like the rest of the brief, but
+// stricter about numbers: it may state none at all, not even one of a record
+// it cites (row labels apart). Each hypothesis cites available records, and
+// each record read for the assessment names who asked for it.
+func validateAssessment(b Brief, byID map[string]evidence.Evidence) error {
+	for _, e := range b.Evidence {
+		switch e.RequestedBy {
+		case "", RequestedByPlaybook, RequestedByModel:
+		default:
+			return fmt.Errorf("evidence %s was requested by %q", e.ID, e.RequestedBy)
+		}
+	}
+	a := b.Assessment
+	if a == nil {
+		return nil
+	}
+	if a.Withheld && (a.Unavailable != "" || len(a.Hypotheses) > 0) {
+		return fmt.Errorf("a withheld assessment shows nothing")
+	}
+	if a.Unavailable != "" && len(a.Hypotheses) > 0 {
+		return fmt.Errorf("an unavailable assessment holds hypotheses")
+	}
+	for _, h := range a.Hypotheses {
+		if len(h.EvidenceRefs) == 0 {
+			return fmt.Errorf("assessment %q cites no evidence", h.Text)
+		}
+		var cited []evidence.Evidence
+		for _, ref := range h.EvidenceRefs {
+			e, ok := byID[ref]
+			if !ok {
+				return fmt.Errorf("assessment references unknown evidence %s", ref)
+			}
+			if e.State != evidence.StateAvailable {
+				return fmt.Errorf("assessment rests on evidence %s, which is %s", ref, e.State)
+			}
+			cited = append(cited, e)
+		}
+		if !FreeOfNumbers(StripLabels(h.Text, cited)) {
+			return fmt.Errorf("assessment states a number: %q", h.Text)
+		}
 	}
 	return nil
 }
@@ -323,11 +381,11 @@ func Render(b Brief) (string, error) {
 	for _, f := range b.Facts {
 		e := byID[f.EvidenceRefs[0]]
 		if isTable(e) {
-			fmt.Fprintf(&w, "- %s: %s%s\n", f.Label, measured(e), refs(f.EvidenceRefs))
+			fmt.Fprintf(&w, "- %s: %s%s%s\n", f.Label, measured(e), refs(f.EvidenceRefs), readNote(e))
 			continue
 		}
-		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s\n", f.Label, measured(e),
-			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs))
+		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s%s\n", f.Label, measured(e),
+			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs), readNote(e))
 	}
 
 	w.WriteString("\nHypothesis:")
@@ -337,6 +395,19 @@ func Render(b Brief) (string, error) {
 	for _, h := range b.Hypotheses {
 		fmt.Fprintf(&w, " %s%s", h.Text, refs(h.EvidenceRefs))
 	}
+	if a := b.Assessment; a != nil {
+		switch {
+		case a.Withheld:
+			w.WriteString("\n\nModel assessment: withheld (the stored record failed its checks).")
+		case a.Unavailable != "":
+			fmt.Fprintf(&w, "\n\nModel assessment: not available (%s).", a.Unavailable)
+		default:
+			fmt.Fprintf(&w, "\n\nModel assessment (%s; not verified, may be wrong):", a.Model)
+			for _, h := range a.Hypotheses {
+				fmt.Fprintf(&w, "\n- %s%s", h.Text, refs(h.EvidenceRefs))
+			}
+		}
+	}
 	w.WriteString("\n\nMissing evidence:")
 	if len(b.MissingEvidence) == 0 {
 		w.WriteString(" none")
@@ -345,7 +416,7 @@ func Render(b Brief) (string, error) {
 	for _, id := range b.MissingEvidence {
 		// The source's raw error text is deliberately not shown; a live
 		// source's error class is.
-		fmt.Fprintf(&w, "- %s %s: %s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]))
+		fmt.Fprintf(&w, "- %s %s: %s%s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]), readNote(byID[id]))
 	}
 
 	// Event text comes from the cluster as written; it is not measured data.
@@ -416,7 +487,7 @@ func Render(b Brief) (string, error) {
 		if e.State == evidence.StateAvailable {
 			fmt.Fprintf(&w, " %s observed %s", measured(e), e.ObservedAt.UTC().Format(stamp))
 		}
-		fmt.Fprintf(&w, " window %s/%s %s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link)
+		fmt.Fprintf(&w, " window %s/%s %s%s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link, readNote(e))
 	}
 	return w.String(), nil
 }
@@ -440,6 +511,12 @@ func (b Brief) renderedText() []string {
 			out = append(out, r.Label)
 		}
 	}
+	if a := b.Assessment; a != nil {
+		out = append(out, a.Model, a.Unavailable)
+		for _, h := range a.Hypotheses {
+			out = append(out, h.Text)
+		}
+	}
 	if r := b.RunbookRef; r != nil {
 		out = append(out, r.ID, r.Path, r.Revision)
 	}
@@ -451,6 +528,17 @@ func (b Brief) renderedText() []string {
 		out = append(out, v.Checks...)
 	}
 	return out
+}
+
+// readNote says who asked for a record read for the assessment.
+func readNote(e evidence.Evidence) string {
+	switch e.RequestedBy {
+	case RequestedByPlaybook:
+		return " (read because the playbook asked)"
+	case RequestedByModel:
+		return " (requested by the model)"
+	}
+	return ""
 }
 
 // classNote is the error class of a failed live read, e.g. " (timeout)".

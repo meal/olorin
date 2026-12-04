@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/brief"
 	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/evidence"
@@ -56,9 +59,112 @@ func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 	default:
 		return brief.Brief{}, fmt.Errorf("stored investigation has unknown outcome %q", inv.Outcome)
 	}
+	if inv.Outcome != v1alpha1.OutcomeNoTarget {
+		b = withAdvice(b, inv, cat)
+	}
 	b.ExecutionNote = LiveExecutionNote
 	b.TimelineState = tlState
 	return b, nil
+}
+
+// maxModelName is the longest model name a stored assessment may carry.
+const maxModelName = 128
+
+// withAdvice adds the stored assessment and the records read for it to a
+// brief built without them. They are added after the decision, the impact
+// and the next step were settled, so they cannot change those. A stored
+// assessment that fails its checks is withheld together with its reads; the
+// rest of the brief stands.
+func withAdvice(b brief.Brief, inv *v1alpha1.Investigation, cat *evidence.Catalog) brief.Brief {
+	adv := inv.Advice
+	if adv == nil {
+		return b
+	}
+	reads, a, err := assessmentOf(inv, adv)
+	if err != nil {
+		b.Assessment = &brief.Assessment{Withheld: true}
+		return b
+	}
+	b.Assessment = a
+	b.Evidence = append(slices.Clone(b.Evidence), reads...)
+	for _, e := range reads {
+		if e.State == evidence.StateAvailable {
+			b.Facts = append(b.Facts, brief.Fact{Label: brief.Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
+		} else {
+			b.MissingEvidence = append(slices.Clone(b.MissingEvidence), e.ID)
+		}
+	}
+	return b
+}
+
+// assessmentOf re-checks a stored assessment against the records it cites:
+// its state, its counts, its reads, the model name and every hypothesis
+// (advisor.CheckHypotheses, which the controller applied before storing).
+// It returns the reads as evidence and the assessment to show.
+func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice) ([]evidence.Evidence, *brief.Assessment, error) {
+	if n := utf8.RuneCountInString(adv.Model); n > maxModelName || !utf8.ValidString(adv.Model) ||
+		slices.ContainsFunc([]rune(adv.Model), func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return nil, nil, errors.New("stored assessment has a model name that is not printable text of at most 128 characters")
+	}
+	complete := false
+	a := &brief.Assessment{}
+	switch adv.State {
+	case v1alpha1.AdviceComplete:
+		complete = true
+		a.Model = adv.Model
+	case v1alpha1.AdviceRejected:
+		a.Unavailable = brief.AssessmentRejected
+	case v1alpha1.AdviceNoEvidence:
+		a.Unavailable = brief.AssessmentNoEvidence
+	case v1alpha1.AdviceFailed:
+		if !evidence.IsClass(adv.ErrorClass) {
+			return nil, nil, fmt.Errorf("stored assessment failed with unknown error class %q", adv.ErrorClass)
+		}
+		a.Unavailable = adv.ErrorClass
+	default:
+		return nil, nil, fmt.Errorf("stored assessment has unknown state %q", adv.State)
+	}
+	if n := len(adv.Hypotheses); complete && (n < 1 || n > v1alpha1.MaxAdviceHypotheses) || !complete && n != 0 {
+		return nil, nil, fmt.Errorf("stored %s assessment has %d hypotheses", adv.State, n)
+	}
+	if len(adv.Reads) > v1alpha1.MaxAdviceReads {
+		return nil, nil, fmt.Errorf("stored assessment has %d reads, at most %d are stored", len(adv.Reads), v1alpha1.MaxAdviceReads)
+	}
+
+	own, err := evidenceOf(inv)
+	if err != nil {
+		return nil, nil, err
+	}
+	taken := make(map[string]bool, len(own)+len(adv.Reads))
+	for _, e := range own {
+		taken[e.ID] = true
+	}
+	for _, r := range adv.Reads {
+		if taken[r.ID] {
+			return nil, nil, fmt.Errorf("stored read %s repeats the ID of another record", r.ID)
+		}
+		taken[r.ID] = true
+		if r.RequestedBy != v1alpha1.RequestedByPlaybook && r.RequestedBy != v1alpha1.RequestedByModel {
+			return nil, nil, fmt.Errorf("stored read %s was requested by %q", r.ID, r.RequestedBy)
+		}
+	}
+	reads, err := recordsOf(inv, adv.Reads, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	got := make([]advisor.Hypothesis, 0, len(adv.Hypotheses))
+	for _, h := range adv.Hypotheses {
+		got = append(got, advisor.Hypothesis{Text: h.Text, Evidence: h.Evidence})
+	}
+	kept, dropped := advisor.CheckHypotheses(got, append(slices.Clone(own), reads...))
+	if dropped > 0 {
+		return nil, nil, fmt.Errorf("stored assessment has %d hypotheses that fail the checks", dropped)
+	}
+	for _, h := range kept {
+		a.Hypotheses = append(a.Hypotheses, brief.Hypothesis{Text: h.Text, EvidenceRefs: h.Evidence})
+	}
+	return reads, a, nil
 }
 
 // timelineStateOf maps a stored timeline state to the brief's. A record
@@ -222,14 +328,23 @@ func finite(s string) (float64, error) {
 }
 
 func evidenceOf(inv *v1alpha1.Investigation) ([]evidence.Evidence, error) {
-	if len(inv.Evidence) > 0 && inv.Window == nil {
+	return recordsOf(inv, inv.Evidence, false)
+}
+
+// recordsOf converts stored records read in the investigation's window.
+// The records of an assessment (advice) also carry who asked for them.
+func recordsOf(inv *v1alpha1.Investigation, records []v1alpha1.EvidenceRecord, advice bool) ([]evidence.Evidence, error) {
+	if len(records) > 0 && inv.Window == nil {
 		return nil, errors.New("stored investigation has evidence but no window")
 	}
-	out := make([]evidence.Evidence, 0, len(inv.Evidence))
-	for _, r := range inv.Evidence {
+	out := make([]evidence.Evidence, 0, len(records))
+	for _, r := range records {
 		e := evidence.Evidence{
 			ID: r.ID, Source: r.Source, QueryID: r.QueryID, Unit: r.Unit, State: evidence.State(r.State),
 			Start: inv.Window.Start.Time, End: inv.Window.End.Time,
+		}
+		if advice {
+			e.RequestedBy = r.RequestedBy
 		}
 		switch r.Source {
 		case evidence.SourcePrometheus:

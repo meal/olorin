@@ -292,3 +292,59 @@ func TestBriefCommandPrintsNothingForATamperedRecord(t *testing.T) {
 		t.Errorf("code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
 }
+
+// The brief shows the stored assessment. When it fails its checks the
+// command still prints the rule-based brief, says the assessment is withheld
+// and exits 0: the brief was printed.
+func TestBriefCommandShowsTheAssessment(t *testing.T) {
+	noClusterConfig(t)
+	_, restCfg, c := testenv.Start(t)
+	ns := testenv.Namespace(t, c)
+	t.Setenv("POD_NAMESPACE", "")
+	t.Setenv("OLORIN_KNOWLEDGE", "")
+	kc := kubeconfig(t, restCfg)
+	golden, err := os.ReadFile(filepath.Join("..", "..", "internal", "investigate", "testdata", "briefs", "complete.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := strings.ReplaceAll(string(golden), "testdata/knowledge", knowledgeDir)
+
+	advise := func(name, text string) {
+		t.Helper()
+		storedIncident(t, c, ns, name, true)
+		var inc v1alpha1.Incident
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: name}, &inc); err != nil {
+			t.Fatal(err)
+		}
+		at := metav1.NewTime(time.Date(2026, 1, 15, 10, 6, 5, 0, time.UTC))
+		inc.Status.Investigation.Advice = &v1alpha1.Advice{
+			State: v1alpha1.AdviceComplete, Model: "qwen-27b", PromptRevision: "sha256:0000000000000000",
+			StartedAt: at, CompletedAt: at,
+			Hypotheses: []v1alpha1.AdviceHypothesis{{Text: text, Evidence: []string{"E5", "E6"}}},
+		}
+		if err := c.Status().Update(context.Background(), &inc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advise("inc-advised", "The workers are saturated and too few for the backlog.")
+	advise("inc-tampered", "The workers are saturated at 97 percent.")
+
+	runBrief := func(name string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"brief", name, "--namespace", ns, "--knowledge", knowledgeDir, "--kubeconfig", kc}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	code, out, errOut := runBrief("inc-advised")
+	want := strings.Replace(plain, "\n\nMissing evidence:",
+		"\n\nModel assessment (qwen-27b; not verified, may be wrong):\n- The workers are saturated and too few for the backlog. [E5, E6]\n\nMissing evidence:", 1)
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("advised: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
+	}
+
+	code, out, errOut = runBrief("inc-tampered")
+	want = strings.Replace(plain, "\n\nMissing evidence:",
+		"\n\nModel assessment: withheld (the stored record failed its checks).\n\nMissing evidence:", 1)
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("tampered: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
+	}
+}

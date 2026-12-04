@@ -1,0 +1,74 @@
+# Synthetic stored Incident (scenario B: the database is the bottleneck) with
+# the assessment the advice controller stores. playbook.revision and
+# catalogRevision are filled in by the test from the test knowledge.
+apiVersion: olorin.dev/v1alpha1
+kind: Incident
+metadata: {namespace: olorin, name: inc-b}
+spec:
+  source: grafana-staging
+  cluster: demo
+  environment: staging
+  alertName: OldestMessageAgeHigh
+  service: demo-worker
+  fingerprint: f00d
+  startsAt: "2026-01-15T10:05:00Z"
+  state: firing
+status:
+  investigation:
+    outcome: Complete
+    startedAt: "2026-01-15T10:06:00Z"
+    completedAt: "2026-01-15T10:06:02Z"
+    window: {start: "2026-01-15T09:51:00Z", end: "2026-01-15T10:06:00Z"}
+    target: {namespace: staging-demo, deployment: demo-worker}
+    playbook: {id: test.worker-capacity, version: 1}
+    evidence:
+      - {id: E1, queryID: queue.oldest_message_age, source: prometheus, state: available, value: "240", unit: s, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E2, queryID: queue.oldest_message_age_window_start, source: prometheus, state: available, value: "20", unit: s, observedAt: "2026-01-15T09:52:00Z"}
+      - {id: E3, queryID: queue.enqueue_rate, source: prometheus, state: available, value: "12", unit: msg/s, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E4, queryID: queue.dequeue_rate, source: prometheus, state: available, value: "8", unit: msg/s, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E5, queryID: worker.ready_replicas, source: kubernetes, state: available, value: "2", unit: replicas, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E6, queryID: worker.busy_ratio, source: prometheus, state: available, value: "0.97", unit: ratio, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E7, queryID: database.connection_wait_p95, source: prometheus, state: available, value: "100", unit: ms, observedAt: "2026-01-15T10:05:50Z"}
+      - {id: E8, queryID: database.connection_headroom, source: prometheus, state: available, value: "14", unit: connections, observedAt: "2026-01-15T10:05:50Z"}
+    decision:
+      kind: query
+      queryID: database.pool_connections_by_client
+      failedCondition: database.connection_wait_p95
+      hypothesis: Workers are waiting for database connections; adding workers would add contention.
+    advice:
+      state: Complete
+      model: qwen-27b
+      promptRevision: "sha256:0000000000000000"
+      startedAt: "2026-01-15T10:06:03Z"
+      completedAt: "2026-01-15T10:06:20Z"
+      reads:
+        - id: E9
+          queryID: database.pool_connections_by_client
+          source: prometheus
+          state: available
+          unit: connections
+          observedAt: "2026-01-15T10:05:55Z"
+          requestedBy: playbook
+          rows:
+            - {label: reporting, value: "41"}
+            - {label: worker-2, value: "5"}
+        - id: E10
+          queryID: database.pool_connections_in_use
+          source: prometheus
+          state: available
+          value: "46"
+          unit: connections
+          observedAt: "2026-01-15T10:05:55Z"
+          requestedBy: model
+        - id: E11
+          queryID: worker.busy_workers
+          source: prometheus
+          state: error
+          unit: workers
+          errorClass: timeout
+          requestedBy: model
+      hypotheses:
+        - text: The reporting client holds most pool connections, so workers wait for one.
+          evidence: [E7, E9, E10]
+        - text: worker-2 holds few connections, so the wait is not its doing.
+          evidence: [E9]

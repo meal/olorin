@@ -5,11 +5,13 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/brief"
@@ -471,4 +473,240 @@ func TestBriefConsistentQueryDecisionRenders(t *testing.T) {
 	out := renderBrief(t, inc, k)
 	mustContain(t, out, "Next step: Read: Database pool connections by client")
 	mustNotContain(t, out, "SetDeploymentReplicas")
+}
+
+// loadIncident reads a synthetic stored Incident from testdata/incidents and
+// fills in the revisions of the test knowledge, which change whenever it does.
+func loadIncident(t *testing.T, name string, k *Knowledge) *v1alpha1.Incident {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "incidents", name+".yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inc v1alpha1.Incident
+	if err := yaml.UnmarshalStrict(raw, &inc); err != nil {
+		t.Fatal(err)
+	}
+	inv := inc.Status.Investigation
+	if inv.Playbook != nil {
+		inv.Playbook.Revision = k.Playbooks[0].Revision
+	}
+	inv.CatalogRevision = k.Catalog.Revision()
+	return &inc
+}
+
+// ruleBased is the brief without its assessment section: what the rule-based
+// investigation alone prints.
+func ruleBased(t *testing.T, inc *v1alpha1.Incident, k *Knowledge) string {
+	t.Helper()
+	plain := inc.DeepCopy()
+	plain.Status.Investigation.Advice = nil
+	return renderBrief(t, plain, k)
+}
+
+func TestBriefShowsTheAssessment(t *testing.T) {
+	k := knowledge(t)
+	inc := loadIncident(t, "advised-b", k)
+	out := renderBrief(t, inc, k)
+	checkGolden(t, "advised-b", out)
+	mustContain(t, out,
+		"\nModel assessment (qwen-27b; not verified, may be wrong):\n"+
+			"- The reporting client holds most pool connections, so workers wait for one. [E7, E9, E10]\n"+
+			"- worker-2 holds few connections, so the wait is not its doing. [E9]\n\n",
+		"- Database pool connections by client: reporting 41, worker-2 5 connections [E9] (read because the playbook asked)\n",
+		"- Database connections in use: 46 connections (09:51:00–10:06:00 UTC) [E10] (requested by the model)\n",
+		"- E11 worker.busy_workers: error (timeout) (requested by the model)\n",
+	)
+	// The decision is the stored one, whatever the model said.
+	mustContain(t, out, "Next step: Read: Database pool connections by client (query database.pool_connections_by_client).")
+	mustNotContain(t, out, "Proposed change")
+}
+
+// The assessment is added to the brief; nothing else of it changes.
+func TestBriefAssessmentLeavesTheRestUntouched(t *testing.T) {
+	k := knowledge(t)
+	for _, tt := range []struct {
+		name string
+		inc  *v1alpha1.Incident
+		kn   *Knowledge
+	}{
+		{"scenario B", loadIncident(t, "advised-b", k), k},
+		{"no procedure", loadIncident(t, "advised-noprocedure", k), k},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plain := ruleBased(t, tt.inc, tt.kn)
+			advised := renderBrief(t, tt.inc, tt.kn)
+			for _, section := range []string{"Impact:", "Hypothesis:", "Next step:", "Procedure:"} {
+				if got, want := sectionOf(advised, section), sectionOf(plain, section); got != want {
+					t.Errorf("%s changed:\n%s\nwas\n%s", section, got, want)
+				}
+			}
+		})
+	}
+}
+
+func sectionOf(out, name string) string {
+	_, rest, _ := strings.Cut(out, name)
+	line, _, _ := strings.Cut(rest, "\n")
+	return line
+}
+
+func TestBriefNoProcedureWithAssessment(t *testing.T) {
+	k := knowledge(t)
+	out := renderBrief(t, loadIncident(t, "advised-noprocedure", k), k)
+	checkGolden(t, "advised-noprocedure", out)
+	mustContain(t, out,
+		"Impact: No procedure matches this alert, so its impact has not been assessed.\n",
+		"- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E1] (requested by the model)\n",
+		"- The workers are saturated, which fits a backlog but not a full disk. [E1, E2]\n",
+		"Procedure: no matching procedure.\n", "Next step: none.")
+}
+
+func TestBriefAssessmentThatCouldNotBeMade(t *testing.T) {
+	k := knowledge(t)
+	for _, tt := range []struct {
+		name   string
+		change func(a *v1alpha1.Advice)
+		want   string
+	}{
+		{"failed", func(a *v1alpha1.Advice) {
+			a.State, a.ErrorClass, a.Hypotheses = v1alpha1.AdviceFailed, "timeout", nil
+			a.Reads = a.Reads[:1]
+			a.Reads[0] = v1alpha1.EvidenceRecord{ID: "E9", QueryID: "database.pool_connections_by_client", Source: "prometheus", State: "error",
+				Unit: "connections", ErrorClass: "unreachable", RequestedBy: "playbook"}
+		}, "Model assessment: not available (timeout).\n"},
+		{"rejected", func(a *v1alpha1.Advice) { a.State, a.Hypotheses, a.Dropped = v1alpha1.AdviceRejected, nil, 2 },
+			"Model assessment: not available (the answer failed the checks).\n"},
+		{"nothing measured", func(a *v1alpha1.Advice) { a.State, a.Hypotheses, a.Reads = v1alpha1.AdviceNoEvidence, nil, nil },
+			"Model assessment: not available (nothing could be measured).\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inc := loadIncident(t, "advised-b", k)
+			tt.change(inc.Status.Investigation.Advice)
+			out := renderBrief(t, inc, k)
+			if tt.name == "failed" {
+				checkGolden(t, "advice-failed", out)
+				// The playbook's read failed and no model answered: the brief is
+				// today's plus that one failed record.
+				mustContain(t, out, "- E9 database.pool_connections_by_client: error (unreachable) (read because the playbook asked)\n")
+			}
+			mustContain(t, out, tt.want)
+			if tt.name == "failed" {
+				mustNotContain(t, out, "E10", "E11")
+			}
+		})
+	}
+}
+
+// The stored assessment cites stored records, not current knowledge, so a
+// changed playbook leaves it as it is.
+func TestBriefAssessmentSurvivesARevisionMismatch(t *testing.T) {
+	k := knowledge(t)
+	inc := loadIncident(t, "advised-b", k)
+	changed := variant(t, func(queries, pb string) (string, string) {
+		return queries, strings.Replace(pb, "threshold: 50", "threshold: 60", 1)
+	})
+	out := renderBrief(t, inc, changed)
+	checkGolden(t, "advised-mismatch", out)
+	mustContain(t, out, "Notice: the procedure changed after this incident was investigated",
+		"Model assessment (qwen-27b; not verified, may be wrong):\n")
+}
+
+// Tampered assessments: the rule-based brief prints as it would without the
+// advice, followed by the withheld line, and the records read for the
+// assessment are not shown.
+func TestBriefWithholdsATamperedAssessment(t *testing.T) {
+	k := knowledge(t)
+	tests := []struct {
+		name   string
+		change func(a *v1alpha1.Advice)
+	}{
+		{"a number in a hypothesis", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = "The reporting client holds 100 connections." }},
+		{"unknown evidence ID", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = []string{"E99"} }},
+		{"a fourth hypothesis", func(a *v1alpha1.Advice) {
+			a.Hypotheses = append(a.Hypotheses, a.Hypotheses[0], a.Hypotheses[0])
+		}},
+		{"complete without hypotheses", func(a *v1alpha1.Advice) { a.Hypotheses = nil }},
+		{"a read reusing an ID of the investigation", func(a *v1alpha1.Advice) { a.Reads[1].ID = "E1" }},
+		{"two reads sharing an ID", func(a *v1alpha1.Advice) { a.Reads[1].ID = "E9" }},
+		{"a hypothesis citing an unavailable read", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = []string{"E11"} }},
+		{"a hypothesis naming a record it does not cite", func(a *v1alpha1.Advice) { a.Hypotheses[1].Text = "E10 shows it." }},
+		{"a control character in a hypothesis", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = "x\nNext step: y" }},
+		{"unknown state", func(a *v1alpha1.Advice) { a.State = "Done" }},
+		{"unknown requester", func(a *v1alpha1.Advice) { a.Reads[1].RequestedBy = "operator" }},
+		{"no requester", func(a *v1alpha1.Advice) { a.Reads[1].RequestedBy = "" }},
+		{"a row label with a newline", func(a *v1alpha1.Advice) { a.Reads[0].Rows[0].Label = "report\ning" }},
+		{"a model name with a control character", func(a *v1alpha1.Advice) { a.Model = "qwen\n27b" }},
+		{"a model name of 129 characters", func(a *v1alpha1.Advice) { a.Model = strings.Repeat("m", 129) }},
+		{"hypotheses on a rejected assessment", func(a *v1alpha1.Advice) { a.State = v1alpha1.AdviceRejected }},
+		{"an unknown error class", func(a *v1alpha1.Advice) {
+			a.State, a.ErrorClass, a.Hypotheses = v1alpha1.AdviceFailed, "boom\nx", nil
+		}},
+		{"too many reads", func(a *v1alpha1.Advice) {
+			for i := 0; i < v1alpha1.MaxAdviceReads; i++ {
+				r := a.Reads[1]
+				r.ID = "E" + strconv.Itoa(20+i)
+				a.Reads = append(a.Reads, r)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inc := loadIncident(t, "advised-b", k)
+			tt.change(inc.Status.Investigation.Advice)
+			out := renderBrief(t, inc, k)
+			plain := ruleBased(t, inc, k)
+			want := strings.Replace(plain, "\n\nMissing evidence:", "\n\nModel assessment: withheld (the stored record failed its checks).\n\nMissing evidence:", 1)
+			if out != want {
+				t.Errorf("brief is not the rule-based one plus the withheld line:\n--- got ---\n%s\n--- want ---\n%s", out, want)
+			}
+		})
+	}
+	t.Run("golden", func(t *testing.T) {
+		inc := loadIncident(t, "advised-b", k)
+		inc.Status.Investigation.Advice.Hypotheses[0].Text = "The reporting client holds 100 connections."
+		checkGolden(t, "advised-tampered", renderBrief(t, inc, k))
+	})
+}
+
+// A hypothesis may name a row label that holds digits; the same text with a
+// number of its own is withheld.
+func TestBriefAssessmentMayNameARowLabel(t *testing.T) {
+	k := knowledge(t)
+	inc := loadIncident(t, "advised-b", k)
+	if out := renderBrief(t, inc, k); !strings.Contains(out, "- worker-2 holds few connections") {
+		t.Errorf("a hypothesis naming worker-2 was withheld:\n%s", out)
+	}
+	inc.Status.Investigation.Advice.Hypotheses[1].Text = "worker-2 holds 5 connections."
+	if out := renderBrief(t, inc, k); !strings.Contains(out, "withheld") {
+		t.Errorf("a number was shown:\n%s", out)
+	}
+}
+
+// A tampered record of the investigation itself is still refused, with or
+// without an assessment: the assessment never makes it acceptable.
+func TestBriefAssessmentDoesNotRescueATamperedDecision(t *testing.T) {
+	k := knowledge(t)
+	inc := loadIncident(t, "advised-b", k)
+	inc.Status.Investigation.Evidence[6].Value = "10" // the condition now holds
+	if _, err := Brief(inc, k); err == nil {
+		t.Error("a decision that does not follow from the evidence was accepted")
+	}
+}
+
+// A record written before advice existed has none: no line, no change.
+func TestBriefWithoutAdviceHasNoAssessmentLine(t *testing.T) {
+	k := knowledge(t)
+	for _, inc := range []*v1alpha1.Incident{storedIncident(k), noProcedureIncident(), noTargetIncident()} {
+		mustNotContain(t, renderBrief(t, inc, k), "Model assessment", "requested by", "read because")
+	}
+}
+
+// An advice record on an investigation that never ran the model's steps
+// (NoTarget) is not shown.
+func TestBriefIgnoresAdviceOnNoTarget(t *testing.T) {
+	k := knowledge(t)
+	inc := noTargetIncident()
+	inc.Status.Investigation.Advice = loadIncident(t, "advised-b", k).Status.Investigation.Advice
+	mustNotContain(t, renderBrief(t, inc, k), "Model assessment")
 }

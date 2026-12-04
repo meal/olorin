@@ -49,4 +49,7 @@ type Evidence struct {
 	Link       string
 	Detail     string // underlying error text when State is StateError; for logs only, never stored or rendered
 	ErrorClass string // one of the Class* constants when State is StateError on a live source
+	// RequestedBy is set only on a record read for the model's assessment:
+	// "playbook" or "model". The investigation's own records leave it empty.
+	RequestedBy string
 }
