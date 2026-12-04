@@ -41,6 +41,7 @@ func TestRunUsageErrors(t *testing.T) {
 		{"stray argument", []string{"backend", "extra"}, `unexpected argument "extra"`},
 		{"capture without url", []string{"advisor-capture", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
 		{"capture with a bad url", []string{"advisor-capture", "--url", "model:11434", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
+		{"capture with an empty query", []string{"advisor-capture", "--url", "http://m/v1?", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
 		{"capture without model", []string{"advisor-capture", "--url", "http://m", "--scenarios", "s", "--out", "o"}, "--model is required"},
 		{"capture without scenarios", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--out", "o"}, "--scenarios and --out are required"},
 		{"capture without out", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s"}, "--scenarios and --out are required"},

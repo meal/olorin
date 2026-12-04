@@ -176,7 +176,7 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 // server's address is never printed.
 func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, stderr io.Writer) int {
 	if u, err := url.Parse(c.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return usageError(stderr, "--url must be an http(s) URL without user info, query or fragment")
 	}
 	if c.Model == "" {

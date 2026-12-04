@@ -18,6 +18,11 @@ import (
 	"github.com/meal/olorin/internal/evidence"
 )
 
+// Server answers in this file are constructed. A compliant server, bound by
+// the request's schema, cannot produce several of them (a read that was not
+// offered, an extra or null field, trailing data, oversized content); they
+// exist to show the client refuses them whatever the server enforced.
+
 // completion is a chat-completion body whose message content is content.
 func completion(content, finish string) string {
 	b, err := json.Marshal(map[string]any{
