@@ -9,6 +9,7 @@
 # ~/.kube/config is never read or written.
 set -euo pipefail
 
+NAME=e2e
 CLUSTER=olorin-e2e
 NAMESPACE=olorin-system
 DEMO_NAMESPACE=staging-demo
@@ -31,33 +32,11 @@ PF_PID=""
 CLUSTER_CREATED=""
 PF_LOG="$WORK/port-forward.log"
 PORT=""
+KEEP_ON_EXIT=""
 
-kind() { go run "sigs.k8s.io/kind@${KIND_VERSION}" "$@"; }
-
-stop_pf() {
-  if [ -n "$PF_PID" ]; then
-    kill "$PF_PID" 2>/dev/null || true
-    wait "$PF_PID" 2>/dev/null || true
-    PF_PID=""
-  fi
-}
-
-cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
-  stop_pf
-  if [ -n "$CLUSTER_CREATED" ] &&
-    ! kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >"$WORK/kind-delete.log" 2>&1; then
-    echo "WARNING: could not delete kind cluster '$CLUSTER'; delete it with:" >&2
-    echo "  go run sigs.k8s.io/kind@${KIND_VERSION} delete cluster --name $CLUSTER" >&2
-    cat "$WORK/kind-delete.log" >&2 || true
-  fi
-  rm -rf "$WORK"
-  exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# shellcheck source=hack/lib.sh
+. "$ROOT/hack/lib.sh"
+install_cleanup
 
 diagnostics() {
   echo "---- diagnostics ----" >&2
@@ -69,95 +48,13 @@ diagnostics() {
   echo "---- end diagnostics ----" >&2
 }
 
-fail() {
-  echo "FAIL: $*" >&2
-  diagnostics
-  exit 1
-}
-
-ok() { echo "ok: $*"; }
-
-# wait_for DESCRIPTION TIMEOUT_SECONDS COMMAND...: poll until COMMAND succeeds.
-wait_for() {
-  local what=$1 timeout=$2
-  shift 2
-  local deadline=$((SECONDS + timeout))
-  until "$@" >/dev/null 2>&1; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      fail "timed out after ${timeout}s waiting for: $what"
-    fi
-    sleep 1
-  done
-}
-
-# incident_phases prints the sorted phases, comma-separated; it fails when
-# kubectl fails, so an unreachable cluster never reads as "no incidents".
-incident_phases() {
-  local out
-  out="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
-    -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}')" || return 1
-  printf '%s' "$out" | sort | paste -sd, -
-}
-
-phases_are() {
-  local got
-  got="$(incident_phases)" || return 1
-  [ "$got" = "$1" ]
-}
-
-start_pf() {
-  stop_pf
-  : >"$PF_LOG"
-  kubectl -n "$NAMESPACE" port-forward "svc/$RELEASE" :8080 >"$PF_LOG" 2>&1 &
-  PF_PID=$!
-  local deadline=$((SECONDS + 60))
-  PORT=""
-  while [ -z "$PORT" ]; do
-    PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$PF_LOG" | head -n1)"
-    if [ -z "$PORT" ]; then
-      kill -0 "$PF_PID" 2>/dev/null || fail "port-forward exited: $(cat "$PF_LOG")"
-      [ "$SECONDS" -lt "$deadline" ] || fail "port-forward did not start"
-      sleep 1
-    fi
-  done
-  # An unknown source answers 404: any HTTP answer proves the path to the pod.
-  wait_for "the webhook to answer through the port-forward" 60 \
-    bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:$PORT/v1/webhooks/grafana/none)\" = 404 ]"
-}
-
-# post FILE TOKEN: prints the HTTP status code. FILE is a name in
-# testdata/grafana/ or an absolute path.
-post() {
-  local file=$1
-  case "$file" in /*) ;; *) file="$ROOT/testdata/grafana/$file" ;; esac
-  curl -s -o /dev/null -w '%{http_code}' -X POST \
-    -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
-    --data-binary "@$file" \
-    "http://127.0.0.1:$PORT/v1/webhooks/grafana/$SOURCE" || true
-}
-
-expect_post() {
-  local file=$1 token=$2 want=$3 got
-  got="$(post "$file" "$token")"
-  [ "$got" = "$want" ] || fail "POST $file: want HTTP $want, got $got"
-}
-
 # ---------------------------------------------------------------------------
 
-for tool in docker helm kubectl curl go; do
-  command -v "$tool" >/dev/null || { echo "e2e: $tool is required" >&2; exit 2; }
-done
-docker image inspect "$IMAGE_REPO:$IMAGE_TAG" >/dev/null 2>&1 ||
-  { echo "e2e: image $IMAGE_REPO:$IMAGE_TAG not found; run 'make image' (make e2e does)" >&2; exit 2; }
+require_tools docker helm kubectl curl go
+require_image "$IMAGE_REPO:$IMAGE_TAG" image
 
-if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
-  echo "e2e: removing leftover cluster $CLUSTER"
-  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG"
-fi
-
-CLUSTER_CREATED=1
-kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 120s
-kind load docker-image "$IMAGE_REPO:$IMAGE_TAG" --name "$CLUSTER"
+create_cluster
+load_image "$IMAGE_REPO:$IMAGE_TAG"
 
 kubectl create namespace "$NAMESPACE"
 # The chart creates a Role in the service's namespace, so that namespace must

@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# Acceptance run of the demo (run through `make demo-e2e`, which builds both
+# images first). Creates a throw-away kind cluster with its own kubeconfig,
+# runs the demo workload and a real Prometheus in it, installs the chart with
+# the demo knowledge and, for three situations measured live, posts the same
+# alert as a new episode and checks what the operator concluded:
+#   A  workers are the bottleneck      -> propose scaling demo-worker
+#   B  the database is the bottleneck  -> read the pool's connections, no change
+#   C  Prometheus is down              -> Partial, no change
+# Before each alert it waits until Prometheus measures that scenario's
+# symptom, never for a fixed time. Assertions are on outcomes, decisions,
+# evidence states and brief lines, never on measured values.
+#
+# The cluster is deleted on exit, also on failure and on Ctrl-C; with
+# KEEP_CLUSTER=1 it is kept and the commands to use and delete it are printed.
+# DEMO_E2E_BREAK=action turns the reporting job on before scenario A, so A
+# must fail (proves the checks can fail). ~/.kube/config is never read or
+# written.
+set -euo pipefail
+
+NAME=demo-e2e
+CLUSTER=olorin-demo
+NAMESPACE=olorin-system
+DEMO_NAMESPACE=staging-demo
+MONITORING_NAMESPACE=demo-monitoring
+SERVICE=demo-worker
+DEPLOYMENT=demo-worker
+RELEASE=olorin
+SOURCE=grafana-demo
+TOKEN=demo-token-$RANDOM$RANDOM
+IMAGE=olorin:dev
+DEMO_IMAGE=olorin-demo:dev
+PLAYBOOK=demo.worker-capacity.yaml
+FINGERPRINT=d3e0a5c0ffee0001
+KIND_VERSION=v0.33.0
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KNOWLEDGE="$ROOT/examples/demo/knowledge"
+MANIFESTS="$ROOT/examples/demo/manifests"
+WORK="$(mktemp -d)"
+export KUBECONFIG="$WORK/kubeconfig"
+PF_PID=""
+CLUSTER_CREATED=""
+PF_LOG="$WORK/port-forward.log"
+PORT=""
+KEEP_ON_EXIT=""
+[ "${KEEP_CLUSTER:-}" = 1 ] && KEEP_ON_EXIT=1
+BREAK="${DEMO_E2E_BREAK:-}"
+
+# shellcheck source=hack/lib.sh
+. "$ROOT/hack/lib.sh"
+install_cleanup
+
+case "$BREAK" in
+"" | action) ;;
+*) echo "$NAME: DEMO_E2E_BREAK must be empty or 'action', got '$BREAK'" >&2; exit 2 ;;
+esac
+
+# on_keep runs when KEEP_CLUSTER=1 leaves the cluster: it brings the workload
+# back to its default (Prometheus up, reporting off; scenario C ends with the
+# opposite) and prints how to look at the Incidents and their briefs. Best
+# effort: lib.sh's cleanup ignores its failures and keeps the run's status.
+on_keep() {
+  kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=1 --request-timeout=20s >/dev/null 2>&1 ||
+    echo "$NAME: could not scale prometheus back to 1" >&2
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-reporting --replicas=0 --request-timeout=20s >/dev/null 2>&1 ||
+    echo "$NAME: could not scale demo-reporting back to 0" >&2
+  echo "$NAME: Prometheus is scaled back to 1 and demo-reporting to 0."
+  echo "List the Incidents with:"
+  printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.meal.github.io\n' "$KUBECONFIG" "$NAMESPACE"
+  echo "Print the brief of one with:"
+  printf '  KUBECONFIG=%q kubectl -n %q exec deploy/%q -- /olorin brief <incident>\n' "$KUBECONFIG" "$NAMESPACE" "$RELEASE"
+}
+
+diagnostics() {
+  echo "---- diagnostics ----" >&2
+  kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
+  kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
+  kubectl -n "$NAMESPACE" describe pods >&2 || true
+  kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/name=olorin --tail=200 >&2 || true
+  kubectl -n "$DEMO_NAMESPACE" get deployments,pods,events -o wide >&2 || true
+  kubectl -n "$DEMO_NAMESPACE" logs deploy/demo-backend --tail=50 >&2 || true
+  kubectl -n "$MONITORING_NAMESPACE" get deployments,pods,events -o wide >&2 || true
+  kubectl -n "$MONITORING_NAMESPACE" logs deploy/prometheus --tail=50 >&2 || true
+  echo "---- end diagnostics ----" >&2
+}
+
+# expr_of ID prints the PromQL of a catalogue query with this run's target
+# substituted, as the operator sends it; it fails (printing nothing) when the
+# catalogue has no expr for ID. Callers check, since fail inside $(...) would
+# only leave the subshell.
+expr_of() {
+  local e
+  e="$(awk -v id="$1" '$1 == "-" && $2 == "id:" { cur = $3 }
+    cur == id && $1 == "expr:" { sub(/^[^:]*expr: /, ""); print; exit }' "$KNOWLEDGE/queries.yaml")"
+  [ -n "$e" ] || return 1
+  e="${e//\{\{namespace\}\}/$DEMO_NAMESPACE}"
+  e="${e//\{\{deployment\}\}/$DEPLOYMENT}"
+  printf '%s' "${e//\{\{service\}\}/$SERVICE}"
+}
+
+# prom QUERY prints the first sample value of an instant query, run inside the
+# Prometheus pod, or nothing (no result, or Prometheus not answering).
+prom() {
+  local q body
+  q="$(jq -rn --arg q "$1" '$q | @uri')"
+  body="$(kubectl -n "$MONITORING_NAMESPACE" exec deploy/prometheus -- \
+    wget -qO- "http://localhost:9090/api/v1/query?query=$q" 2>/dev/null)" || return 0
+  printf '%s' "$body" | jq -r '.data.result[0].value[1] // empty' 2>/dev/null || true
+}
+
+# holds VALUE OP [THRESHOLD]: OP is "finite" (a plain number, not NaN or
+# ±Inf) or an awk comparison against THRESHOLD; the value must be finite.
+holds() {
+  [[ "$1" =~ ^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]] || return 1
+  [ "$2" = finite ] && return 0
+  awk -v v="$1" -v t="$3" "BEGIN { exit !(v $2 t) }"
+}
+
+# wait_symptoms TIMEOUT "QUERY_ID OP [THRESHOLD]"...: polls Prometheus until
+# every condition holds at once on two consecutive polls. On timeout it fails
+# naming the conditions that did not hold on the last poll, their expressions
+# and their last values.
+wait_symptoms() {
+  local timeout=$1
+  shift
+  local deadline=$((SECONDS + timeout)) cond id op t q v unmet streak=0
+  local -a exprs=()
+  for cond in "$@"; do
+    read -r id _ <<<"$cond"
+    q="$(expr_of "$id")" || fail "no expr for query $id in $KNOWLEDGE/queries.yaml"
+    exprs+=("$q")
+  done
+  echo "waiting (at most ${timeout}s) until, on two consecutive polls: $(printf '%s; ' "$@")"
+  while :; do
+    unmet=""
+    local i=0
+    for cond in "$@"; do
+      read -r id op t <<<"$cond"
+      q="${exprs[$i]}"
+      i=$((i + 1))
+      v="$(prom "$q")"
+      holds "$v" "$op" "$t" ||
+        unmet+="$id $op${t:+ $t}: query $q last value '${v:-no result}'; "
+    done
+    if [ -z "$unmet" ]; then
+      streak=$((streak + 1))
+      if [ "$streak" -ge 2 ]; then
+        ok "Prometheus measures: $(printf '%s; ' "$@")"
+        return 0
+      fi
+    else
+      streak=0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || fail "timed out after ${timeout}s waiting for: ${unmet:-a second consecutive poll}"
+    sleep 2
+  done
+}
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# alert STATUS STARTS_AT [ENDS_AT]: posts one Grafana-shaped delivery (the
+# structure of testdata/grafana/firing.json) for the demo alert's series and
+# expects 200.
+alert() {
+  local status=$1 starts=$2 ends=${3:-0001-01-01T00:00:00Z}
+  local file="$WORK/alert-$status-${starts//:/}.json"
+  jq -n --arg status "$status" --arg starts "$starts" --arg ends "$ends" \
+    --arg fp "$FINGERPRINT" --arg service "$SERVICE" '
+    {alertname: "OldestMessageAgeHigh", service: $service, environment: "staging"} as $labels
+    | {
+        receiver: "olorin", status: $status,
+        alerts: [{
+          status: $status, labels: $labels,
+          annotations: {summary: "demo acceptance run"},
+          startsAt: $starts, endsAt: $ends,
+          generatorURL: "http://localhost:3000/alerting/grafana/demo-age/view?orgId=1",
+          fingerprint: $fp, silenceURL: "", dashboardURL: "", panelURL: "",
+          ruleUID: "demo-age", values: {A: 1, C: 1}, valueString: "", orgId: 1
+        }],
+        groupLabels: {alertname: "OldestMessageAgeHigh"},
+        commonLabels: $labels, commonAnnotations: {summary: "demo acceptance run"},
+        externalURL: "http://localhost:3000/", appVersion: "13.3.2", version: "1",
+        groupKey: "{}:{alertname=\"OldestMessageAgeHigh\"}", truncatedAlerts: 0,
+        orgId: 1, title: "OldestMessageAgeHigh", state: "alerting", message: ""
+      }' >"$file"
+  kill -0 "$PF_PID" 2>/dev/null || start_pf
+  expect_post "$file" "$TOKEN" 200
+}
+
+# firing_incident prints the name of the one Firing Incident of the series.
+firing_incident() {
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
+    -l "olorin.meal.github.io/fingerprint=$FINGERPRINT" \
+    -o jsonpath='{range .items[?(@.status.phase=="Firing")]}{.metadata.name}{"\n"}{end}'
+}
+
+INC=""
+investigation() { kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o jsonpath="{.status.investigation$1}"; }
+investigated() { [ -n "$(investigation .outcome)" ]; }
+
+# fire PHASES: posts a firing episode starting now, waits for the Incident
+# phases to read PHASES, selects the Firing Incident and waits for its
+# investigation.
+fire() {
+  STARTS_AT="$(now)"
+  alert firing "$STARTS_AT"
+  wait_for "incident phases $1" 60 phases_are "$1" ||
+    fail "want incident phases $1, have: $(incident_phases)"
+  ok "incident phases are $1"
+  INC="$(firing_incident)" || fail "cannot read the Firing incident"
+  [ "$(printf '%s\n' "$INC" | grep -c .)" = 1 ] || fail "want one Firing incident, have: '$INC'"
+  wait_for "status.investigation on $INC" 90 investigated
+  RECORDS="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" \
+    -o jsonpath='{range .status.investigation.evidence[*]}{.source}|{.queryID}|{.state}|{.errorClass}{"\n"}{end}')" ||
+    fail "cannot read the evidence records"
+}
+
+# resolve PHASES: resolves the current episode and waits for PHASES.
+resolve() {
+  alert resolved "$STARTS_AT" "$(now)"
+  wait_for "incident phases $1" 60 phases_are "$1" ||
+    fail "want incident phases $1, have: $(incident_phases)"
+  ok "the previous episode is Resolved"
+}
+
+decision() {
+  echo "kind=$(investigation .decision.kind) action=$(investigation .decision.actionID)" \
+    "query=$(investigation .decision.queryID) failedCondition=$(investigation .decision.failedCondition)" \
+    "outcome=$(investigation .outcome)"
+}
+
+# brief runs `olorin brief` in the operator pod, prints it indented and keeps
+# it in $WORK/brief.out.
+brief() {
+  kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin brief "$INC" >"$WORK/brief.out" 2>"$WORK/brief.err" ||
+    fail "olorin brief exited non-zero: $(cat "$WORK/brief.err")"
+  sed "s/^/  | /" "$WORK/brief.out"
+}
+
+# proposes_target FILE: the brief's next step is a proposed change whose
+# target is the demo worker.
+proposes_target() {
+  grep '^Next step: Proposed change: ' "$1" | grep -qF " $DEMO_NAMESPACE/demo-worker "
+}
+
+brief_lacks() { ! grep -qE -- "$1" "$WORK/brief.out" || fail "the brief has '$1': $(cat "$WORK/brief.out")"; }
+
+# ---------------------------------------------------------------------------
+
+require_tools docker helm kubectl curl go jq
+require_image "$IMAGE" image
+require_image "$DEMO_IMAGE" demo-image
+
+RUN_START=$SECONDS
+create_cluster
+# Prometheus (quay.io/prometheus/prometheus:v3.16.0) is pulled by the node
+# itself: `kind load` of a pulled multi-platform image fails with Docker's
+# containerd image store.
+load_image "$IMAGE"
+load_image "$DEMO_IMAGE"
+
+for ns in "$NAMESPACE" "$DEMO_NAMESPACE" "$MONITORING_NAMESPACE"; do
+  kubectl create namespace "$ns"
+done
+kubectl apply -f "$MANIFESTS/demo.yaml" -f "$MANIFESTS/prometheus.yaml"
+kubectl -n "$NAMESPACE" create secret generic olorin-tokens --from-literal="$SOURCE=$TOKEN"
+
+cat >"$WORK/values.yaml" <<VALUES
+image:
+  repository: ${IMAGE%%:*}
+  tag: ${IMAGE##*:}
+  pullPolicy: Never
+tokens:
+  existingSecret: olorin-tokens
+config:
+  retention: 168h
+  maxOpenIncidents: 500
+  sources:
+    - name: $SOURCE
+      type: grafana
+      tokenFile: /etc/olorin/tokens/$SOURCE
+      cluster: demo
+      environment: staging
+      serviceLabel: service
+      services: [{name: $SERVICE, namespace: $DEMO_NAMESPACE, deployment: $DEPLOYMENT}]
+      storedLabels: [alertname, service]
+  evidence:
+    prometheus:
+      url: http://prometheus.$MONITORING_NAMESPACE.svc:9090
+VALUES
+helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
+  -f "$WORK/values.yaml" \
+  --set-file "knowledge.queries=$KNOWLEDGE/queries.yaml" \
+  --set-file "knowledge.playbooks.${PLAYBOOK//./\\.}=$KNOWLEDGE/playbooks/$PLAYBOOK" \
+  --wait --timeout 180s ||
+  fail "helm install"
+
+for d in demo-backend demo-worker demo-producer demo-reporting; do
+  kubectl -n "$DEMO_NAMESPACE" rollout status "deployment/$d" --timeout=180s ||
+    fail "the $d Deployment did not roll out"
+done
+# The node pulls Prometheus from quay.io, which can be slow on a cold CI runner.
+kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeout=300s ||
+  fail "the prometheus Deployment did not roll out"
+kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
+  fail "the operator did not roll out"
+ok "the operator, the demo workload and Prometheus are running ($((SECONDS - RUN_START))s)"
+start_pf
+
+if [ "$BREAK" = action ]; then
+  echo "DEMO_E2E_BREAK=action: turning the reporting job on before scenario A; A must fail"
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-reporting --replicas=1
+  kubectl -n "$DEMO_NAMESPACE" rollout status deployment/demo-reporting --timeout=120s
+fi
+
+# --- A: workers are the bottleneck --------------------------------------------
+echo "=== Scenario A: workers are the bottleneck ==="
+T=$SECONDS
+# The symptom, and every condition of the playbook
+# (examples/demo/knowledge/playbooks/demo.worker-capacity.yaml: p95 <= 50,
+# headroom >= 5, busy ratio >= 0.9; ready replicas come from the API). The p95
+# must be a number: over a minute without acquisitions it is NaN, an error
+# that would block the action; "<= 50" holds only for a finite value.
+# With DEMO_E2E_BREAK=action the playbook's conditions cannot hold, so only
+# the symptom is awaited: the alert is posted and the decision check must fail.
+if [ "$BREAK" = action ]; then
+  wait_symptoms 360 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+    "database.connection_wait_p95 finite"
+else
+  wait_symptoms 360 "queue.oldest_message_age > 30" "queue.dequeue_rate > 0" \
+    "database.connection_wait_p95 <= 50" "database.connection_headroom >= 5" \
+    "worker.busy_ratio >= 0.9"
+fi
+fire Firing
+[ "$(investigation .decision.kind)" = action ] && [ "$(investigation .decision.actionID)" = demo.scale-worker ] ||
+  fail "scenario A: want decision action demo.scale-worker, got $(decision)"
+ok "the decision is action demo.scale-worker"
+[ "$(investigation .outcome)" = Complete ] || fail "scenario A: outcome is '$(investigation .outcome)', want Complete"
+[ "$(printf '%s\n' "$RECORDS" | grep -c '|available|')" = 8 ] && [ "$(printf '%s\n' "$RECORDS" | grep -c .)" = 8 ] ||
+  fail "scenario A: want eight available evidence records, have: $RECORDS"
+ok "outcome Complete, all eight evidence records available"
+[ "$(investigation .timelineState)" = Complete ] ||
+  fail "scenario A: timelineState is '$(investigation .timelineState)', want Complete"
+ok "timelineState is Complete"
+brief
+# The target must be on the proposal itself: the evidence links name the
+# Deployment in every brief.
+proposes_target "$WORK/brief.out" ||
+  fail "the brief's Next step line does not propose a change to $DEMO_NAMESPACE/demo-worker: $(cat "$WORK/brief.out")"
+brief_lacks '^Notice:'
+ok "the brief proposes the change to $DEMO_NAMESPACE/demo-worker and prints no notice"
+DUR_A=$((SECONDS - T))
+echo "=== Scenario A passed in ${DUR_A}s ==="
+
+# --- B: the database is the bottleneck ----------------------------------------
+echo "=== Scenario B: the database is the bottleneck ==="
+T=$SECONDS
+resolve Resolved
+kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-reporting --replicas=1
+kubectl -n "$DEMO_NAMESPACE" rollout status deployment/demo-reporting --timeout=120s ||
+  fail "the reporting job did not start"
+# The one-minute rate still remembers A's quick acquisitions: wait until the
+# p95 is far above the playbook's 50 ms.
+wait_symptoms 240 "database.connection_wait_p95 > 100"
+fire Firing,Resolved
+# Every otherwise branch of the playbook reads the same query, and the
+# headroom is also short in B: the condition that blocked tells them apart.
+[ "$(investigation .decision.kind)" = query ] &&
+  [ "$(investigation .decision.queryID)" = database.pool_connections_by_client ] &&
+  [ "$(investigation .decision.failedCondition)" = database.connection_wait_p95 ] ||
+  fail "scenario B: want decision query database.pool_connections_by_client blocked by database.connection_wait_p95, got $(decision)"
+ok "the decision is query database.pool_connections_by_client, blocked by database.connection_wait_p95"
+[ "$(investigation .outcome)" = Complete ] || fail "scenario B: outcome is '$(investigation .outcome)', want Complete"
+ok "outcome Complete"
+brief
+grep '^Next step:' "$WORK/brief.out" | grep -qF 'Database pool connections by client' ||
+  fail "the brief's Next step line does not read the pool's connections: $(cat "$WORK/brief.out")"
+brief_lacks 'Proposed change'
+ok "the brief's next step reads the pool's connections by client; no change proposed"
+DUR_B=$((SECONDS - T))
+echo "=== Scenario B passed in ${DUR_B}s ==="
+
+# --- C: Prometheus is down -----------------------------------------------------
+echo "=== Scenario C: Prometheus is down ==="
+T=$SECONDS
+resolve Resolved,Resolved
+kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=0
+prometheus_gone() {
+  local pods
+  pods="$(kubectl -n "$MONITORING_NAMESPACE" get pods -l app=prometheus -o name)" || return 1
+  [ -z "$pods" ]
+}
+wait_for "the Prometheus pod to be gone" 120 prometheus_gone
+ok "Prometheus is scaled to zero and its pod is gone"
+fire Firing,Resolved,Resolved
+[ "$(investigation .outcome)" = Partial ] || fail "scenario C: outcome is '$(investigation .outcome)', want Partial; $(decision)"
+ok "outcome Partial"
+printf '%s\n' "$RECORDS" | grep -qxF 'kubernetes|worker.ready_replicas|available|' ||
+  fail "scenario C: worker.ready_replicas is not available: $RECORDS"
+PROM_RECORDS="$(printf '%s\n' "$RECORDS" | grep '^prometheus|' || true)"
+[ "$(printf '%s\n' "$RECORDS" | grep -c .)" = 8 ] && [ "$(printf '%s\n' "$PROM_RECORDS" | grep -c .)" = 7 ] ||
+  fail "scenario C: want eight records, seven from Prometheus: $RECORDS"
+if printf '%s\n' "$PROM_RECORDS" | grep -qvE '\|error\|(unreachable|timeout|not_attempted)$'; then
+  fail "scenario C: a Prometheus record is not error unreachable/timeout/not_attempted: $RECORDS"
+fi
+printf '%s\n' "$PROM_RECORDS" | grep -qE '\|error\|(unreachable|timeout)$' ||
+  fail "scenario C: no Prometheus record is unreachable or timeout: $RECORDS"
+ok "worker.ready_replicas available; every Prometheus record is an error (unreachable, timeout or not_attempted)"
+[ "$(investigation .decision.kind)" = query ] || fail "scenario C: want a query decision, got $(decision)"
+ok "the decision is a query, not an action ($(decision))"
+brief
+awk '/^Missing evidence:/ { in_section = 1; next } in_section && /^$/ { exit } in_section' \
+  "$WORK/brief.out" >"$WORK/missing.out"
+for rec in $PROM_RECORDS; do
+  IFS='|' read -r _ q _ class <<<"$rec"
+  grep -qE "^- E[0-9]+ ${q//./\\.}: error \(${class}\)\$" "$WORK/missing.out" ||
+    fail "the Missing evidence section does not list $q as error ($class): $(cat "$WORK/missing.out")"
+done
+brief_lacks 'Proposed change'
+ok "the brief lists every Prometheus record under Missing evidence and proposes no change"
+DUR_C=$((SECONDS - T))
+echo "=== Scenario C passed in ${DUR_C}s ==="
+
+echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, total $((SECONDS - RUN_START))s)"

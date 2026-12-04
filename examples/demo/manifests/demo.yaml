@@ -1,0 +1,164 @@
+# The demo workload (image olorin-demo:dev, built with `make demo-image`): a
+# backend holding a queue and a 20-connection pool that stands in for a
+# database, two workers that take one message and one connection at a time,
+# a producer faster than the two workers but slower than three (14 messages
+# per second; each worker manages 5), so the proposed 2 -> 3 would keep up,
+# and a reporting job, off by default, that holds 19 of the 20 connections
+# when scaled to one replica.
+# Namespace staging-demo must exist; hack/demo-e2e.sh creates it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-backend
+  namespace: staging-demo
+  labels: {app: demo-backend}
+spec:
+  selector: {app: demo-backend}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-backend
+  namespace: staging-demo
+  labels: {app: demo-backend}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: demo-backend}
+  template:
+    metadata:
+      labels: {app: demo-backend}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: backend
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          args: [backend, --listen=:8080, --pool-size=20]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-worker
+  namespace: staging-demo
+  labels: {app: demo-worker}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: demo-worker}
+  template:
+    metadata:
+      labels: {app: demo-worker}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          args: [worker, --work=200ms]
+          env:
+            - {name: DEMO_BACKEND, value: "http://demo-backend.staging-demo.svc:8080"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-producer
+  namespace: staging-demo
+  labels: {app: demo-producer}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: demo-producer}
+  template:
+    metadata:
+      labels: {app: demo-producer}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: producer
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          args: [producer, --rate=14]
+          env:
+            - {name: DEMO_BACKEND, value: "http://demo-backend.staging-demo.svc:8080"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-reporting
+  namespace: staging-demo
+  labels: {app: demo-reporting}
+spec:
+  replicas: 0
+  selector:
+    matchLabels: {app: demo-reporting}
+  template:
+    metadata:
+      labels: {app: demo-reporting}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: reporting
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          args: [reporting, --connections=19]
+          env:
+            - {name: DEMO_BACKEND, value: "http://demo-backend.staging-demo.svc:8080"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}

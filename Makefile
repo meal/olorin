@@ -1,9 +1,10 @@
-.PHONY: test replay generate envtest-assets test-envtest image chart-lint e2e
+.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
 ENVTEST_K8S    = 1.37.0
 IMAGE          = olorin:dev
+DEMO_IMAGE     = olorin-demo:dev
 
 test:
 	go test ./...
@@ -34,6 +35,10 @@ test-envtest:
 image:
 	docker build -t $(IMAGE) .
 
+# Builds the demo workload image. Needs Docker.
+demo-image:
+	docker build -f Dockerfile.demo -t $(DEMO_IMAGE) .
+
 # Lints the Helm chart with the example values and a placeholder Secret name.
 chart-lint:
 	helm lint charts/olorin --set tokens.existingSecret=olorin-tokens
@@ -44,3 +49,12 @@ chart-lint:
 # `make test`. The cluster is deleted on exit.
 e2e: image
 	hack/e2e.sh
+
+# Acceptance run of the demo: builds both images, creates a throw-away kind
+# cluster with its own kubeconfig, runs the demo workload and Prometheus,
+# installs the chart with the demo knowledge and checks the operator's
+# conclusion in three scenarios. Needs Docker, helm, kubectl, curl and jq;
+# kind runs through `go run`. The cluster is deleted on exit unless
+# KEEP_CLUSTER=1.
+demo-e2e: image demo-image
+	hack/demo-e2e.sh
