@@ -172,6 +172,14 @@ func (s *scenario) input() Input {
 	return in
 }
 
+// addReads appends to in.Evidence the records the reads of the given queries
+// yield, numbered with NextID in the order given.
+func (s *scenario) addReads(in *Input, reads []string) {
+	for _, id := range reads {
+		in.Evidence = append(in.Evidence, s.Results[id].evidence(NextID(in.Evidence), id))
+	}
+}
+
 // Capture runs both steps for every scenario file (*.json, in name order) in
 // scenarioDir against c and writes each call as <scenario>.<step>.json into
 // outDir. Step two gets the scenario's evidence plus the results of the reads
