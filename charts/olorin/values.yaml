@@ -20,6 +20,18 @@ config:
       serviceLabel: service
       services: [{name: example-service, namespace: example}]
       storedLabels: [alertname, service]
+  # Optional: a language model that adds an assessment to each investigation
+  # (see "Model assessment" in the README). Absent by default. It needs the
+  # knowledge below. Measurements are sent to this address: use a private
+  # server. The token, if any, is key "advisor" of the tokens Secret.
+  # advisor:
+  #   url: http://model.internal:11434/v1
+  #   model: qwen-27b
+  #   tokenFile: /etc/olorin/tokens/advisor
+  #   budget: 90s
+  #   reasoning:
+  #     reads: low
+  #     hypotheses: medium
 
 # The knowledge the operator investigates with: the query catalogue and the
 # playbooks, as the text of the files, byte for byte (the operator and

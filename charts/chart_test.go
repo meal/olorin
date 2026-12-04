@@ -233,11 +233,19 @@ func TestChartHasNoClusterScopedRBAC(t *testing.T) {
 func renderedConfig(t *testing.T) *config.Config {
 	t.Helper()
 	requireHelm(t)
-	cm := ofKind(objects(t, renderOK(t, "any")), "ConfigMap")
-	if cm == nil {
-		t.Fatal("chart renders no ConfigMap")
+	cfg, _ := loadConfig(t, objects(t, renderOK(t, "any")))
+	return cfg
+}
+
+// loadConfig loads the operator configuration in the rendered ConfigMap and
+// also returns its text.
+func loadConfig(t *testing.T, objs []*unstructured.Unstructured) (*config.Config, string) {
+	t.Helper()
+	cm := ofKindNamed(objs, "ConfigMap", release)
+	if len(cm) != 1 {
+		t.Fatalf("chart renders %d ConfigMaps named %s, want one", len(cm), release)
 	}
-	text, found, err := unstructured.NestedString(cm.Object, "data", "config.yaml")
+	text, found, err := unstructured.NestedString(cm[0].Object, "data", "config.yaml")
 	if err != nil || !found {
 		t.Fatalf("ConfigMap has no config.yaml: found=%v err=%v", found, err)
 	}
@@ -247,9 +255,69 @@ func renderedConfig(t *testing.T) *config.Config {
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("default values do not load as an operator configuration: %v", err)
+		t.Fatalf("rendered values do not load as an operator configuration: %v\n%s", err, text)
 	}
-	return cfg
+	return cfg, text
+}
+
+// TestNoAdvisorByDefault: the default values render no advisor block, so the
+// operator behaves as without one.
+func TestNoAdvisorByDefault(t *testing.T) {
+	requireHelm(t)
+	cfg, text := loadConfig(t, renderWith(t, "any", knowledgeArgs(testKnowledge)...))
+	var m map[string]any
+	if err := yaml.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["advisor"]; ok || cfg.Advisor != nil {
+		t.Errorf("default config has an advisor block:\n%s", text)
+	}
+}
+
+// TestAdvisorPassesThrough: config.advisor reaches the operator unchanged,
+// including values YAML would retype if they lost their quotes (a URL, a
+// model name that reads as a number), and its token file lies in the mounted
+// tokens Secret under the key advisor.
+func TestAdvisorPassesThrough(t *testing.T) {
+	requireHelm(t)
+	values := filepath.Join(t.TempDir(), "advisor.yaml")
+	if err := os.WriteFile(values, []byte(`config:
+  advisor:
+    url: "http://model.internal:11434/v1"
+    model: "3.8"
+    tokenFile: /etc/olorin/tokens/advisor
+    budget: 2m
+    reasoning:
+      reads: low
+      hypotheses: medium
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	objs := renderWith(t, "any", append([]string{"-f", values}, knowledgeArgs(testKnowledge)...)...)
+	cfg, text := loadConfig(t, objs)
+
+	want := config.Advisor{URL: "http://model.internal:11434/v1", Model: "3.8", TokenFile: "/etc/olorin/tokens/advisor", Budget: 2 * time.Minute}
+	want.Reasoning.Reads, want.Reasoning.Hypotheses = "low", "medium"
+	if cfg.Advisor == nil || *cfg.Advisor != want {
+		t.Fatalf("Advisor = %+v, want %+v; config:\n%s", cfg.Advisor, want, text)
+	}
+	var mounted bool
+	for _, m := range container(t, objs)["volumeMounts"].([]any) {
+		m := m.(map[string]any)
+		mounted = mounted || (m["name"] == "tokens" && m["mountPath"] == filepath.Dir(want.TokenFile))
+	}
+	vols, _, _ := unstructured.NestedSlice(ofKind(objs, "Deployment").Object, "spec", "template", "spec", "volumes")
+	var fromSecret bool
+	for _, v := range vols {
+		v := v.(map[string]any)
+		if s, ok := v["secret"].(map[string]any); ok && v["name"] == "tokens" {
+			fromSecret = s["secretName"] == secretName && s["items"] == nil
+		}
+	}
+	if !mounted || !fromSecret {
+		t.Errorf("the tokens Secret %s is not mounted whole at %s (mounted %v, from the Secret %v)",
+			secretName, filepath.Dir(want.TokenFile), mounted, fromSecret)
+	}
 }
 
 func TestRenderedConfigLoads(t *testing.T) {
