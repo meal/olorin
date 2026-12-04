@@ -30,7 +30,8 @@ func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) 
 // not preceded by a label character, and not followed by a label character
 // other than "."; a "." after it ends the token only when no letter or digit
 // follows, so a sentence may end with a label but "5.5" is not the label "5"
-// followed by ".5". Each removed label becomes a space.
+// followed by ".5". Each removed label becomes a space. A label without an
+// ASCII letter ("5", "10-2") is never removed: it would hide a number.
 func StripLabels(text string, ev []evidence.Evidence) string {
 	var labels []string
 	for _, e := range ev {
@@ -38,16 +39,20 @@ func StripLabels(text string, ev []evidence.Evidence) string {
 			continue
 		}
 		for _, r := range e.Rows {
-			labels = append(labels, r.Label)
+			if hasLetter(r.Label) {
+				labels = append(labels, r.Label)
+			}
 		}
 	}
 	sort.SliceStable(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
 	for _, l := range labels {
-		if l != "" {
-			text = stripToken(text, l)
-		}
+		text = stripToken(text, l)
 	}
 	return text
+}
+
+func hasLetter(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' })
 }
 
 func alnum(c byte) bool {

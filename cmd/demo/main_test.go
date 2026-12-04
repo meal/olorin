@@ -3,9 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -32,6 +39,13 @@ func TestRunUsageErrors(t *testing.T) {
 		{"bad connections", []string{"reporting", "--backend", "http://b", "--connections", "-1"}, "--connections must be positive"},
 		{"bad pool size", []string{"backend", "--pool-size", "0"}, "--pool-size must be positive"},
 		{"stray argument", []string{"backend", "extra"}, `unexpected argument "extra"`},
+		{"capture without url", []string{"advisor-capture", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
+		{"capture with a bad url", []string{"advisor-capture", "--url", "model:11434", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url must be an http(s) URL"},
+		{"capture without model", []string{"advisor-capture", "--url", "http://m", "--scenarios", "s", "--out", "o"}, "--model is required"},
+		{"capture without scenarios", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--out", "o"}, "--scenarios and --out are required"},
+		{"capture without out", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s"}, "--scenarios and --out are required"},
+		{"capture with a bad reasoning level", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s", "--out", "o", "--reasoning-reads", "Low"}, "--reasoning-reads"},
+		{"flag of capture on backend", []string{"backend", "--model", "m"}, "flag provided but not defined: -model"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,4 +130,80 @@ func TestBackendServesAndStopsOnSIGTERM(t *testing.T) {
 		t.Fatal("backend did not stop after SIGTERM")
 	}
 	<-blocked
+}
+
+// TestAdvisorCapture runs the capture role against a local server that
+// answers with constructed, schema-valid content: no reads, and one
+// hypothesis citing the first record the request offers.
+func TestAdvisorCapture(t *testing.T) {
+	firstID := regexp.MustCompile(`"enum":\["(E[0-9]+)"`)
+	var auth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		auth.Store(r.Header.Get("Authorization"))
+		content := `{"reads":[]}`
+		if m := firstID.FindSubmatch(body); m != nil {
+			content = `{"hypotheses":[{"text":"Workers wait.","evidence":["` + string(m[1]) + `"]}]}`
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL + "/v1", "--model", "some-model",
+		"--token-file", token, "--reasoning-reads", "low", "--reasoning-hypotheses", "medium",
+		"--scenarios", "../../testdata/advisor/scenarios", "--out", out}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr:\n%s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), srv.URL) || strings.Contains(stderr.String(), "secret") {
+		t.Errorf("stderr names the server or the token:\n%s", stderr.String())
+	}
+	if got := auth.Load(); got != "Bearer secret" {
+		t.Errorf("Authorization = %v", got)
+	}
+	// No reads were chosen, so no-procedure has nothing to explain.
+	var names []string
+	entries, _ := os.ReadDir(out)
+	for _, e := range entries {
+		names = append(names, e.Name())
+		data, err := os.ReadFile(filepath.Join(out, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), srv.URL) || strings.Contains(string(data), "secret") {
+			t.Errorf("%s names the server or the token", e.Name())
+		}
+	}
+	want := []string{"a-scale.hypotheses.json", "a-scale.reads.json", "b-pool.hypotheses.json", "b-pool.reads.json",
+		"c-prometheus-down.hypotheses.json", "c-prometheus-down.reads.json", "no-procedure.reads.json"}
+	if strings.Join(names, " ") != strings.Join(want, " ") {
+		t.Errorf("files = %v, want %v", names, want)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "a-scale.reads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"reasoning_effort": "low"`) || !strings.Contains(string(data), `"model": "some-model"`) {
+		t.Errorf("a-scale.reads.json lacks the configured model or reasoning:\n%s", data)
+	}
+}
+
+func TestAdvisorCaptureFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such model", http.StatusNotFound)
+	}))
+	defer srv.Close()
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL, "--model", "m",
+		"--scenarios", "../../testdata/advisor/scenarios", "--out", t.TempDir()}, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "bad_response") || strings.Contains(stderr.String(), srv.URL) {
+		t.Errorf("exit code %d, stderr:\n%s\nwant 1 and a bad_response error without the address", code, stderr.String())
+	}
 }

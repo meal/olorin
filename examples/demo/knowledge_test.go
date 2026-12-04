@@ -1,9 +1,12 @@
 package demo_test
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -120,11 +123,64 @@ func TestDemoAndTestCataloguesAgree(t *testing.T) {
 			continue
 		}
 		shared++
-		if d.Source != x.Source || d.Expr != x.Expr || d.Read != x.Read || d.Unit != x.Unit || d.Aggregate != x.Aggregate {
+		if d.Source != x.Source || d.Expr != x.Expr || d.Read != x.Read || d.Unit != x.Unit || d.Aggregate != x.Aggregate ||
+			d.Shape != x.Shape || d.By != x.By {
 			t.Errorf("query %s differs:\n demo: %+v\n test: %+v", d.ID, d, x)
 		}
 	}
 	if shared == 0 {
 		t.Error("the catalogues share no query")
+	}
+}
+
+// TestAdvisorScenariosMatchCatalogue: the advisor scenarios offer only
+// catalogue entries, with the catalogue's descriptions and in catalogue order,
+// and describe their records as the catalogue does.
+func TestAdvisorScenariosMatchCatalogue(t *testing.T) {
+	cat := load(t, "knowledge").Catalog
+	position := map[string]int{}
+	for i, q := range cat.Queries() {
+		position[q.ID] = i
+	}
+	paths, err := filepath.Glob("../../testdata/advisor/scenarios/*.json")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no scenarios: %v", err)
+	}
+	type entry struct {
+		ID          string `json:"id"`
+		QueryID     string `json:"queryID"`
+		Description string `json:"description"`
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s struct {
+			Evidence []entry `json:"evidence"`
+			Unread   []entry `json:"unread"`
+		}
+		if err := json.Unmarshal(data, &s); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		last := -1
+		for _, u := range s.Unread {
+			q, ok := cat.Query(u.ID)
+			switch {
+			case !ok:
+				t.Errorf("%s: unread %s is not in the catalogue", p, u.ID)
+				continue
+			case u.Description != q.Description:
+				t.Errorf("%s: unread %s described as %q, catalogue says %q", p, u.ID, u.Description, q.Description)
+			case position[u.ID] <= last:
+				t.Errorf("%s: unread %s is out of catalogue order", p, u.ID)
+			}
+			last = position[u.ID]
+		}
+		for _, e := range s.Evidence {
+			if q, ok := cat.Query(e.QueryID); !ok || e.Description != q.Description {
+				t.Errorf("%s: record %s (%s) described as %q, not as in the catalogue", p, e.ID, e.QueryID, e.Description)
+			}
+		}
 	}
 }

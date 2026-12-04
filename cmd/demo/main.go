@@ -1,5 +1,6 @@
 // Command demo runs one role of the demo workload: the backend (a queue and a
-// connection pool with metrics) or one of its clients.
+// connection pool with metrics) or one of its clients. A further role,
+// advisor-capture, records a model's answers for the advisor scenarios.
 package main
 
 import (
@@ -14,20 +15,26 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
+	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/demo"
 )
 
 const usage = `usage: demo backend [flags]
        demo worker|producer|reporting --backend <url> [flags]
+       demo advisor-capture --url <url> --model <name> --scenarios <dir> --out <dir> [flags]
 
 roles:
   backend     serve the queue, the connection pool and /metrics
   worker      take messages, one pool connection each, and work on them
   producer    enqueue messages at a steady rate
   reporting   hold pool connections until stopped
+  advisor-capture
+              send the advisor scenarios to an OpenAI-compatible server and
+              write each request and answer to --out
 
 flags of backend:
   --listen <addr>        listen address (default :8080)
@@ -46,7 +53,19 @@ flags of reporting:
   --backend <url>        backend base URL (default $DEMO_BACKEND)
   --id <name>            connection holder (default $HOSTNAME)
   --connections <n>      pool connections to hold (default 19)
+
+flags of advisor-capture:
+  --url <url>            API base URL, e.g. http://host:11434/v1
+  --model <name>         model name sent with each request
+  --token-file <path>    file holding a bearer token (optional)
+  --reasoning-reads <level>       reasoning_effort for choosing reads (optional)
+  --reasoning-hypotheses <level>  reasoning_effort for hypotheses (optional)
+  --scenarios <dir>      directory of scenario files
+  --out <dir>            directory to write <scenario>.<step>.json into
 `
+
+// reasoningLevel matches a reasoning_effort value such as low or medium.
+var reasoningLevel = regexp.MustCompile(`^[a-z]+$`)
 
 const shutdownTimeout = 5 * time.Second
 
@@ -76,6 +95,8 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		poolSize, conns     int
 		work                time.Duration
 		rate                float64
+		capture             advisor.Client
+		scenarios, out      string
 	)
 	switch role {
 	case "backend":
@@ -92,6 +113,14 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		fs.StringVar(&backend, "backend", os.Getenv("DEMO_BACKEND"), "")
 		fs.StringVar(&id, "id", os.Getenv("HOSTNAME"), "")
 		fs.IntVar(&conns, "connections", 19, "")
+	case "advisor-capture":
+		fs.StringVar(&capture.URL, "url", "", "")
+		fs.StringVar(&capture.Model, "model", "", "")
+		fs.StringVar(&capture.TokenFile, "token-file", "", "")
+		fs.StringVar(&capture.Reasoning.Reads, "reasoning-reads", "", "")
+		fs.StringVar(&capture.Reasoning.Hypotheses, "reasoning-hypotheses", "", "")
+		fs.StringVar(&scenarios, "scenarios", "", "")
+		fs.StringVar(&out, "out", "", "")
 	default:
 		return usageError(stderr, fmt.Sprintf("unknown command %q", role))
 	}
@@ -100,6 +129,9 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		return usageError(stderr, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	if role == "advisor-capture" {
+		return runCapture(ctx, &capture, scenarios, out, stderr)
 	}
 	if role != "backend" {
 		if u, err := url.Parse(backend); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -137,6 +169,32 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "demo: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+// runCapture checks the advisor-capture flags and runs the capture. The
+// server's address is never printed.
+func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, stderr io.Writer) int {
+	if u, err := url.Parse(c.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return usageError(stderr, "--url must be an http(s) URL without user info, query or fragment")
+	}
+	if c.Model == "" {
+		return usageError(stderr, "--model is required")
+	}
+	for name, v := range map[string]string{"--reasoning-reads": c.Reasoning.Reads, "--reasoning-hypotheses": c.Reasoning.Hypotheses} {
+		if v != "" && !reasoningLevel.MatchString(v) {
+			return usageError(stderr, name+" must be lower-case letters, such as low or medium")
+		}
+	}
+	if scenarios == "" || out == "" {
+		return usageError(stderr, "--scenarios and --out are required")
+	}
+	if err := advisor.Capture(ctx, c, scenarios, out); err != nil {
+		_, _ = fmt.Fprintf(stderr, "demo: advisor-capture: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stderr, "demo: advisor-capture wrote its exchanges to %s\n", out)
 	return 0
 }
 

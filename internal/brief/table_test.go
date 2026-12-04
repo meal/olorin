@@ -92,7 +92,10 @@ func TestStripLabels(t *testing.T) {
 		{"digit label inside a number", "11 connections", []string{"1"}, "11 connections", []string{"11"}},
 		{"digit label inside a decimal", "5.5 connections", []string{"5"}, "5.5 connections", []string{"5.5"}},
 		{"digit label before a decimal point and digit", "5.5", []string{"5"}, "5.5", []string{"5.5"}},
-		{"digit label as a token", "client 5 holds 7", []string{"5"}, "client holds 7", []string{"7"}},
+		// A label with no letter is never removed: it would hide a number.
+		{"digit label as a token", "client 5 holds 7", []string{"5"}, "client 5 holds 7", []string{"5", "7"}},
+		{"label of digits and punctuation", "client 10-2 holds 7", []string{"10-2"}, "client 10-2 holds 7", []string{"10", "2", "7"}},
+		{"label of punctuation only", "a - b", []string{"-"}, "a - b", nil},
 		{"preceded by a label character", "x-worker-2", []string{"worker-2"}, "x-worker-2", []string{"2"}},
 		{"preceded by a dot", "v1.worker-2", []string{"worker-2"}, "v1.worker-2", []string{"2"}},
 		{"followed by a slash", "worker-2/x", []string{"worker-2"}, "worker-2/x", []string{"2"}},

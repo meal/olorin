@@ -1,0 +1,61 @@
+{
+  "model": "some-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You help an on-call engineer understand a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.\nGive one to three hypotheses about the cause, most likely first, one sentence each.\nUse only what the evidence shows. Never write digits or numbers: refer to evidence by its ID instead, and list the IDs each hypothesis rests on.\nReply with JSON only, matching the given schema."
+    },
+    {
+      "role": "user",
+      "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query database.pool_connections_by_client\nEvidence:\nE1 Oldest message age: 240 s\nE2 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections; more rows not shown\nE3 Database connection wait p95: no data\nE4 Free database connections: error timeout\nPlaybook hypothesis: Workers are waiting for database connections; adding workers would add contention.\n"
+    }
+  ],
+  "temperature": 0,
+  "stream": false,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "hypotheses",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "hypotheses": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "maxLength": 300
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "E1",
+                      "E2"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "text",
+                "evidence"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "hypotheses"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

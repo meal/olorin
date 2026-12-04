@@ -1,0 +1,115 @@
+{
+  "alert": {
+    "name": "OldestMessageAgeHigh",
+    "service": "demo-worker",
+    "environment": "staging"
+  },
+  "decision": "query database.pool_connections_by_client",
+  "evidence": [
+    {
+      "id": "E1",
+      "queryID": "queue.oldest_message_age",
+      "description": "Oldest message age",
+      "state": "available",
+      "value": 240,
+      "unit": "s"
+    },
+    {
+      "id": "E2",
+      "queryID": "queue.oldest_message_age_window_start",
+      "description": "Oldest message age at the start of the window",
+      "state": "available",
+      "value": 20,
+      "unit": "s"
+    },
+    {
+      "id": "E3",
+      "queryID": "queue.enqueue_rate",
+      "description": "Average enqueue rate",
+      "state": "available",
+      "value": 12,
+      "unit": "msg/s"
+    },
+    {
+      "id": "E4",
+      "queryID": "queue.dequeue_rate",
+      "description": "Average dequeue rate",
+      "state": "available",
+      "value": 3,
+      "unit": "msg/s"
+    },
+    {
+      "id": "E5",
+      "queryID": "worker.ready_replicas",
+      "description": "Ready worker replicas",
+      "state": "available",
+      "value": 2,
+      "unit": "replicas"
+    },
+    {
+      "id": "E6",
+      "queryID": "worker.busy_ratio",
+      "description": "Share of workers busy",
+      "state": "available",
+      "value": 0.35,
+      "unit": "ratio"
+    },
+    {
+      "id": "E7",
+      "queryID": "database.connection_wait_p95",
+      "description": "Database connection wait p95",
+      "state": "available",
+      "value": 850,
+      "unit": "ms"
+    },
+    {
+      "id": "E8",
+      "queryID": "database.connection_headroom",
+      "description": "Free database connections",
+      "state": "available",
+      "value": 0,
+      "unit": "connections"
+    },
+    {
+      "id": "E9",
+      "queryID": "database.pool_connections_by_client",
+      "description": "Database pool connections by client",
+      "state": "available",
+      "rows": [
+        {
+          "label": "reporting",
+          "value": 19
+        },
+        {
+          "label": "worker",
+          "value": 1
+        }
+      ],
+      "unit": "connections"
+    }
+  ],
+  "unread": [
+    {
+      "id": "database.pool_connections_in_use",
+      "description": "Database connections in use"
+    },
+    {
+      "id": "worker.busy_workers",
+      "description": "Workers busy"
+    }
+  ],
+  "maxReads": 2,
+  "hypothesis": "Workers are waiting for database connections; adding workers would add contention.",
+  "results": {
+    "database.pool_connections_in_use": {
+      "state": "available",
+      "value": 20,
+      "unit": "connections"
+    },
+    "worker.busy_workers": {
+      "state": "available",
+      "value": 1,
+      "unit": "workers"
+    }
+  }
+}

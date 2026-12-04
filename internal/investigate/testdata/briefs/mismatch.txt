@@ -1,4 +1,4 @@
-Notice: the procedure changed after this incident was investigated: playbook test.worker-capacity revision sha256:32685a61a620 when investigated, sha256:1ce1ef4adb22 now; catalogue revision sha256:7a6352627356 when investigated, sha256:7a6352627356 now. Recorded measurements are shown; the procedure's details are not.
+Notice: the procedure changed after this incident was investigated: playbook test.worker-capacity revision sha256:32685a61a620 when investigated, sha256:1ce1ef4adb22 now; catalogue revision sha256:c3eb859951f0 when investigated, sha256:c3eb859951f0 now. Recorded measurements are shown; the procedure's details are not.
 
 Incident: OldestMessageAgeHigh · demo-worker · staging
 Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z
