@@ -1,6 +1,6 @@
 # Slack delivery: one message per incident, kept current (Stage 4) — design
 
-Status: awaiting user approval.
+Status: approved by the user; not yet implemented.
 
 ## Intent
 
