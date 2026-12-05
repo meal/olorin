@@ -473,18 +473,20 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 25
 # slack_delivered polls until the Slack process records $INC as Delivered,
 # and fails unless its ts is in Slack's format; sets SLACK_TS. A failure
 # that needs a person (class auth, channel or rejected) fails at once; a
-# transient one (unreachable, timeout, rate_limited) is waited out for up to
-# 90 s.
+# transient one (unreachable, timeout, rate_limited), no record yet, or a
+# read of the Incident that failed is retried for up to 90 s.
 slack_delivered() {
-  local d state have deadline=$((SECONDS + 90))
+  local d have deadline=$((SECONDS + 90))
   while :; do
-    d="$(delivery_of "$INC")" || fail "cannot read status.delivery of $INC"
-    state="$(jq -r '.state // ""' <<<"$d")"
-    [ "$state" != Delivered ] || break
-    have="$(jq -r 'if .state then "\(.state) (errorClass \(.errorClass // "none"), attempts \(.attempts // 0))" else "none" end' <<<"$d")"
-    case "$(jq -r '.errorClass // ""' <<<"$d")" in
-    auth | channel | rejected) fail "scenario $SCEN: want status.delivery.state Delivered, have $have" ;;
-    esac
+    if d="$(delivery_of "$INC")" && jq -e . >/dev/null 2>&1 <<<"$d"; then
+      [ "$(jq -r '.state // ""' <<<"$d")" != Delivered ] || break
+      have="$(jq -r 'if .state then "\(.state) (errorClass \(.errorClass // "none"), attempts \(.attempts // 0))" else "none" end' <<<"$d")"
+      case "$(jq -r '.errorClass // ""' <<<"$d")" in
+      auth | channel | rejected) fail "scenario $SCEN: want status.delivery.state Delivered, have $have" ;;
+      esac
+    else
+      have="unknown: the Incident could not be read"
+    fi
     [ "$SECONDS" -lt "$deadline" ] ||
       fail "scenario $SCEN: timed out after 90s waiting for status.delivery.state Delivered, have $have"
     sleep 1
