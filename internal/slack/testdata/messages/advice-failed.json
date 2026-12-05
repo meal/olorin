@@ -1,0 +1,71 @@
+{
+  "text": "🔴 Firing: OldestMessageAgeHigh · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · OldestMessageAgeHigh · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: Messages are waiting to be processed. Between 09:52 and 10:05 UTC oldest message age changed from 20 s to 240 s [E2, E1].",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Facts:\n- Oldest message age: 240 s (09:51:00–10:06:00 UTC) [E1]\n- Oldest message age at the start of the window: 20 s (09:51:00–10:06:00 UTC) [E2]\n- Average enqueue rate: 12 msg/s (09:51:00–10:06:00 UTC) [E3]\n- Average dequeue rate: 8 msg/s (09:51:00–10:06:00 UTC) [E4]\n- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E5]\n- Share of workers busy: 0.97 ratio (09:51:00–10:06:00 UTC) [E6]\n- Database connection wait p95: 100 ms (09:51:00–10:06:00 UTC) [E7]\n- Free database connections: 14 connections (09:51:00–10:06:00 UTC) [E8]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Hypothesis: Workers are waiting for database connections; adding workers would add contention. [E7]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Model assessment: not available (timeout).",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Missing evidence:\n- E9 database.pool_connections_by_client: error (unreachable) (read because the playbook asked)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: Read: Database pool connections by client (query database.pool_connections_by_client).",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "Procedure test.worker-capacity v1 · Incident inc-b · Full brief: olorin brief inc-b",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}

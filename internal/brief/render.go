@@ -334,31 +334,7 @@ func Render(b Brief) (string, error) {
 	if err := Validate(b); err != nil {
 		return "", fmt.Errorf("brief rejected: %w", err)
 	}
-	byID := make(map[string]evidence.Evidence, len(b.Evidence))
-	for _, e := range b.Evidence {
-		byID[e.ID] = e
-	}
-	const clock, stamp = "15:04", "2006-01-02T15:04:05Z"
-	refs := func(ids []string) string {
-		if len(ids) == 0 {
-			return ""
-		}
-		return " [" + strings.Join(ids, ", ") + "]"
-	}
-	measured := func(e evidence.Evidence) string {
-		if !isTable(e) {
-			return formatValue(e.Value) + " " + e.Unit
-		}
-		rows := make([]string, len(e.Rows))
-		for i, r := range e.Rows {
-			rows[i] = r.Label + " " + formatValue(r.Value)
-		}
-		out := strings.Join(rows, ", ") + " " + e.Unit
-		if e.Truncated {
-			out += " (more not shown)"
-		}
-		return out
-	}
+	const stamp = "2006-01-02T15:04:05Z"
 
 	var w strings.Builder
 	if b.Notice != "" {
@@ -378,34 +354,14 @@ func Render(b Brief) (string, error) {
 			a.StartsAt.UTC().Format(stamp), a.ReceivedAt.UTC().Format(stamp))
 	}
 
-	fmt.Fprintf(&w, "Impact: %s", b.Impact.Label)
-	if len(b.Impact.EvidenceRefs) == 2 {
-		base, sym := byID[b.Impact.EvidenceRefs[0]], byID[b.Impact.EvidenceRefs[1]]
-		name := sym.QueryID
-		for _, f := range b.Facts {
-			if len(f.EvidenceRefs) == 1 && f.EvidenceRefs[0] == sym.ID {
-				name = lowerFirst(f.Label)
-			}
-		}
-		fmt.Fprintf(&w, " Between %s and %s UTC %s changed from %s to %s%s.",
-			base.ObservedAt.UTC().Format(clock), sym.ObservedAt.UTC().Format(clock),
-			name, measured(base), measured(sym), refs(b.Impact.EvidenceRefs))
-	} else if b.RunbookRef != nil {
-		w.WriteString(" The size of the impact is not established.")
-	}
+	fmt.Fprintf(&w, "Impact: %s", ImpactText(b))
 	w.WriteString("\n\nFacts:")
 	if len(b.Facts) == 0 {
 		w.WriteString(" none")
 	}
 	w.WriteString("\n")
 	for _, f := range b.Facts {
-		e := byID[f.EvidenceRefs[0]]
-		if isTable(e) {
-			fmt.Fprintf(&w, "- %s: %s%s%s\n", f.Label, measured(e), refs(f.EvidenceRefs), readNote(e))
-			continue
-		}
-		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s%s\n", f.Label, measured(e),
-			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs), readNote(e))
+		fmt.Fprintf(&w, "- %s\n", FactText(b, f))
 	}
 
 	w.WriteString("\nHypothesis:")
@@ -413,19 +369,12 @@ func Render(b Brief) (string, error) {
 		w.WriteString(" none")
 	}
 	for _, h := range b.Hypotheses {
-		fmt.Fprintf(&w, " %s%s", h.Text, refs(h.EvidenceRefs))
+		fmt.Fprintf(&w, " %s", HypothesisText(h))
 	}
 	if a := b.Assessment; a != nil {
-		switch {
-		case a.Withheld:
-			w.WriteString("\n\nModel assessment: withheld (the stored record failed its checks).")
-		case a.Unavailable != "":
-			fmt.Fprintf(&w, "\n\nModel assessment: not available (%s).", a.Unavailable)
-		default:
-			fmt.Fprintf(&w, "\n\nModel assessment (%s; not verified, may be wrong):", a.Model)
-			for _, h := range a.Hypotheses {
-				fmt.Fprintf(&w, "\n- %s%s", h.Text, refs(h.EvidenceRefs))
-			}
+		fmt.Fprintf(&w, "\n\n%s", AssessmentHeading(a))
+		for _, h := range a.Hypotheses {
+			fmt.Fprintf(&w, "\n- %s", HypothesisText(h))
 		}
 	}
 	w.WriteString("\n\nMissing evidence:")
@@ -434,9 +383,7 @@ func Render(b Brief) (string, error) {
 	}
 	w.WriteString("\n")
 	for _, id := range b.MissingEvidence {
-		// The source's raw error text is deliberately not shown; a live
-		// source's error class is.
-		fmt.Fprintf(&w, "- %s %s: %s%s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]), readNote(byID[id]))
+		fmt.Fprintf(&w, "- %s\n", MissingText(b, id))
 	}
 
 	// Event text comes from the cluster as written; it is not measured data.
@@ -456,7 +403,7 @@ func Render(b Brief) (string, error) {
 	}
 	w.WriteString("\n")
 	for _, e := range b.Timeline {
-		fmt.Fprintf(&w, "- %s UTC %s %s: %s\n", e.T.UTC().Format(clock), e.Kind, e.Object, e.Message)
+		fmt.Fprintf(&w, "- %s UTC %s %s: %s\n", e.T.UTC().Format("15:04"), e.Kind, e.Object, e.Message)
 	}
 
 	if r := b.RunbookRef; r != nil {
@@ -470,32 +417,7 @@ func Render(b Brief) (string, error) {
 	}
 	w.WriteString("History: No verified precedent.\n")
 
-	w.WriteString("\nNext step: ")
-	switch b.NextStep.Kind {
-	case playbook.StepAction:
-		if b.NextStep.Withheld {
-			fmt.Fprintf(&w, "Recorded action %s; its details are not shown because the procedure changed since this incident was investigated.", b.NextStep.ID)
-			break
-		}
-		act := b.NextStep.Action
-		// The target comes from the playbook; the alert's labels do not name it.
-		fmt.Fprintf(&w, "Proposed change: %s %s %d → %d (action %s", act.Type, act.Target, act.From, act.To, act.ID)
-		if act.RequiresApproval {
-			w.WriteString("; requires approval")
-		}
-		note := b.ExecutionNote
-		if note == "" {
-			note = "replay does not execute it"
-		}
-		fmt.Fprintf(&w, "; %s).", note)
-		if v := b.NextStep.Verify; v != nil && len(v.Checks) > 0 {
-			fmt.Fprintf(&w, "\nVerify within %s: %s.", v.Within, strings.Join(v.Checks, ", "))
-		}
-	case playbook.StepQuery:
-		fmt.Fprintf(&w, "%s (query %s).", b.NextStep.Summary, b.NextStep.ID)
-	default:
-		w.WriteString("none.")
-	}
+	fmt.Fprintf(&w, "\nNext step: %s", strings.Join(NextStepText(b), "\n"))
 
 	w.WriteString("\n\nEvidence:")
 	if len(b.Evidence) == 0 {
@@ -510,6 +432,126 @@ func Render(b Brief) (string, error) {
 		fmt.Fprintf(&w, " window %s/%s %s%s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link, readNote(e))
 	}
 	return w.String(), nil
+}
+
+// The helpers below word the parts of a brief that other renderers show too.
+// Each returns one line without a trailing newline; b is a validated brief.
+
+// ImpactText is the impact statement followed by the measured change when the
+// impact references its baseline and symptom.
+func ImpactText(b Brief) string {
+	out := b.Impact.Label
+	if len(b.Impact.EvidenceRefs) == 2 {
+		base, sym := evidenceByID(b, b.Impact.EvidenceRefs[0]), evidenceByID(b, b.Impact.EvidenceRefs[1])
+		name := sym.QueryID
+		for _, f := range b.Facts {
+			if len(f.EvidenceRefs) == 1 && f.EvidenceRefs[0] == sym.ID {
+				name = lowerFirst(f.Label)
+			}
+		}
+		out += fmt.Sprintf(" Between %s and %s UTC %s changed from %s to %s%s.",
+			base.ObservedAt.UTC().Format("15:04"), sym.ObservedAt.UTC().Format("15:04"),
+			name, measured(base), measured(sym), refs(b.Impact.EvidenceRefs))
+	} else if b.RunbookRef != nil {
+		out += " The size of the impact is not established."
+	}
+	return out
+}
+
+// FactText is a fact with its measurement, evidence IDs and who asked for the
+// record: "Label: 240 s (09:51:00–10:06:00 UTC) [E1]".
+func FactText(b Brief, f Fact) string {
+	e := evidenceByID(b, f.EvidenceRefs[0])
+	if isTable(e) {
+		return fmt.Sprintf("%s: %s%s%s", f.Label, measured(e), refs(f.EvidenceRefs), readNote(e))
+	}
+	return fmt.Sprintf("%s: %s (%s–%s UTC)%s%s", f.Label, measured(e),
+		e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs), readNote(e))
+}
+
+// HypothesisText is a hypothesis followed by the evidence IDs it rests on.
+func HypothesisText(h Hypothesis) string { return h.Text + refs(h.EvidenceRefs) }
+
+// AssessmentHeading is the line that introduces the model's assessment, or
+// says why there is none to show.
+func AssessmentHeading(a *Assessment) string {
+	switch {
+	case a.Withheld:
+		return "Model assessment: withheld (the stored record failed its checks)."
+	case a.Unavailable != "":
+		return fmt.Sprintf("Model assessment: not available (%s).", a.Unavailable)
+	}
+	return fmt.Sprintf("Model assessment (%s; not verified, may be wrong):", a.Model)
+}
+
+// MissingText names a record that could not be read and its state. The
+// source's raw error text is deliberately not shown; a live source's error
+// class is.
+func MissingText(b Brief, id string) string {
+	e := evidenceByID(b, id)
+	return fmt.Sprintf("%s %s: %s%s%s", id, e.QueryID, e.State, classNote(e), readNote(e))
+}
+
+// NextStepText is the recommended step: one line, and a second with the
+// checks when an action carries them.
+func NextStepText(b Brief) []string {
+	switch b.NextStep.Kind {
+	case playbook.StepAction:
+		if b.NextStep.Withheld {
+			return []string{fmt.Sprintf("Recorded action %s; its details are not shown because the procedure changed since this incident was investigated.", b.NextStep.ID)}
+		}
+		act := b.NextStep.Action
+		// The target comes from the playbook; the alert's labels do not name it.
+		line := fmt.Sprintf("Proposed change: %s %s %d → %d (action %s", act.Type, act.Target, act.From, act.To, act.ID)
+		if act.RequiresApproval {
+			line += "; requires approval"
+		}
+		note := b.ExecutionNote
+		if note == "" {
+			note = "replay does not execute it"
+		}
+		line += fmt.Sprintf("; %s).", note)
+		if v := b.NextStep.Verify; v != nil && len(v.Checks) > 0 {
+			return []string{line, fmt.Sprintf("Verify within %s: %s.", v.Within, strings.Join(v.Checks, ", "))}
+		}
+		return []string{line}
+	case playbook.StepQuery:
+		return []string{fmt.Sprintf("%s (query %s).", b.NextStep.Summary, b.NextStep.ID)}
+	}
+	return []string{"none."}
+}
+
+// evidenceByID is the record Validate checked for id: the last one with it.
+func evidenceByID(b Brief, id string) evidence.Evidence {
+	for i := len(b.Evidence) - 1; i >= 0; i-- {
+		if b.Evidence[i].ID == id {
+			return b.Evidence[i]
+		}
+	}
+	return evidence.Evidence{}
+}
+
+func refs(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(ids, ", ") + "]"
+}
+
+// measured is a record's value with its unit, or a table's rows.
+func measured(e evidence.Evidence) string {
+	if !isTable(e) {
+		return formatValue(e.Value) + " " + e.Unit
+	}
+	rows := make([]string, len(e.Rows))
+	for i, r := range e.Rows {
+		rows[i] = r.Label + " " + formatValue(r.Value)
+	}
+	out := strings.Join(rows, ", ") + " " + e.Unit
+	if e.Truncated {
+		out += " (more not shown)"
+	}
+	return out
 }
 
 // renderedText lists every string Render prints as given.

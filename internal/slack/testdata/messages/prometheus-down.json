@@ -1,0 +1,63 @@
+{
+  "text": "🔴 Firing: OldestMessageAgeHigh · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · OldestMessageAgeHigh · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: Messages are waiting to be processed. The size of the impact is not established.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Facts:\n- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E5]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Hypothesis: Not enough evidence to choose between hypotheses.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Missing evidence:\n- E1 queue.oldest_message_age: error (unreachable)\n- E2 queue.oldest_message_age_window_start: error (unreachable)\n- E3 queue.enqueue_rate: error (unreachable)\n- E4 queue.dequeue_rate: error (unreachable)\n- E6 worker.busy_ratio: error (unreachable)\n- E7 database.connection_wait_p95: error (unreachable)\n- E8 database.connection_headroom: error (unreachable)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: Read: Oldest message age (query queue.oldest_message_age).",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "Procedure test.worker-capacity v1 · Incident inc-p · Full brief: olorin brief inc-p",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}

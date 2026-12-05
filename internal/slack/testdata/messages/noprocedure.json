@@ -1,0 +1,55 @@
+{
+  "text": "🔴 Firing: DiskFull · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · DiskFull · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: No procedure matches this alert, so its impact has not been assessed.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Facts:\n- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E1] (requested by the model)\n- Share of workers busy: 0.97 ratio (09:51:00–10:06:00 UTC) [E2] (requested by the model)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Model assessment (qwen-27b; not verified, may be wrong):\n- The workers are saturated, which fits a backlog but not a full disk. [E1, E2]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: none.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "No matching procedure · Incident inc-np · Full brief: olorin brief inc-np",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}
