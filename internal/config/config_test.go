@@ -261,3 +261,169 @@ func TestCheckURLAndReasoning(t *testing.T) {
 		}
 	}
 }
+
+// withBlock writes valid.yaml with block appended and returns the file's path.
+func withBlock(t *testing.T, block string) string {
+	t.Helper()
+	return withAdvisor(t, block)
+}
+
+func TestSlackBlock(t *testing.T) {
+	t.Run("full block loads as given", func(t *testing.T) {
+		cfg, err := Load(withBlock(t, `
+slack:
+  channel: C0123456789
+  tokenFile: /etc/olorin/slack/token
+  apiURL: http://127.0.0.1:8080/api
+`))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		want := Slack{Channel: "C0123456789", TokenFile: "/etc/olorin/slack/token", APIURL: "http://127.0.0.1:8080/api"}
+		if cfg.Slack == nil || *cfg.Slack != want {
+			t.Errorf("Slack = %+v, want %+v", cfg.Slack, want)
+		}
+	})
+	t.Run("absent apiURL becomes the default", func(t *testing.T) {
+		cfg, err := Load(withBlock(t, "\nslack:\n  channel: G0123456789\n  tokenFile: /etc/olorin/slack/token\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Slack == nil || cfg.Slack.APIURL != DefaultSlackAPIURL || DefaultSlackAPIURL != "https://slack.com/api" {
+			t.Errorf("Slack = %+v, want apiURL %s", cfg.Slack, DefaultSlackAPIURL)
+		}
+	})
+	t.Run("absent block is nil", func(t *testing.T) {
+		cfg, err := Load(filepath.Join("testdata", "valid.yaml"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Slack != nil {
+			t.Errorf("Slack = %+v, want nil", cfg.Slack)
+		}
+	})
+	t.Run("the token file is not opened", func(t *testing.T) {
+		if _, err := Load(withBlock(t, "\nslack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/missing\n")); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
+}
+
+func TestSlackBlockRejects(t *testing.T) {
+	const tok = "  tokenFile: /etc/olorin/slack/token\n"
+	const ch = "  channel: C0123456789\n"
+	tests := []struct {
+		name, block, want string
+	}{
+		{"name instead of ID", "slack:\n  channel: general\n" + tok, "slack.channel"},
+		{"hash name", "slack:\n  channel: '#general'\n" + tok, "slack.channel"},
+		{"too short", "slack:\n  channel: C123\n" + tok, "slack.channel"},
+		{"empty channel", "slack:\n  channel: ''\n" + tok, "slack.channel"},
+		{"no channel", "slack:\n" + tok, "slack.channel"},
+		{"empty token file", "slack:\n" + ch + "  tokenFile: ''\n", "slack.tokenFile"},
+		{"no token file", "slack:\n" + ch, "slack.tokenFile"},
+		{"other token directory", "slack:\n" + ch + "  tokenFile: /etc/olorin/tokens/slack\n", "slack.tokenFile"},
+		{"escaping the directory", "slack:\n" + ch + "  tokenFile: /etc/olorin/slack/../tokens/x\n", "slack.tokenFile"},
+		{"relative path", "slack:\n" + ch + "  tokenFile: slack/token\n", "slack.tokenFile"},
+		{"the directory itself", "slack:\n" + ch + "  tokenFile: /etc/olorin/slack/\n", "slack.tokenFile"},
+		{"ftp url", "slack:\n" + ch + tok + "  apiURL: ftp://x\n", "slack.apiURL"},
+		{"user info", "slack:\n" + ch + tok + "  apiURL: https://u:p@x\n", "slack.apiURL"},
+		{"query", "slack:\n" + ch + tok + "  apiURL: https://x/api?a=b\n", "slack.apiURL"},
+	}
+	// An invalid slack block does not fail the load: the operator runs as
+	// without one, and the error is kept for the Slack process to refuse.
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := withBlock(t, "\n"+tc.block)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load error = %v, want the load to succeed", err)
+			}
+			if cfg.Slack != nil {
+				t.Errorf("Slack = %+v, want nil", cfg.Slack)
+			}
+			if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), tc.want) || !strings.HasPrefix(cfg.SlackErr.Error(), path+": ") {
+				t.Errorf("SlackErr = %v, want one naming %s and the file", cfg.SlackErr, tc.want)
+			}
+			if len(cfg.Sources) == 0 {
+				t.Error("the rest of the configuration was not loaded")
+			}
+		})
+	}
+}
+
+// TestSlackBlockShapeErrors: an unknown key inside the slack block, or a
+// slack value that is not a mapping, is kept as SlackErr like an invalid
+// value: nothing inside the block stops the operator.
+func TestSlackBlockShapeErrors(t *testing.T) {
+	for name, tc := range map[string]struct{ block, want string }{
+		"unknown key in the block": {"slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n", "chanel"},
+		"block not a mapping":      {"slack: true\n", "slack"},
+		"block a list":             {"slack:\n  - C0123456789\n", "slack"},
+		"channel twice":            {"slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  channel: C9999999999\n", "slack.channel"},
+		"tokenFile twice":          {"slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  tokenFile: /etc/olorin/slack/other\n", "slack.tokenFile"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := withBlock(t, "\n"+tc.block)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load error = %v, want the load to succeed", err)
+			}
+			if cfg.Slack != nil {
+				t.Errorf("Slack = %+v, want nil", cfg.Slack)
+			}
+			if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), tc.want) || !strings.HasPrefix(cfg.SlackErr.Error(), path+": slack") {
+				t.Errorf("SlackErr = %v, want one naming %q, the file and the block", cfg.SlackErr, tc.want)
+			}
+			if len(cfg.Sources) == 0 {
+				t.Error("the rest of the configuration was not loaded")
+			}
+		})
+	}
+}
+
+// TestSlackBlockDuplicateKey: the error names both lines of the key.
+func TestSlackBlockDuplicateKey(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  channel: C9999999999\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), "slack.channel: lines 23 and 25: key given twice") {
+		t.Errorf("SlackErr = %v, want slack.channel with lines 23 and 25", cfg.SlackErr)
+	}
+}
+
+// TestSlackBlockEmpty: "slack:" with no value is no block, as before.
+func TestSlackBlockEmpty(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n"))
+	if err != nil || cfg.Slack != nil || cfg.SlackErr != nil {
+		t.Errorf("Load = %+v, %v; want no block and no error", cfg, err)
+	}
+}
+
+// TestFileErrorsStayFatal: outside the slack block the file is as strict as
+// before: an unknown top-level key, an unknown key in another block, and a
+// YAML error fail the load.
+func TestFileErrorsStayFatal(t *testing.T) {
+	for name, block := range map[string]string{
+		"unknown top-level key":       "slak:\n  channel: C0123456789\n",
+		"unknown key in advisor":      "advisor:\n  url: http://model.example.invalid/v1\n  model: m\n  modle: m\n",
+		"YAML syntax inside slack":    "slack:\n  channel: [C0123456789\n",
+		"slack twice":                 "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\nslack:\n  channel: C9999999999\n  tokenFile: /etc/olorin/slack/token\n",
+		"advisor key twice":           "advisor:\n  url: http://model.example.invalid/v1\n  model: m\n  model: n\n",
+		"valid slack, unknown at top": "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\nextra: 1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(withBlock(t, "\n"+block)); err == nil {
+				t.Error("Load succeeded")
+			}
+		})
+	}
+}
+
+func TestSlackBlockValidHasNoError(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n"))
+	if err != nil || cfg.SlackErr != nil || cfg.Slack == nil {
+		t.Errorf("Load = %+v, %v; want the block and no SlackErr", cfg, err)
+	}
+}

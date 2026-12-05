@@ -1,0 +1,33 @@
+{{- if .Values.slack.enabled -}}
+{{- /*
+The Slack process reads Incidents and writes status.delivery in the release
+namespace, records events, and holds its own leader-election Lease. It has
+no rule in any service namespace. Kubernetes cannot restrict create by
+resource name, so the Lease is created under a rule of its own.
+*/ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "olorin.fullname" . }}-slack
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: slack
+rules:
+  - apiGroups: [olorin.meal.github.io]
+    resources: [incidents]
+    verbs: [get, list, watch]
+  - apiGroups: [olorin.meal.github.io]
+    resources: [incidents/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [olorin-slack]
+    verbs: [get, update]
+{{- end }}

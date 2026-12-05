@@ -52,9 +52,11 @@ e2e: image
 
 # Acceptance run of the demo: builds both images, creates a throw-away kind
 # cluster with its own kubeconfig, runs the demo workload, Prometheus and the
-# replay of recorded model answers, installs the chart with the demo knowledge
-# and the Advisor, and checks the operator's conclusion and the model
-# assessment in four scenarios. Needs Docker, helm, kubectl, curl and jq;
+# replay of recorded model answers and a fake of Slack's API, installs the
+# chart with the demo knowledge, the Advisor and the Slack process, and checks
+# the operator's conclusion, the model assessment and the Slack message in
+# four scenarios, then that a restart of the Slack process posts nothing
+# again. Needs Docker, helm, kubectl, curl and jq;
 # kind runs through `go run`. The cluster is deleted on exit unless
 # KEEP_CLUSTER=1.
 demo-e2e: image demo-image

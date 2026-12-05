@@ -1,0 +1,113 @@
+{{- if .Values.slack.enabled -}}
+{{- if not (include "olorin.knowledgeEnabled" .) -}}
+{{- fail "slack.enabled requires knowledge: set knowledge.queries and knowledge.playbooks (the Slack process renders each brief with them)" -}}
+{{- end -}}
+{{- if not .Values.config.slack -}}
+{{- fail "slack.enabled requires config.slack: set config.slack.channel and config.slack.tokenFile" -}}
+{{- end -}}
+{{- if ne (toString .Values.config.slack.tokenFile) "/etc/olorin/slack/token" -}}
+{{- fail "slack.enabled requires config.slack.tokenFile to be /etc/olorin/slack/token, the only file the chart mounts from slack.existingSecret" -}}
+{{- end -}}
+{{- $secret := required "slack.existingSecret is required when slack.enabled is true: name the Secret that holds the Slack bot token under the key token" .Values.slack.existingSecret -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "olorin.fullname" . }}-slack
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: slack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "olorin.slackSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "olorin.slackSelectorLabels" . | nindent 8 }}
+      annotations:
+        # The configuration and the knowledge are read at start-up: roll the
+        # pod when they change. The token is read on every call.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/knowledge: {{ include (print $.Template.BasePath "/knowledge-configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "olorin.fullname" . }}-slack
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: slack
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - slack
+            - --config=/etc/olorin/config/config.yaml
+            - --leader-elect
+            - --knowledge=/etc/olorin/knowledge
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OLORIN_KNOWLEDGE
+              value: /etc/olorin/knowledge
+          ports:
+            - name: metrics
+              containerPort: 8081
+            - name: health
+              containerPort: 8082
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          {{- with .Values.slack.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/olorin/config
+              readOnly: true
+            - name: knowledge
+              mountPath: /etc/olorin/knowledge
+              readOnly: true
+            - name: slack
+              mountPath: /etc/olorin/slack
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "olorin.fullname" . }}
+        - name: knowledge
+          configMap:
+            name: {{ include "olorin.fullname" . }}-knowledge
+            items:
+              - key: queries.yaml
+                path: queries.yaml
+              {{- range $name, $_ := .Values.knowledge.playbooks }}
+              - key: {{ printf "playbooks.%s" $name }}
+                path: {{ printf "playbooks/%s" $name }}
+              {{- end }}
+        # Only the bot token: config.slack.tokenFile is /etc/olorin/slack/token.
+        - name: slack
+          secret:
+            secretName: {{ $secret }}
+            items:
+              - key: token
+                path: token
+{{- end }}

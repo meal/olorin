@@ -221,3 +221,26 @@ func TestFreeOfNumbers(t *testing.T) {
 		}
 	}
 }
+
+// Constructed: two records with one ID. The record printed is the one
+// Validate checked, the last.
+func TestFactTextShowsTheValidatedRecord(t *testing.T) {
+	first, last := tableEvidence(false), tableEvidence(false)
+	first.Rows = []evidence.Row{{Label: "worker-2", Value: 7}}
+	b := tableBrief(t, first)
+	b.Evidence = append(b.Evidence, last)
+	if err := Validate(b); err != nil {
+		t.Fatal(err)
+	}
+	want := "Database pool connections by client: worker-2 31, api 0.5 connections [E9]"
+	if got := FactText(b, b.Facts[0]); got != want {
+		t.Errorf("FactText = %q, want %q", got, want)
+	}
+	out, err := Render(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "- "+want+"\n") {
+		t.Errorf("Render does not print the validated record:\n%s", out)
+	}
+}

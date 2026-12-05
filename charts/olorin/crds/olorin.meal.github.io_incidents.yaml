@@ -204,6 +204,56 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              delivery:
+                description: |-
+                  Delivery records the Slack message for this incident. Only the Slack
+                  process writes it.
+                properties:
+                  attempts:
+                    description: Attempts counts consecutive failed attempts.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  channel:
+                    description: Channel is the channel the message was posted to.
+                    maxLength: 32
+                    type: string
+                  closed:
+                    description: Closed is set once the message is final; it is never
+                      edited again.
+                    type: boolean
+                  deliveredAt:
+                    description: DeliveredAt is when the last successful call completed.
+                    format: date-time
+                    type: string
+                  errorClass:
+                    description: ErrorClass is set only when State is Failed.
+                    enum:
+                    - unreachable
+                    - timeout
+                    - rate_limited
+                    - auth
+                    - channel
+                    - rejected
+                    - ""
+                    type: string
+                  hash:
+                    description: Hash identifies the content last delivered.
+                    maxLength: 80
+                    type: string
+                  state:
+                    description: DeliveryState says whether the last delivery attempt
+                      succeeded.
+                    enum:
+                    - Delivered
+                    - Failed
+                    type: string
+                  ts:
+                    description: TS is the message's timestamp, Slack's identifier
+                      for it.
+                    maxLength: 32
+                    type: string
+                type: object
               investigation:
                 description: |-
                   Investigation is written once, by the investigation controller, for a

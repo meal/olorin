@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/meal/olorin/internal/yamlfile"
@@ -30,7 +32,31 @@ type Config struct {
 	Prometheus *Prometheus
 	// Advisor is nil when the file has no advisor block.
 	Advisor *Advisor
+	// Slack is nil when the file has no slack block, or an invalid one.
+	Slack *Slack
+	// SlackErr is why the file's slack block is invalid, or nil. It does not
+	// fail the load: the operator runs as without the block, and only the
+	// Slack process refuses to start with it.
+	SlackErr error
 }
+
+// Slack is where incident messages are delivered. The operator never opens
+// TokenFile; only the Slack process reads it.
+type Slack struct {
+	Channel   string
+	TokenFile string
+	APIURL    string
+}
+
+// Slack defaults and limits.
+const (
+	DefaultSlackAPIURL = "https://slack.com/api"
+	// SlackTokenDir is the only directory a Slack token file may lie in.
+	SlackTokenDir = "/etc/olorin/slack/"
+)
+
+// slackChannel is a public or private channel ID, never a name.
+var slackChannel = regexp.MustCompile(`^[CG][A-Z0-9]{8,}$`)
 
 // Advisor is the language model that chooses further reads and explains an
 // investigation. URL is the base of an OpenAI-compatible API; TokenFile is
@@ -93,6 +119,16 @@ type file struct {
 		Prometheus *Prometheus `yaml:"prometheus"`
 	} `yaml:"evidence"`
 	Advisor *advisorFile `yaml:"advisor"`
+	// Slack is decoded on its own (see slackBlock), so that nothing wrong
+	// inside it fails the load of the file.
+	Slack yaml.Node `yaml:"slack"`
+}
+
+// slackFile is the on-disk slack block. Its fields are strings.
+type slackFile struct {
+	Channel   string `yaml:"channel"`
+	TokenFile string `yaml:"tokenFile"`
+	APIURL    string `yaml:"apiURL"`
 }
 
 // advisorFile is the on-disk advisor block; budget is a string so a bad value
@@ -121,6 +157,9 @@ func Load(path string) (*Config, error) {
 	cfg, err := f.validate()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if cfg.SlackErr != nil {
+		cfg.SlackErr = fmt.Errorf("%s: %w", path, cfg.SlackErr)
 	}
 	return cfg, nil
 }
@@ -191,6 +230,13 @@ func (f *file) validate() (*Config, error) {
 		}
 		cfg.Advisor = a
 	}
+	if f.Slack.Kind != 0 && f.Slack.Tag != "!!null" {
+		sf, err := slackBlock(&f.Slack)
+		if err == nil {
+			cfg.Slack, err = sf.validate()
+		}
+		cfg.SlackErr = err
+	}
 	return cfg, nil
 }
 
@@ -244,6 +290,54 @@ func (f *advisorFile) validate() (*Advisor, error) {
 	}
 	a.Reasoning.Reads, a.Reasoning.Hypotheses = f.Reasoning.Reads, f.Reasoning.Hypotheses
 	return a, nil
+}
+
+// slackBlock decodes the slack block strictly: a mapping of known keys,
+// each given once, with string values. The error names the key and its
+// line.
+func slackBlock(n *yaml.Node) (*slackFile, error) {
+	if n.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("slack: line %d: must be a mapping with channel, tokenFile and apiURL", n.Line)
+	}
+	sf := &slackFile{}
+	fields := map[string]*string{"channel": &sf.Channel, "tokenFile": &sf.TokenFile, "apiURL": &sf.APIURL}
+	seen := map[string]int{} // key → line
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		field, known := fields[k.Value]
+		if !known || k.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("slack.%s: line %d: unknown key; the keys are channel, tokenFile and apiURL", k.Value, k.Line)
+		}
+		if first, dup := seen[k.Value]; dup {
+			return nil, fmt.Errorf("slack.%s: lines %d and %d: key given twice", k.Value, first, k.Line)
+		}
+		seen[k.Value] = k.Line
+		if v.Kind != yaml.ScalarNode || (v.Tag != "!!str" && v.Tag != "!!null") {
+			return nil, fmt.Errorf("slack.%s: line %d: must be a string", k.Value, v.Line)
+		}
+		if v.Tag == "!!str" {
+			*field = v.Value
+		}
+	}
+	return sf, nil
+}
+
+func (f *slackFile) validate() (*Slack, error) {
+	if !slackChannel.MatchString(f.Channel) {
+		return nil, fmt.Errorf("slack.channel: %q must be a channel ID matching %s, not a channel name", f.Channel, slackChannel)
+	}
+	clean := path.Clean(f.TokenFile)
+	if f.TokenFile == "" || !path.IsAbs(clean) || !strings.HasPrefix(clean, SlackTokenDir) {
+		return nil, fmt.Errorf("slack.tokenFile: %q must be a file under %s", f.TokenFile, SlackTokenDir)
+	}
+	sl := &Slack{Channel: f.Channel, TokenFile: clean, APIURL: f.APIURL}
+	if sl.APIURL == "" {
+		sl.APIURL = DefaultSlackAPIURL
+	}
+	if err := CheckURL("slack.apiURL", sl.APIURL); err != nil {
+		return nil, err
+	}
+	return sl, nil
 }
 
 // CheckReasoning accepts "" (not sent) or a reasoning_effort level made of

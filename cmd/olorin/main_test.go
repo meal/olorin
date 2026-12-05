@@ -63,6 +63,29 @@ func TestRun(t *testing.T) {
 	if err := os.WriteFile(advised, append(base, block...), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A slack block whose token file does not exist: only the Slack process
+	// reads it, and only when it calls Slack.
+	slackCfg := filepath.Join(t.TempDir(), "slack.yaml")
+	slackBlock := "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  apiURL: http://slack.example.invalid/api\n"
+	if err := os.WriteFile(slackCfg, append(base, slackBlock...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A slack block whose channel is a name: the operator runs without it,
+	// the Slack process refuses to start.
+	badSlackCfg := filepath.Join(t.TempDir(), "bad-slack.yaml")
+	badSlackBlock := "slack:\n  channel: '#incidents'\n  tokenFile: /etc/olorin/slack/token\n"
+	if err := os.WriteFile(badSlackCfg, append(base, badSlackBlock...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A slack block with a misspelled key: also only the Slack process
+	// refuses it.
+	typoSlackCfg := filepath.Join(t.TempDir(), "typo-slack.yaml")
+	if err := os.WriteFile(typoSlackCfg, append(base, "slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("/etc/olorin/slack/token"); err == nil {
+		t.Fatal("test setup: /etc/olorin/slack/token exists on this machine")
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -84,6 +107,22 @@ func TestRun(t *testing.T) {
 		{"advisor with knowledge passes the check", []string{"controller", "--config", advised, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
 		{"usage lists the knowledge flag", nil, 2, "--knowledge <dir>"},
 		{"usage lists the brief command", nil, 2, "olorin brief <incident>"},
+		{"usage lists the slack command", nil, 2, "olorin slack --config <file>"},
+		// The controller loads the slack block and goes on to contact the
+		// cluster: the token file it names was never opened.
+		{"controller with a slack block", []string{"controller", "--config", slackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"controller with an invalid slack block", []string{"controller", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"slack with an invalid slack block names the field", []string{"slack", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "slack.channel"},
+		{"controller with a misspelled key in the slack block", []string{"controller", "--config", typoSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"slack with a misspelled key in the slack block names it", []string{"slack", "--config", typoSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "chanel"},
+		{"slack unknown flag", []string{"slack", "--webhook-addr", ":8080"}, 2, "flag provided but not defined"},
+		{"slack stray argument", []string{"slack", "extra"}, 2, `unexpected argument "extra"`},
+		{"slack missing config flag", []string{"slack", "--knowledge", knowledgeDir}, 1, "--config is required"},
+		{"slack without a slack block", []string{"slack", "--config", valid, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "slack requires a slack block in the configuration"},
+		{"slack without knowledge", []string{"slack", "--config", slackCfg, "--namespace", "olorin"}, 1, "slack requires --knowledge"},
+		{"slack invalid knowledge names the file", []string{"slack", "--config", slackCfg, "--namespace", "olorin", "--knowledge", badKnowledge}, 1, badQueries},
+		{"slack missing namespace", []string{"slack", "--config", slackCfg, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
+		{"slack passes its checks without the token file", []string{"slack", "--config", slackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

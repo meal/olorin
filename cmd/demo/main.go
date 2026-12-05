@@ -1,7 +1,8 @@
 // Command demo runs one role of the demo workload: the backend (a queue and a
 // connection pool with metrics) or one of its clients. Two further roles work
 // with a language model's answers for the advisor scenarios: advisor-capture
-// records them and advisor-replay serves the recordings.
+// records them and advisor-replay serves the recordings. slack-fake serves a
+// strict fake of Slack's Web API.
 package main
 
 import (
@@ -22,12 +23,14 @@ import (
 	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/demo"
+	"github.com/meal/olorin/internal/slack/fake"
 )
 
 const usage = `usage: demo backend [flags]
        demo worker|producer|reporting --backend <url> [flags]
        demo advisor-capture --url <url> --model <name> --scenarios <dir> --out <dir> [flags]
        demo advisor-replay --recordings <dir> [flags]
+       demo slack-fake --token <token> --channel <id> [flags]
 
 roles:
   backend     serve the queue, the connection pool and /metrics
@@ -39,6 +42,8 @@ roles:
               write each request and answer to --out
   advisor-replay
               serve the recorded answers as an OpenAI-compatible server
+  slack-fake  serve a strict fake of Slack's chat.postMessage and chat.update,
+              with GET /messages and POST /fail for tests
 
 flags of backend:
   --listen <addr>        listen address (default :8080)
@@ -70,6 +75,11 @@ flags of advisor-capture:
 flags of advisor-replay:
   --listen <addr>        listen address (default :8080)
   --recordings <dir>     directory of recordings made by advisor-capture
+
+flags of slack-fake:
+  --listen <addr>        listen address (default :8080)
+  --token <token>        the bot token the fake accepts
+  --channel <id>         the only channel the fake posts to
 `
 
 const shutdownTimeout = 5 * time.Second
@@ -103,6 +113,7 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		capture             advisor.Client
 		scenarios, out      string
 		recordings          string
+		token, channel      string
 	)
 	switch role {
 	case "backend":
@@ -130,6 +141,10 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	case "advisor-replay":
 		fs.StringVar(&listen, "listen", ":8080", "")
 		fs.StringVar(&recordings, "recordings", "", "")
+	case "slack-fake":
+		fs.StringVar(&listen, "listen", ":8080", "")
+		fs.StringVar(&token, "token", "", "")
+		fs.StringVar(&channel, "channel", "", "")
 	default:
 		return usageError(stderr, fmt.Sprintf("unknown command %q", role))
 	}
@@ -144,6 +159,9 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	if role == "advisor-replay" {
 		return runReplay(ctx, listen, recordings, stderr)
+	}
+	if role == "slack-fake" {
+		return runSlackFake(ctx, listen, token, channel, stderr)
 	}
 	if role != "backend" {
 		if u, err := url.Parse(backend); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -227,6 +245,23 @@ func runReplay(ctx context.Context, listen, dir string, stderr io.Writer) int {
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "demo: advisor-replay: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// runSlackFake serves a fake of Slack for token and channel until ctx ends.
+// The address it listens on is printed once the port is open; the token is
+// never printed.
+func runSlackFake(ctx context.Context, listen, token, channel string, stderr io.Writer) int {
+	if token == "" || channel == "" {
+		return usageError(stderr, "--token and --channel are required")
+	}
+	err := serve(ctx, listen, fake.New(token, channel), func(addr string) {
+		_, _ = fmt.Fprintf(stderr, "demo: slack-fake listening on %s for channel %s\n", addr, channel)
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demo: slack-fake: %v\n", err)
 		return 1
 	}
 	return 0

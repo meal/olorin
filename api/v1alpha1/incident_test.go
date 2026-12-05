@@ -470,3 +470,75 @@ func TestAdviceIsBounded(t *testing.T) {
 		})
 	}
 }
+
+func fullDelivery() *v1alpha1.Delivery {
+	at := metav1.NewTime(time.Date(2026, 12, 3, 10, 5, 0, 0, time.UTC))
+	return &v1alpha1.Delivery{
+		Channel: "C0123456789", TS: "1764756300.000100", Hash: "sha256:" + strings.Repeat("a", 64),
+		DeliveredAt: &at, Closed: true, State: v1alpha1.DeliveryFailed, ErrorClass: "rate_limited", Attempts: 3,
+	}
+}
+
+func TestDeliveryRoundTrip(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	inc := newIncident(ns, "inc-delivery")
+	mustNoError(t, c.Create(ctx, inc))
+	want := fullDelivery()
+	inc.Status.Delivery = want
+	mustNoError(t, c.Status().Update(ctx, inc))
+
+	var got v1alpha1.Incident
+	mustNoError(t, c.Get(ctx, client.ObjectKeyFromObject(inc), &got))
+	gotJSON, err := json.Marshal(got.Status.Delivery)
+	mustNoError(t, err)
+	wantJSON, err := json.Marshal(want)
+	mustNoError(t, err)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("delivery:\n got %s\nwant %s", gotJSON, wantJSON)
+	}
+	for _, field := range []string{"channel", "ts", "hash", "deliveredAt", "closed", "state", "errorClass", "attempts"} {
+		if !strings.Contains(string(gotJSON), `"`+field+`"`) {
+			t.Errorf("delivery JSON lacks %q: %s", field, gotJSON)
+		}
+	}
+}
+
+func TestDeliveryIsBounded(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	cases := []struct {
+		name   string
+		mutate func(*v1alpha1.Delivery)
+	}{
+		{"unknown state", func(d *v1alpha1.Delivery) { d.State = "Sent" }},
+		{"unknown error class", func(d *v1alpha1.Delivery) { d.ErrorClass = "other" }},
+		{"33-character ts", func(d *v1alpha1.Delivery) { d.TS = strings.Repeat("1", 33) }},
+		{"33-character channel", func(d *v1alpha1.Delivery) { d.Channel = "C" + strings.Repeat("1", 32) }},
+		{"81-character hash", func(d *v1alpha1.Delivery) { d.Hash = strings.Repeat("a", 81) }},
+		{"negative attempts", func(d *v1alpha1.Delivery) { d.Attempts = -1 }},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inc := newIncident(ns, "inc-delivery-bounded-"+string(rune('a'+i)))
+			mustNoError(t, c.Create(ctx, inc))
+			inc.Status.Delivery = fullDelivery()
+			tc.mutate(inc.Status.Delivery)
+			requireInvalid(t, c.Status().Update(ctx, inc))
+		})
+	}
+
+	t.Run("every error class and the empty one are accepted", func(t *testing.T) {
+		for i, class := range []string{"", "unreachable", "timeout", "rate_limited", "auth", "channel", "rejected"} {
+			inc := newIncident(ns, "inc-delivery-class-"+string(rune('a'+i)))
+			mustNoError(t, c.Create(ctx, inc))
+			inc.Status.Delivery = fullDelivery()
+			inc.Status.Delivery.ErrorClass = class
+			mustNoError(t, c.Status().Update(ctx, inc))
+		}
+	})
+}
