@@ -1,6 +1,6 @@
 # Slack delivery: one message per incident, kept current (Stage 4) — design
 
-Status: approved by the user; not yet implemented.
+Status: approved by the user; implemented.
 
 ## Intent
 
@@ -244,10 +244,15 @@ The order is: post, then store `ts`.
   checks that the field comes back. Until it does, nothing is posted and the
   existing old-CRD error is reported.
 - **The process dies between Slack's answer and the status write:** after the
-  restart the incident has no `ts` and is posted again. This is the one way a
-  duplicate can appear. Closing it would mean reading the channel's history
-  (a `channels:history` scope: the bot would read people's messages) or
-  message metadata (unreliable, see above). It is accepted and documented.
+  restart the incident has no `ts` and is posted again.
+- **A post times out (10 s) or gets a 5xx although Slack accepted it:** the
+  process cannot tell this from a post that failed, records `timeout` or
+  `unreachable`, and posts again on the retry.
+
+These are the two ways a duplicate can appear. Closing them would mean
+reading the channel's history (a `channels:history` scope: the bot would read
+people's messages) or message metadata (unreliable, see above). They are
+accepted and documented.
 
 ### Chart
 
@@ -332,8 +337,10 @@ incidents that were never investigated.
 
 ## Calls made by the author, not yet confirmed by the user
 
-1. A rare duplicate after a crash between Slack's answer and the status write
-   is accepted, in exchange for a bot that cannot read the channel.
+1. A rare duplicate is accepted, in exchange for a bot that cannot read the
+   channel: after a crash between Slack's answer and the status write, or
+   after a post that timed out or got a 5xx although Slack accepted it, and
+   was retried.
 2. Only investigated incidents are posted; Olorin does not replace the alert
    notification.
 3. One channel for everything in this stage.
