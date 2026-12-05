@@ -812,12 +812,13 @@ checks that the stored hypotheses are exactly the recorded ones.
 Then, polling `demo-slack`'s `GET /messages` (delivery is asynchronous), it
 checks each scenario's Slack message: the fake holds one message per
 scenario so far, the new one under the `ts` stored in `status.delivery`
-(state `Delivered`); A's proposes the change, shows the model assessment and
-was edited after the post; B's shows the row `reporting 19` (the connections
+(state `Delivered`) and showing what its stored `hash` says; A's proposes the
+change and shows the model assessment; B's shows the row `reporting 19` (the connections
 the reporting job is configured to hold) and the read as the next step; C's
 lists the missing evidence; D's says the assessment is not available. Once
-the next episode resolves an incident, its message says Resolved and holds
-exactly one thread reply. After the last scenario the script deletes the
+the next episode resolves an incident, its message says Resolved, has been
+edited, and holds exactly one thread reply. Whether the assessment is stored
+before or after the first post, the checks hold either way. After the last scenario the script deletes the
 Slack pod, waits until the new one is ready and holds the Lease and the
 fake's call count has stopped changing, and checks that no message and no
 reply was added.

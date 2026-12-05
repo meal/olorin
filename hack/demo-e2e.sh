@@ -448,11 +448,22 @@ slack_read() {
 }
 
 # msg TS FILTER applies FILTER to the fake's message TS (null when none);
-# `text` is the text of its blocks, one line per line.
+# `text` is the text of its blocks, one line per line. msg TS message_hash
+# prints the message's hash as status.delivery.hash holds it: "sha256:" and
+# the digest of the JSON of its text and blocks, as Go's encoding/json writes
+# it (no spaces; <, >, &, U+2028 and U+2029 escaped).
 msg() {
+  if [ "$2" = message_hash ]; then
+    local json
+    json="$(msg "$1" '{text, blocks} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e") | gsub("&"; "\\u0026")
+      | gsub("\u2028"; "\\u2028") | gsub("\u2029"; "\\u2029")')" || return 1
+    printf 'sha256:%s' "$(printf '%s' "$json" | sha256 | cut -d' ' -f1)"
+    return
+  fi
   jq -r --arg ts "$1" "def text: [.blocks[]? | (.text.text?, .elements[]?.text?) | strings] | join(\"\\n\");
     first(.messages[] | select(.ts == \$ts)) // null | $2" "$WORK/slack.json"
 }
+sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
 
 # slack_delivered waits for the Slack process to record a delivery for $INC
 # and fails unless it is Delivered with a ts in Slack's format; sets SLACK_TS.
@@ -479,6 +490,10 @@ message_holds() {
   n="$(jq '.messages | length' "$WORK/slack.json")"
   [ "$n" = "$SLACK_MSGS" ] || { WHY="the fake holds $n messages, want $SLACK_MSGS"; return 1; }
   [ "$(msg "$SLACK_TS" .ts)" = "$SLACK_TS" ] || { WHY="the fake holds no message $SLACK_TS"; return 1; }
+  local want got
+  want="$(delivery_of "$INC" | jq -r '"\(.state) \(.hash)"')"
+  got="Delivered $(msg "$SLACK_TS" message_hash)"
+  [ "$got" = "$want" ] || { WHY="status.delivery holds '$want', the fake's message hashes to '$got'"; return 1; }
   TEXT="$(msg "$SLACK_TS" text)"
   "$1"
 }
@@ -498,7 +513,7 @@ slack_message() {
     [ "$SECONDS" -lt "$deadline" ] || fail "scenario $SCEN: timed out after 60s waiting for $1: $WHY"
     sleep 1
   done
-  ok "Slack: the fake holds $SLACK_MSGS message(s); $INC's, ts $SLACK_TS (= status.delivery.ts), $1 ($(msg "$SLACK_TS" .edits) edits)"
+  ok "Slack: the fake holds $SLACK_MSGS message(s); $INC's, ts $SLACK_TS (= status.delivery.ts, hash = status.delivery.hash), $1"
 }
 
 # slack_closed INCIDENT: once INCIDENT's status.delivery.closed is true, its
@@ -516,14 +531,16 @@ slack_closed() {
     fail "scenario $SCEN: the message of $1 ($ts) does not say Resolved: $(msg "$ts" '.blocks[0].text.text')"
   [ "$(msg "$ts" '.replies | length')" = 1 ] && [ "$(msg "$ts" '.replies[0] | startswith("Resolved at ")')" = true ] ||
     fail "scenario $SCEN: the thread of $1 ($ts) does not hold exactly one reply 'Resolved at …': $(msg "$ts" '.replies | tojson')"
-  ok "Slack: the message of $1 says Resolved and holds one reply: $(msg "$ts" '.replies[0]')"
+  # The closing edit always happens (the headline changes), whichever of the
+  # assessment and the first post came first.
+  [ "$(msg "$ts" .edits)" -ge 1 ] || fail "scenario $SCEN: the closed message of $1 ($ts) was never edited"
+  ok "Slack: the message of $1 says Resolved, was edited ($(msg "$ts" .edits) edits) and holds one reply: $(msg "$ts" '.replies[0]')"
 }
 
 # The scenarios' messages.
 slack_a() {
   has_line '^Next step: Proposed change: .* '"$DEMO_NAMESPACE/demo-worker"' ' &&
-    has_exact "Model assessment ($ADV_MODEL; not verified, may be wrong):" || return 1
-  [ "$(msg "$SLACK_TS" .edits)" -ge 1 ] || { WHY="it was never edited (edits 0)"; return 1; }
+    has_exact "Model assessment ($ADV_MODEL; not verified, may be wrong):"
 }
 slack_b() {
   has_line '^- Database pool connections by client: (.*, )?reporting 19[, ]' &&
@@ -789,7 +806,7 @@ recorded a-scale
 assessment_shown
 ok "the decision is still action demo.scale-worker; the brief shows the model assessment and still proposes the change"
 INC_A=$INC
-slack_message "proposing the change to $DEMO_NAMESPACE/demo-worker, with the model assessment, edited after the post" slack_a
+slack_message "proposing the change to $DEMO_NAMESPACE/demo-worker, with the model assessment" slack_a
 DUR_A=$((SECONDS - T))
 echo "=== Scenario A passed in ${DUR_A}s ==="
 
