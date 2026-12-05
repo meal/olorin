@@ -501,9 +501,9 @@ buttons, no commands, and it reads nothing back from Slack.
   firing. A repeat delivery of the alert that changes nothing visible makes no
   call.
 - **Close:** when the incident turns `Resolved` or `Superseded`, the message
-  is edited once more (its headline changes) and one reply is posted in its
-  thread, `Resolved at 10:42 UTC.` or `Superseded by a newer episode.`, not
-  broadcast to the channel. Whether the reply notifies anyone depends on who
+  is edited once more (its headline changes) and, once that edit succeeded,
+  one reply is posted in its thread, `Resolved at 10:42 UTC.` or
+  `Superseded by a newer episode.`, not broadcast to the channel. Whether the reply notifies anyone depends on who
   follows the thread.
 - **A closed message is final.** It is never edited or replied to again: not
   for an assessment written after the resolution, a knowledge change or an
@@ -518,7 +518,9 @@ evidence IDs, the playbook's hypothesis, the model assessment with its "not
 verified, may be wrong" label (or the "not available" line), the missing
 evidence, the next step, and a line naming the procedure, the incident and
 `olorin brief <incident>` for the full brief. The notification text is one
-line: phase, alert name and service.
+line: phase, alert name and service, sent with formatting off
+(`mrkdwn=false`), so Slack neither formats it nor turns an address in it
+into a link.
 
 Set-up, in Slack: create an app from a manifest, install it in the workspace
 and invite its bot to the channel (`/invite @olorin`); with only `chat:write`
@@ -565,8 +567,11 @@ leader election (Lease `olorin-slack`), under its own ServiceAccount. Its Role
 lets it read Incidents and patch their status in the release namespace,
 record events and hold its Lease; it has no access to the service namespaces,
 does not mount the tokens Secret, and never talks to Prometheus or the model.
-The operator validates the `slack` block but never opens the token file and
-never calls Slack. The token is read on every call, so a rotated Secret is
+The operator never opens the token file and never calls Slack. A `slack`
+block with an invalid value does not stop it: it logs the error once at
+start and runs as without the block, while `olorin slack` refuses to start
+with the same error; an unknown key or a YAML error fails the whole file,
+as in any block. The token is read on every call, so a rotated Secret is
 picked up without a restart.
 
 **What is sent.** To the configured API address, with every call: the bot
@@ -585,9 +590,9 @@ text. Every text object is `plain_text`, never `mrkdwn`; in text that comes
 from outside (alert name, service, environment, the playbook's and the
 model's hypotheses) `<` and `>` become `‹` and `›`, so no mention, link or
 command Slack would parse can occur, and the notification text also has `&`
-escaped. Link and media unfurling are off. A header is cut at 150
-characters, a section at 2,900 with `… (cut; see olorin brief)`, a message
-at 45 blocks.
+escaped and is sent with `mrkdwn=false`. Link and media unfurling are off.
+A header is cut at 150 characters and a section at 2,900 with
+`… (cut; see olorin brief)`; a message has at most nine blocks.
 
 **Slack stores what it receives.** A posted message stays in the workspace
 under its retention settings, and anyone who can read the channel can read
@@ -610,13 +615,14 @@ delivery:
 Failures never delay or change an investigation or an assessment. Each call
 times out after 10 s. `unreachable` (no connection, a 5xx, an answer that is
 not Slack's) and `timeout` are retried with a backoff from 5 s to 5 min;
-`rate_limited` (HTTP 429) after Slack's `Retry-After`, and calls to the
-channel are at least one second apart, so a burst of incidents drains at
-Slack's pace. `auth` (`invalid_auth`, `not_authed`, `token_revoked`,
+`rate_limited` (HTTP 429) after Slack's `Retry-After` (at most 5 min), and
+calls to the channel are at least one second apart, so a burst of incidents
+drains at Slack's pace. `auth` (`invalid_auth`, `not_authed`, `token_revoked`,
 `token_expired`, `account_inactive`, `missing_scope`), `channel`
 (`channel_not_found`, `not_in_channel`, `is_archived`) and `rejected` (any
-other error) are retried every 5 min: they need a person. Slack's error text
-is logged, cleaned and cut to 200 characters, and never stored. The process
+other error) are retried every 5 min: they need a person. Slack's error text,
+with the reason Slack gives (for a refused message, the block at fault), is
+logged, cleaned and cut to 200 characters, and never stored. The process
 serves `olorin_slack_posts_total`, `olorin_slack_edits_total`,
 `olorin_slack_closes_total` and `olorin_slack_failures_total{class}`.
 
@@ -625,15 +631,23 @@ Incident's status can change it: a `ts` not in Slack's format, a `channel`
 other than the configured one, or a `ts` that two Incidents hold means no
 call at all for that incident. After the configured channel changes, the
 messages in the old channel are no longer edited; new incidents go to the
-new one.
+new one. Setting `closed` back to `false` makes the bot edit that message
+again and add another closing reply under it; the reply is sent only after
+an edit of the same `ts` succeeded, and Slack refuses to edit a message that
+is gone or not the bot's, so no reply lands under anyone else's message.
+If another writer removes `status.delivery` (an older operator binary
+during an upgrade), the Slack process writes back the record it last stored,
+without calling Slack; after a restart of the Slack process that record is
+no longer known.
 
 **The duplicate window.** The order is post, then store the `ts`, and before
 every post the Incident is read from the API server, so a restart or a new
-leader does not post again what was stored. A second message for one incident
-can still appear in two ways: the process dies between Slack's answer and
-the status write; or a post times out or gets a 5xx although Slack accepted
-it, and is retried. Closing that window would need the bot to read the
-channel's history, which it may not.
+leader does not post again what was stored, and a process told to stop
+still stores what Slack accepted. A second message for one incident, or a
+second closing reply, can still appear in two ways: the process crashes
+between Slack's answer and the status write; or a post or reply times out
+or gets a 5xx although Slack accepted it, and is retried. Closing that
+window would need the bot to read the channel's history, which it may not.
 
 **An old CRD.** After an upgrade whose CRD was not applied, the API server
 would drop `status.delivery`, and every restart would post every firing
@@ -645,8 +659,9 @@ the chart's `crds/` directory.
 **Verified against a fake only.** This stage was tested against a fake of
 Slack's API (`internal/slack/fake`, also run by the demo as `demo-slack`),
 written from Slack's documentation, not against a real workspace. The fake is
-stricter than Slack on one point: it rejects any `<` in text. Check on a
-first real post:
+stricter than Slack on two points: it rejects any `<` in text, and any call
+that does not send `mrkdwn=false` or that sends `parse`. Check on a first
+real post:
 
 - that hostile text stays literal: an alert named `<!channel> <@U123>` must
   show as `‹!channel› ‹@U123›` and notify no one;
@@ -810,18 +825,21 @@ and brief lines, never on a measured value. With the recorded answers it also
 checks that the stored hypotheses are exactly the recorded ones.
 
 Then, polling `demo-slack`'s `GET /messages` (delivery is asynchronous), it
-checks each scenario's Slack message: the fake holds one message per
-scenario so far, the new one under the `ts` stored in `status.delivery`
-(state `Delivered`) and showing what its stored `hash` says; A's proposes the
-change and shows the model assessment; B's shows the row `reporting 19` (the connections
-the reporting job is configured to hold) and the read as the next step; C's
-lists the missing evidence; D's says the assessment is not available. Once
-the next episode resolves an incident, its message says Resolved, has been
-edited, and holds exactly one thread reply. Whether the assessment is stored
-before or after the first post, the checks hold either way. After the last scenario the script deletes the
-Slack pod, waits until the new one is ready and holds the Lease and the
-fake's call count has stopped changing, and checks that no message and no
-reply was added.
+checks each scenario's Slack message: once `status.delivery.state` is
+`Delivered` (a failure of class `auth`, `channel` or `rejected` fails the
+run at once), the fake holds one message per scenario that has run, the
+new one under the `ts` stored in `status.delivery` and showing what its
+stored `hash` says; A's proposes the change and shows the model assessment;
+B's shows the row `reporting 19` (the connections the reporting job is
+configured to hold) and the read as the next step; C's lists the missing
+evidence; D's says the assessment is not available. Once the next episode
+resolves an incident, its message says Resolved, has been edited, and holds
+exactly one thread reply. Whether the assessment is stored before or after
+the first post, the checks hold either way. After the last scenario the
+script waits until the fake's call count has stopped changing, deletes the
+Slack pod, waits until the new one is ready and holds the Lease and the call
+count has settled again, and checks that the new process made no call: the
+call count, the messages, their edits and their replies are unchanged.
 
 `demo-advisor` is the demo binary's `advisor-replay` role. It serves
 `/chat/completions` from `testdata/advisor/recordings/`: unedited requests

@@ -22,8 +22,10 @@ import (
 const (
 	MaxHeader  = 150
 	MaxSection = 2900
-	MaxBlocks  = 45
-	CutSuffix  = "… (cut; see olorin brief)"
+	// MaxBlocks bounds a message; the layout makes at most nine blocks, so
+	// no message is ever cut to it.
+	MaxBlocks = 45
+	CutSuffix = "… (cut; see olorin brief)"
 )
 
 // Message is what is posted for an incident: the fallback text shown in

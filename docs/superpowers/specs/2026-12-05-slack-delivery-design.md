@@ -83,7 +83,7 @@ roles come with the supervised action.
 
 ### The process
 
-`olorin slack --config FILE --knowledge DIR [--leader-elect] [--metrics-bind-address ADDR] [--health-probe-bind-address ADDR]`
+`olorin slack --config FILE --knowledge DIR [--leader-elect] [--metrics-addr ADDR] [--health-addr ADDR]`
 
 A controller-runtime manager with one controller, the delivery controller,
 which watches Incidents in the operator's namespace. It needs the knowledge
@@ -105,8 +105,11 @@ slack:
 - `channel` must match `^[CG][A-Z0-9]{8,}$`. `tokenFile` is required and must
   lie under `/etc/olorin/slack/`. `apiURL` is checked like the Advisor's URL
   (http or https, no credentials, no query).
-- The operator parses and validates the block (so a typo fails in one place)
-  but never opens the token file and makes no call to Slack.
+- The operator parses the block but never opens the token file and makes no
+  call to Slack. An invalid block (a value that fails the checks above) does
+  not stop the operator: it logs the error once at start and runs as without
+  the block, and `olorin slack` refuses to start with that error. An unknown
+  key or a YAML error fails the load of the whole file, as for any block.
 - `olorin slack` refuses to start without the block or without `--knowledge`.
 - The token is read from the file on every call, as the other tokens are, so
   a rotated Secret is picked up without a restart.
@@ -131,6 +134,9 @@ slack:
   newer episode.`, without `reply_broadcast`), and `status.delivery.closed`
   is set. The reply leaves a dated line in the thread; whether it notifies
   anyone depends on who follows the thread.
+- The reply is sent only after a `chat.update` of the same `ts` succeeded in
+  the same pass; the close always sends that update, even when the message
+  is unchanged.
 - **A closed message is never touched again.** A later image, a changed
   playbook, an assessment written after the resolution, or a superseded
   episode that later resolves change nothing in Slack; `olorin brief` shows
@@ -172,10 +178,11 @@ Safety and size:
   has `<` and `>` replaced by `‹` and `›` before it is placed in a block, so
   the sequences Slack would parse cannot occur at all. The fallback `text`
   (shown in notifications) is one line (phase, alert name, service) with the
-  same replacement and `&` escaped.
+  same replacement and `&` escaped, and is sent with `mrkdwn=false`, so
+  Slack neither formats nor links it.
 - `unfurl_links` and `unfurl_media` are false.
-- A section is cut at 2,900 characters with `… (cut; see olorin brief)`; the
-  message is cut to 45 blocks the same way. The renderer is tested with the
+- A section is cut at 2,900 characters with `… (cut; see olorin brief)`. The
+  layout makes at most nine blocks, well under the limit of 50. The renderer is tested with the
   largest stored investigation the CRD allows.
 
 ### `status.delivery`
@@ -206,24 +213,36 @@ Incident's status can change them:
   new one.
 - A `ts` claimed by two Incidents is edited for neither.
 - What remains: someone who can patch status can make the bot stop editing a
-  message, or edit one of its own messages in the configured channel with
-  another incident's brief. They cannot make it write anywhere else.
+  message, edit one of its own messages in the configured channel with
+  another incident's brief, or, by setting `closed` back to `false`, make it
+  edit a closed message again and add another closing reply under it. A
+  reply follows only an edit of the same `ts` that succeeded, and Slack
+  refuses to edit a message that is gone or not the bot's own, so no reply
+  lands under anyone else's message. They cannot make it write anywhere
+  else.
+- If another writer removes `status.delivery` (an operator binary older than
+  this stage doing a full status update during the upgrade), the process
+  writes back the record it last stored for that Incident, without calling
+  Slack. A new process has no such record and posts again if the incident
+  is still due a first message.
 
 ### Failures
 
 - **Slack unreachable, slow, or 5xx:** `Failed` with `unreachable` or
   `timeout`; retried with backoff from 5 s to 5 min. Each call has a 10 s
   timeout.
-- **429:** `rate_limited`; retried after `Retry-After`. Calls to one channel
-  are also spaced one second apart, so an alert storm drains at Slack's pace.
+- **429:** `rate_limited`; retried after `Retry-After`, at most 5 min. Calls
+  to one channel are also spaced one second apart, so an alert storm drains
+  at Slack's pace.
 - **`invalid_auth`, `token_revoked`, `account_inactive`, `missing_scope`:**
   `auth`. **`channel_not_found`, `not_in_channel`, `is_archived`:** `channel`.
   Retried every 5 min only: these need a person.
 - **`message_not_found`, `cant_update_message` on an edit** (someone deleted
   the message): `rejected`; no new message is posted for that incident.
 - **Any other `ok: false`:** `rejected`, retried every 5 min.
-- Slack's error text goes to the log, cleaned and cut; only the class is
-  stored. Metrics count posts, edits and failures by class.
+- Slack's error text, with the reasons in its `response_metadata.messages`,
+  goes to the log, cleaned and cut; only the class is stored. Metrics count
+  posts, edits and failures by class.
 
 ### Never posting twice
 
@@ -244,12 +263,17 @@ The order is: post, then store `ts`.
   checks that the field comes back. Until it does, nothing is posted and the
   existing old-CRD error is reported.
 - **The process dies between Slack's answer and the status write:** after the
-  restart the incident has no `ts` and is posted again.
+  restart the incident has no `ts` and is posted again. A process that is
+  told to stop still writes what Slack accepted (the write is not tied to
+  the cancelled reconcile, and has 5 s); only a crash loses it.
 - **A post times out (10 s) or gets a 5xx although Slack accepted it:** the
   process cannot tell this from a post that failed, records `timeout` or
   `unreachable`, and posts again on the retry.
 
-These are the two ways a duplicate can appear. Closing them would mean
+These are the two ways a duplicate can appear. The closing reply is a
+`chat.postMessage` too, and a second reply can appear by the same two
+mechanisms: the process dies after the reply and before `closed` is
+stored, or the reply times out or gets a 5xx although Slack accepted it. Closing them would mean
 reading the channel's history (a `channels:history` scope: the bot would read
 people's messages) or message metadata (unreliable, see above). They are
 accepted and documented.
@@ -262,8 +286,8 @@ accepted and documented.
   the operator's ConfigMap and knowledge ConfigMap mounted, and the Secret
   named by `slack.existingSecret` (key `token`) mounted at `/etc/olorin/slack`;
 - a ServiceAccount, and a Role in the operator's namespace: `get`, `list`,
-  `watch` on Incidents, `patch` on `incidents/status`, `create` on Events, and
-  what leader election needs on its own Lease.
+  `watch` on Incidents, `patch` on `incidents/status`, `create` and `patch` on
+  Events, and what leader election needs on its own Lease.
 
 The operator's Deployment does not mount the Slack Secret. The Slack process
 gets no access to target namespaces and does not mount the tokens Secret.
@@ -284,7 +308,8 @@ time with a message.
   shows the proposed change; after the assessment the same `ts` holds the
   model section; after the next episode fires, the previous message says
   Resolved and has one reply. A new check restarts the Slack pod and asserts
-  that the number of messages did not change.
+  that the new process made no call: the fake's call count, its messages,
+  their edits and their replies are unchanged.
 - A real workspace is opt-in: `SLACK_TOKEN_FILE` and `SLACK_CHANNEL` make the
   demo post there instead of to the fake; then only `status.delivery` is
   asserted.
@@ -337,10 +362,10 @@ incidents that were never investigated.
 
 ## Calls made by the author, not yet confirmed by the user
 
-1. A rare duplicate is accepted, in exchange for a bot that cannot read the
-   channel: after a crash between Slack's answer and the status write, or
-   after a post that timed out or got a 5xx although Slack accepted it, and
-   was retried.
+1. A rare duplicate message or closing reply is accepted, in exchange for a
+   bot that cannot read the channel: after a crash between Slack's answer
+   and the status write, or after a post or reply that timed out or got a
+   5xx although Slack accepted it, and was retried.
 2. Only investigated incidents are posted; Olorin does not replace the alert
    notification.
 3. One channel for everything in this stage.

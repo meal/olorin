@@ -1455,7 +1455,9 @@ func TestDeliverFailures(t *testing.T) {
 	})
 }
 
-// TestDeliverStorm is Review Focus 3.
+// TestDeliverStorm: forty incidents fire at once while Slack answers 429 to
+// every third call; each ends Delivered with its own ts, the fake holds forty
+// messages, and no two calls were less than a second apart.
 func TestDeliverStorm(t *testing.T) {
 	r := newRig(t)
 	rec := r.reconciler(r.c)
@@ -1528,7 +1530,9 @@ func TestDeliverStorm(t *testing.T) {
 	}
 }
 
-// TestDeliverHostileAlert is Review Focus 1, end to end.
+// TestDeliverHostileAlert: an alert name and a model sentence holding
+// mentions, a link and emphasis reach the channel as literal text, from the
+// Incident through the reconciler to the fake.
 func TestDeliverHostileAlert(t *testing.T) {
 	r := newRig(t)
 	rec := r.reconciler(r.c)
