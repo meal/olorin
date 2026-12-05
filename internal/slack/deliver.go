@@ -75,18 +75,20 @@ type Reconciler struct {
 	// not confirmed, so that a retry only writes. posted holds the UID of
 	// each Incident this process posted for. refused holds the UID of each
 	// Incident whose stored record was refused, so that it is logged once.
-	// gone holds the UID of each Incident whose message was deleted.
 	// retryAt holds when a failed Incident may be tried again. All lose
 	// their entry when the Incident is gone.
 	mu       sync.Mutex
 	kept     map[types.NamespacedName]keptDelivery
 	posted   map[types.NamespacedName]types.UID
 	refused  map[types.NamespacedName]types.UID
-	gone     map[types.NamespacedName]types.UID
 	retryAt  map[types.NamespacedName]retry
 	probed   bool      // the CRD stores status.delivery
 	probeAt  time.Time // no probe before this time
 	lastCall time.Time
+	// paused is when the channel may be called again after Slack answered
+	// rate_limited: the wait holds for every incident, not only the one
+	// that received it.
+	paused time.Time
 }
 
 type keptDelivery struct {
@@ -129,7 +131,6 @@ func (r *Reconciler) defaults() {
 	r.kept = map[types.NamespacedName]keptDelivery{}
 	r.posted = map[types.NamespacedName]types.UID{}
 	r.refused = map[types.NamespacedName]types.UID{}
-	r.gone = map[types.NamespacedName]types.UID{}
 	r.retryAt = map[types.NamespacedName]retry{}
 }
 
@@ -235,7 +236,7 @@ func (r *Reconciler) update(ctx context.Context, key types.NamespacedName, inc *
 		}
 		return ctrl.Result{}, nil
 	}
-	if stored.Closed || r.isGone(key, inc.UID) {
+	if stored.Closed {
 		return ctrl.Result{}, nil
 	}
 	m := r.message(inc)
@@ -274,11 +275,6 @@ func (r *Reconciler) update(ctx context.Context, key types.NamespacedName, inc *
 	if hash != stored.Hash {
 		err := r.call(ctx, func(ctx context.Context) error { return r.Slack.Update(ctx, stored.Channel, stored.TS, m) })
 		if err != nil {
-			if Gone(err) {
-				// The content is recorded as handled, so that a deleted
-				// message is not tried again until what it shows changes.
-				d.Hash = hash
-			}
 			return r.failed(ctx, key, inc, d, err)
 		}
 		r.Metrics.edited()
@@ -369,17 +365,18 @@ func (r *Reconciler) probe(ctx context.Context, inc *v1alpha1.Incident) error {
 	return nil
 }
 
-// call makes one Slack call, at least spacing after the last one began,
-// bounded by callTimeout.
+// call makes one Slack call, at least spacing after the last one began and
+// not before a rate_limited pause ends, bounded by callTimeout.
 func (r *Reconciler) call(ctx context.Context, fn func(context.Context) error) error {
 	r.mu.Lock()
-	last := r.lastCall
+	next := r.paused
+	if !r.lastCall.IsZero() && r.lastCall.Add(spacing).After(next) {
+		next = r.lastCall.Add(spacing)
+	}
 	r.mu.Unlock()
-	if !last.IsZero() {
-		if d := last.Add(spacing).Sub(r.Now()); d > 0 {
-			if err := r.Wait(ctx, d); err != nil {
-				return err
-			}
+	if d := next.Sub(r.Now()); d > 0 {
+		if err := r.Wait(ctx, d); err != nil {
+			return err
 		}
 	}
 	r.mu.Lock()
@@ -401,7 +398,9 @@ func (r *Reconciler) succeeded(key types.NamespacedName, uid types.UID, d *v1alp
 }
 
 // failed records a failed call in d, stores it and requeues the incident
-// after the wait of its class.
+// after the wait of its class. A rate_limited answer pauses the channel for
+// that wait. A message found gone is closed: it is never touched again, by
+// this process or the next, and no new one is posted.
 func (r *Reconciler) failed(ctx context.Context, key types.NamespacedName, inc *v1alpha1.Incident, d v1alpha1.Delivery, err error) (ctrl.Result, error) {
 	if ctx.Err() != nil {
 		// Shutting down: nothing is known about Slack.
@@ -417,15 +416,18 @@ func (r *Reconciler) failed(ctx context.Context, key types.NamespacedName, inc *
 	delay := retryDelay(e, d.Attempts)
 	gone := Gone(err)
 	if gone {
-		delay = 0
+		d.Closed, delay = true, 0
 	}
 	ctrl.LoggerFrom(ctx).Info("Slack call failed", "class", e.Class, "detail", e.Detail, "attempts", d.Attempts,
 		"messageGone", gone, "retryAfter", delay)
 	r.mu.Lock()
-	if gone {
-		r.gone[key] = inc.UID
-	} else {
+	if !gone {
 		r.retryAt[key] = retry{uid: inc.UID, at: r.Now().Add(delay)}
+	}
+	if e.Class == ClassRateLimited {
+		if until := r.Now().Add(delay); until.After(r.paused) {
+			r.paused = until
+		}
 	}
 	r.mu.Unlock()
 	if _, err := r.store(ctx, key, inc.UID, d); err != nil {
@@ -512,12 +514,6 @@ func (r *Reconciler) hasPosted(key types.NamespacedName, uid types.UID) bool {
 	return r.posted[key] == uid
 }
 
-func (r *Reconciler) isGone(key types.NamespacedName, uid types.UID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.gone[key] == uid
-}
-
 // retryIn returns how long the Incident uid must still wait after its last
 // failure, or 0.
 func (r *Reconciler) retryIn(key types.NamespacedName, uid types.UID) time.Duration {
@@ -549,6 +545,5 @@ func (r *Reconciler) forget(key types.NamespacedName) {
 	delete(r.kept, key)
 	delete(r.posted, key)
 	delete(r.refused, key)
-	delete(r.gone, key)
 	delete(r.retryAt, key)
 }

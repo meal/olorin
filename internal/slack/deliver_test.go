@@ -94,6 +94,15 @@ func (w *answer) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type deadlineSeen struct {
+	left time.Duration
+	ok   bool
+}
+
 // rig is one namespace of an API server, a fake Slack and a test clock.
 type rig struct {
 	t     *testing.T
@@ -108,8 +117,11 @@ type rig struct {
 
 	mu     sync.Mutex
 	calls  []call
-	onCall func()              // run as a call arrives, before the fake answers it
-	logs   map[string][]string // log lines by the incident reconciled
+	onCall func() // run as a call arrives, before the fake answers it
+	// deadlines holds, for each request the client sent, the real time
+	// left before its context's deadline.
+	deadlines []deadlineSeen
+	logs      map[string][]string // log lines by the incident reconciled
 }
 
 func newRig(t *testing.T) *rig {
@@ -148,7 +160,16 @@ func rigOn(t *testing.T, cfg *rest.Config, c client.Client) *rig {
 	}))
 	t.Cleanup(srv.Close)
 	tokens := tokenFile(t, testToken+"\n")
-	r.api = &Client{APIURL: srv.URL, TokenFile: tokens, HTTP: srv.Client()}
+	transport := srv.Client().Transport
+	r.api = &Client{APIURL: srv.URL, TokenFile: tokens, HTTP: &http.Client{
+		Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+			deadline, ok := req.Context().Deadline()
+			r.mu.Lock()
+			r.deadlines = append(r.deadlines, deadlineSeen{left: time.Until(deadline), ok: ok})
+			r.mu.Unlock()
+			return transport.RoundTrip(req)
+		}),
+	}}
 	r.cfg = &config.Config{Slack: &config.Slack{Channel: testChannel, TokenFile: tokens, APIURL: srv.URL}}
 	return r
 }
@@ -626,13 +647,13 @@ func TestDeliverStaleCacheAfterClose(t *testing.T) {
 	}
 }
 
-// statusPatches records status patches; the first one that is not a dry run
-// fails.
+// statusPatches records status patches and fails one when failNext is set.
 type statusPatches struct {
 	mu      sync.Mutex
 	patches [][]byte
 	dryRuns int
-	fail    bool
+	// failNext makes the next status write that is not a dry run fail.
+	failNext bool
 }
 
 func (s *statusPatches) wrap(c client.WithWatch) client.Client {
@@ -652,9 +673,10 @@ func (s *statusPatches) wrap(c client.WithWatch) client.Client {
 				return err
 			}
 			s.patches = append(s.patches, data)
-			first := len(s.patches) == 1
+			fail := s.failNext
+			s.failNext = false
 			s.mu.Unlock()
-			if first && s.fail {
+			if fail {
 				// Constructed: the API server refuses the first write.
 				return apierrors.NewServiceUnavailable("injected")
 			}
@@ -666,7 +688,7 @@ func (s *statusPatches) wrap(c client.WithWatch) client.Client {
 func TestDeliverWriteRetried(t *testing.T) {
 	r := newRig(t)
 	r.create(r.advised("inc-b"))
-	sp := &statusPatches{fail: true}
+	sp := &statusPatches{failNext: true}
 	rec := r.reconciler(sp.wrap(r.w))
 
 	if _, err := r.reconcile(rec, "inc-b"); err == nil {
@@ -1037,6 +1059,108 @@ func TestDeliverFailures(t *testing.T) {
 		r.wantDelivered("inc-b")
 	})
 
+	t.Run("channel", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		r.fake.FailNext(1, "channel_not_found")
+		r.create(r.advised("inc-b"))
+		res, err := r.reconcile(rec, "inc-b")
+		if err != nil || res.RequeueAfter != 5*time.Minute {
+			t.Fatalf("%+v, %v; want a requeue after 5m", res, err)
+		}
+		if d := r.get("inc-b").Status.Delivery; d.State != v1alpha1.DeliveryFailed || d.ErrorClass != ClassChannel || d.Attempts != 1 {
+			t.Errorf("delivery = %+v, want Failed/channel with 1 attempt", d)
+		}
+		r.clock.Advance(5 * time.Minute)
+		r.deliver(rec, "inc-b")
+		r.wantDelivered("inc-b")
+	})
+
+	t.Run("rate limited pauses the channel", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		names := []string{"inc-1", "inc-2", "inc-3"}
+		for _, name := range names {
+			r.create(r.advised(name))
+		}
+		r.fake.FailNext(1, "429:7")
+		res, err := r.reconcile(rec, "inc-1")
+		if err != nil || res.RequeueAfter != 7*time.Second {
+			t.Fatalf("%+v, %v; want a requeue after 7s", res, err)
+		}
+		limited := r.clock.Now()
+		for range 2 {
+			for _, name := range names {
+				if _, err := r.reconcile(rec, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, name := range names {
+			r.wantDelivered(name)
+		}
+		sent := r.sent()
+		if len(sent) != 4 {
+			t.Fatalf("calls = %+v, want the 429 and three posts", sent)
+		}
+		for _, c := range sent[1:] {
+			if c.at.Sub(limited) < 7*time.Second {
+				t.Errorf("a call was made %s after the 429, within its Retry-After of 7s", c.at.Sub(limited))
+			}
+		}
+	})
+
+	t.Run("each call has a 10s deadline", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		inc, adv := r.unadvised("inc-b")
+		r.create(inc)
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Advice = adv })
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", resolve)
+		r.deliver(rec, "inc-b")
+		r.wantCalls(4) // post, edit, closing edit, reply
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.deadlines) != 4 {
+			t.Fatalf("requests seen = %d, want 4", len(r.deadlines))
+		}
+		for i, d := range r.deadlines {
+			if !d.ok || d.left > 10*time.Second || d.left < 9*time.Second {
+				t.Errorf("request %d: deadline %v, %s left; want 10s", i+1, d.ok, d.left)
+			}
+		}
+	})
+
+	t.Run("a close whose write fails is not repeated", func(t *testing.T) {
+		r := newRig(t)
+		sp := &statusPatches{}
+		rec := r.reconciler(sp.wrap(r.w))
+		r.create(r.advised("inc-b"))
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", resolve)
+		sp.mu.Lock()
+		sp.failNext = true // constructed: the API server refuses the close's write
+		sp.mu.Unlock()
+		if _, err := r.reconcile(rec, "inc-b"); err == nil {
+			t.Fatal("reconcile succeeded although the status write failed")
+		}
+		r.wantCalls(3)
+		if d := r.get("inc-b").Status.Delivery; d.Closed {
+			t.Fatalf("test setup: the close was stored: %+v", d)
+		}
+		r.deliver(rec, "inc-b")
+		r.deliver(rec, "inc-b")
+		r.wantCalls(3)
+		if d := r.wantDelivered("inc-b"); !d.Closed {
+			t.Error("delivery not closed after the retry")
+		}
+		if m := r.messageFor("inc-b"); m.Edits != 1 || len(m.Replies) != 1 {
+			t.Errorf("edits = %d, replies = %q; want 1 and 1", m.Edits, m.Replies)
+		}
+	})
+
 	t.Run("message deleted", func(t *testing.T) {
 		r := newRig(t)
 		rec := r.reconciler(r.c)
@@ -1049,8 +1173,8 @@ func TestDeliverFailures(t *testing.T) {
 		r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Advice = adv })
 		r.deliver(rec, "inc-b")
 		d := r.get("inc-b").Status.Delivery
-		if d.State != v1alpha1.DeliveryFailed || d.ErrorClass != ClassRejected || d.TS != ts {
-			t.Errorf("delivery = %+v, want Failed/rejected keeping ts %s", d, ts)
+		if d.State != v1alpha1.DeliveryFailed || d.ErrorClass != ClassRejected || d.TS != ts || !d.Closed {
+			t.Errorf("delivery = %+v, want Failed/rejected and closed, keeping ts %s", d, ts)
 		}
 		r.wantCalls(2)
 		r.clock.Advance(10 * time.Minute)
@@ -1058,6 +1182,15 @@ func TestDeliverFailures(t *testing.T) {
 			r.deliver(rec, "inc-b")
 			r.deliver(r.reconciler(r.c), "inc-b")
 		}
+		// A new process, and the incident resolves: no closing reply into
+		// the thread of the deleted message.
+		r.change("inc-b", resolve)
+		next := r.reconciler(r.c)
+		for range 2 {
+			r.deliver(next, "inc-b")
+		}
+		r.clock.Advance(10 * time.Minute)
+		r.deliver(next, "inc-b")
 		r.wantCalls(2)
 		if n := len(r.fake.Messages()); n != 1 {
 			t.Errorf("messages = %d, want 1: the deleted message was posted again", n)
