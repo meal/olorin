@@ -259,6 +259,9 @@ func loadConfig(t *testing.T, objs []*unstructured.Unstructured) (*config.Config
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(path)
+	if err == nil {
+		err = cfg.SlackErr
+	}
 	if err != nil {
 		t.Fatalf("rendered values do not load as an operator configuration: %v\n%s", err, text)
 	}

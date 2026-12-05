@@ -330,12 +330,47 @@ func TestSlackBlockRejects(t *testing.T) {
 		{"user info", "slack:\n" + ch + tok + "  apiURL: https://u:p@x\n", "slack.apiURL"},
 		{"query", "slack:\n" + ch + tok + "  apiURL: https://x/api?a=b\n", "slack.apiURL"},
 	}
+	// An invalid slack block does not fail the load: the operator runs as
+	// without one, and the error is kept for the Slack process to refuse.
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(withBlock(t, "\n"+tc.block))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("Load error = %v, want one naming %s", err, tc.want)
+			path := withBlock(t, "\n"+tc.block)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load error = %v, want the load to succeed", err)
+			}
+			if cfg.Slack != nil {
+				t.Errorf("Slack = %+v, want nil", cfg.Slack)
+			}
+			if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), tc.want) || !strings.HasPrefix(cfg.SlackErr.Error(), path+": ") {
+				t.Errorf("SlackErr = %v, want one naming %s and the file", cfg.SlackErr, tc.want)
+			}
+			if len(cfg.Sources) == 0 {
+				t.Error("the rest of the configuration was not loaded")
 			}
 		})
+	}
+}
+
+// TestSlackBlockFileErrors: an unknown key, also inside the slack block, and
+// a YAML error fail the load of the whole file, as before.
+func TestSlackBlockFileErrors(t *testing.T) {
+	for name, block := range map[string]string{
+		"unknown key in the block": "slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n",
+		"block not a mapping":      "slack: C0123456789\n",
+		"YAML syntax":              "slack:\n  channel: [C0123456789\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(withBlock(t, "\n"+block)); err == nil {
+				t.Error("Load succeeded")
+			}
+		})
+	}
+}
+
+func TestSlackBlockValidHasNoError(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n"))
+	if err != nil || cfg.SlackErr != nil || cfg.Slack == nil {
+		t.Errorf("Load = %+v, %v; want the block and no SlackErr", cfg, err)
 	}
 }

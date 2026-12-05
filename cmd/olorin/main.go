@@ -221,6 +221,11 @@ func runController(configPath, knowledgeDir string, opts operator.Options) error
 		return errors.New("advisor requires --knowledge")
 	}
 	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
+	if cfg.SlackErr != nil {
+		// The operator never uses the block: a mistake in it must not stop
+		// the operator, only the Slack process.
+		ctrl.Log.WithName("config").Error(cfg.SlackErr, "the slack block is invalid; olorin slack will refuse to start until it is fixed")
+	}
 	if knowledgeDir != "" {
 		if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {
 			return err
@@ -285,6 +290,9 @@ func runSlack(configPath, knowledgeDir string, opts slack.Options) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
+	}
+	if cfg.SlackErr != nil {
+		return cfg.SlackErr
 	}
 	if cfg.Slack == nil {
 		return slack.ErrNoSlackConfig

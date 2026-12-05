@@ -32,8 +32,12 @@ type Config struct {
 	Prometheus *Prometheus
 	// Advisor is nil when the file has no advisor block.
 	Advisor *Advisor
-	// Slack is nil when the file has no slack block.
+	// Slack is nil when the file has no slack block, or an invalid one.
 	Slack *Slack
+	// SlackErr is why the file's slack block is invalid, or nil. It does not
+	// fail the load: the operator runs as without the block, and only the
+	// Slack process refuses to start with it.
+	SlackErr error
 }
 
 // Slack is where incident messages are delivered. The operator never opens
@@ -152,6 +156,9 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if cfg.SlackErr != nil {
+		cfg.SlackErr = fmt.Errorf("%s: %w", path, cfg.SlackErr)
+	}
 	return cfg, nil
 }
 
@@ -222,11 +229,7 @@ func (f *file) validate() (*Config, error) {
 		cfg.Advisor = a
 	}
 	if f.Slack != nil {
-		sl, err := f.Slack.validate()
-		if err != nil {
-			return nil, err
-		}
-		cfg.Slack = sl
+		cfg.Slack, cfg.SlackErr = f.Slack.validate()
 	}
 	return cfg, nil
 }

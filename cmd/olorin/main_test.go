@@ -70,6 +70,13 @@ func TestRun(t *testing.T) {
 	if err := os.WriteFile(slackCfg, append(base, slackBlock...), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A slack block whose channel is a name: the operator runs without it,
+	// the Slack process refuses to start.
+	badSlackCfg := filepath.Join(t.TempDir(), "bad-slack.yaml")
+	badSlackBlock := "slack:\n  channel: '#incidents'\n  tokenFile: /etc/olorin/slack/token\n"
+	if err := os.WriteFile(badSlackCfg, append(base, badSlackBlock...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat("/etc/olorin/slack/token"); err == nil {
 		t.Fatal("test setup: /etc/olorin/slack/token exists on this machine")
 	}
@@ -98,6 +105,8 @@ func TestRun(t *testing.T) {
 		// The controller loads the slack block and goes on to contact the
 		// cluster: the token file it names was never opened.
 		{"controller with a slack block", []string{"controller", "--config", slackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"controller with an invalid slack block", []string{"controller", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"slack with an invalid slack block names the field", []string{"slack", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "slack.channel"},
 		{"slack unknown flag", []string{"slack", "--webhook-addr", ":8080"}, 2, "flag provided but not defined"},
 		{"slack stray argument", []string{"slack", "extra"}, 2, `unexpected argument "extra"`},
 		{"slack missing config flag", []string{"slack", "--knowledge", knowledgeDir}, 1, "--config is required"},
