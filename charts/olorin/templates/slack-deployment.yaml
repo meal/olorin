@@ -5,6 +5,9 @@
 {{- if not .Values.config.slack -}}
 {{- fail "slack.enabled requires config.slack: set config.slack.channel and config.slack.tokenFile" -}}
 {{- end -}}
+{{- if ne (toString .Values.config.slack.tokenFile) "/etc/olorin/slack/token" -}}
+{{- fail "slack.enabled requires config.slack.tokenFile to be /etc/olorin/slack/token, the only file the chart mounts from slack.existingSecret" -}}
+{{- end -}}
 {{- $secret := required "slack.existingSecret is required when slack.enabled is true: name the Secret that holds the Slack bot token under the key token" .Values.slack.existingSecret -}}
 apiVersion: apps/v1
 kind: Deployment

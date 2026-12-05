@@ -1323,6 +1323,9 @@ func TestSlackMisconfigurationFailsRender(t *testing.T) {
 		{"no config.slack", append([]string{"-f", noSlackBlock}, knowledgeArgs(testKnowledge)...), "config.slack"},
 		{"no slack.existingSecret", append([]string{"-f", slackValues(t), "--set", "slack.existingSecret="}, knowledgeArgs(testKnowledge)...), "slack.existingSecret"},
 		{"no knowledge", []string{"-f", slackValues(t)}, "knowledge.queries"},
+		// The chart mounts the token at /etc/olorin/slack/token only; any
+		// other file there would not exist in the pod.
+		{"another token file", append([]string{"-f", slackValues(t), "--set", "config.slack.tokenFile=/etc/olorin/slack/other"}, knowledgeArgs(testKnowledge)...), "config.slack.tokenFile"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
