@@ -1,0 +1,99 @@
+{
+  "scenario": "a-scale",
+  "step": "hypotheses",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer understand a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nGive one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.\nUse only what the evidence shows. Do not build a hypothesis on a record that was not measured.\nWrite in words only. The text of a hypothesis must not contain any digit or number, not even one copied from the evidence: a hypothesis with a digit in it is discarded. Say \"most\", \"few\", \"all\" or \"none\" instead, and point to the evidence by listing its IDs in the evidence list, not in the text.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: action demo.scale-worker\nEvidence:\nE1 Oldest message age: 240 s\nE2 Oldest message age at the start of the window: 20 s\nE3 Average enqueue rate: 14 msg/s\nE4 Average dequeue rate: 10 msg/s\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: 1 ratio\nE7 Database connection wait p95: 12 ms\nE8 Free database connections: 18 connections\nPlaybook hypothesis: Producers add messages faster than the workers consume them and the database has headroom.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "hypotheses",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "hypotheses": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "E1",
+                        "E2",
+                        "E3",
+                        "E4",
+                        "E5",
+                        "E6",
+                        "E7",
+                        "E8"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "text",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "hypotheses"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "medium"
+  },
+  "response": {
+    "id": "chatcmpl-398",
+    "object": "chat.completion",
+    "created": 1796409462,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\n  \"hypotheses\": [\n    {\n      \"evidence\": [\"E1\", \"E2\", \"E3\", \"E4\", \"E6\"],\n      \"text\": \"Producers are enqueuing messages at a rate that exceeds the workers' dequeue capacity, and every worker is running at full utilization, so the oldest message age has climbed steadily from a normal baseline to a high value.\"\n    },\n    {\n      \"evidence\": [\"E3\", \"E4\", \"E5\", \"E6\"],\n      \"text\": \"The worker pool is undersized for the current message volume, with only a small number of replicas all saturated, leaving no spare capacity to absorb the excess enqueue rate.\"\n    }\n  ]\n}",
+          "reasoning": "Let me analyze the evidence to form hypotheses about the OldestMessageAgeHigh alert on demo-worker (staging).\n\nEvidence:\n- E1: Oldest message age is 240s (high, triggering the alert)\n- E2: Oldest message age at start of window was 20s (was normal, now degraded)\n- E3: Average enqueue rate: 14 msg/s\n- E4: Average dequeue rate: 10 msg/s\n- E5: Ready worker replicas: 2 replicas\n- E6: Share of workers busy: 1 ratio (all workers are busy)\n- E7: Database connection wait p95: 12 ms (low, healthy)\n- E8: Free database connections: 18 connections (plenty available)\n\nThe playbook hypothesis says: Producers add messages faster than the workers consume them and the database has headroom.\n\nLet me evaluate:\n- E3 (14 msg/s enqueue) \u003e E4 (10 msg/s dequeue): Yes, producers are adding faster than workers consume. This is a clear throughput mismatch.\n- E6: All workers are busy (ratio of 1). This means the workers are at capacity.\n- E5: Only 2 replicas are ready. This is a small pool.\n- E7 and E8: Database is healthy, not a bottleneck.\n\nSo the primary hypothesis is clear: the enqueue rate exceeds the dequeue rate, and all workers are saturated. The database is not the issue.\n\nCould there be a secondary hypothesis? Let me think:\n- Could workers be slow due to something else? E7 and E8 rule out database issues. E6 shows all workers are busy, which is consistent with them being at capacity rather than stuck.\n- Could there be a recent spike in traffic? E2 shows it was 20s at the start, now 240s. This suggests a gradual buildup, consistent with a sustained rate mismatch rather than a sudden spike.\n\nI think the evidence strongly supports one main hypothesis: the producers are enqueuing messages at a rate that exceeds the workers' consumption capacity, and all workers are saturated. The database is not a factor.\n\nCould I add a second hypothesis? Maybe that the worker pool is undersized (only 2 replicas) for the current load. But that's really the same root cause expressed differently - the capacity is insufficient for the demand. I'll frame it as the worker pool being undersized for the current enqueue rate.\n\nActually, let me be careful. The evidence shows:\n1. Rate mismatch (E3 \u003e E4) - producers outpace consumers\n2. All workers busy (E6) - no idle capacity\n3. Small pool (E5) - only 2 replicas\n4. DB is fine (E7, E8) - not a DB issue\n\nI'll give two hypotheses:\n1. The enqueue rate exceeds the dequeue rate and all workers are saturated, causing the backlog to grow (supported by E1, E2, E3, E4, E6).\n2. The worker pool is undersized for the current load, with only a small number of replicas all running at full capacity (supported by E5, E6, E3, E4).\n\nWait, these are really the same thing. Let me think if there's a genuinely different hypothesis.\n\nActually, I think one hypothesis is sufficient and well-supported. The evidence clearly points to a throughput mismatch with saturated workers and a healthy database. I'll give one or two.\n\nLet me write them without any digits:\n\nHypothesis 1: The producers are enqueuing messages at a rate that exceeds the workers' dequeue capacity, and all workers are running at full utilization, causing the oldest message age to climb steadily from a normal baseline. (E1, E2, E3, E4, E6)\n\nHypothesis 2: The worker pool is undersized for the current message volume, with only a small number of replicas all saturated, leaving no headroom to absorb the excess enqueue rate. (E3, E4, E5, E6)\n\nThese are slightly different framings - one is about the rate mismatch, the other about the pool size. Both are supported. I'll include both.\n\nLet me make sure no digits appear in the hypothesis text. Let me check:\n- \"all workers\" - fine\n- \"a small number\" - fine\n- No digits anywhere. Good."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 368,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens": 1114,
+      "total_tokens": 1482
+    }
+  }
+}

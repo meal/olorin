@@ -1,6 +1,7 @@
 package investigate
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -12,5 +13,7 @@ import (
 func TestMain(m *testing.M) {
 	// Managers started by the tests would otherwise warn that no logger is set.
 	ctrl.SetLogger(logr.Discard())
+	// The advisor replay logs every request it answers.
+	slog.SetDefault(slog.New(slog.DiscardHandler))
 	testenv.Main(m)
 }

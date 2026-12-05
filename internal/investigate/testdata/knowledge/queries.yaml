@@ -56,3 +56,18 @@ queries:
     description: Database pool connections by client
     source: prometheus
     expr: sum by (client) (demo_pool_connections_in_use{namespace="{{namespace}}"})
+    shape: table
+    by: client
+  - id: database.pool_connections_in_use
+    unit: connections
+    aggregate: last
+    description: Database connections in use
+    source: prometheus
+    expr: sum(demo_pool_connections_in_use{namespace="{{namespace}}"})
+  # A scalar: worker label values are pod names that differ on every run.
+  - id: worker.busy_workers
+    unit: workers
+    aggregate: last
+    description: Workers busy
+    source: prometheus
+    expr: sum(demo_worker_busy{namespace="{{namespace}}",service="{{service}}"})

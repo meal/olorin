@@ -42,8 +42,45 @@ type Query struct {
 	Source      string `yaml:"source"`
 	Expr        string `yaml:"expr"` // PromQL template with {{namespace}}, {{service}}, {{deployment}}
 	Read        string `yaml:"read"` // Deployment field for kubernetes queries
+	// Shape is "" or "scalar" (one value) or "table" (one row per series,
+	// labelled by the By label; Prometheus only).
+	Shape string `yaml:"shape"`
+	By    string `yaml:"by"`
 	// MaxAge comes from the `maxAge` key; DefaultMaxAge when absent.
 	MaxAge time.Duration `yaml:"-"`
+}
+
+// IsTable reports whether the query yields rows rather than one value.
+func (q Query) IsTable() bool { return q.Shape == ShapeTable }
+
+// Query shapes.
+const (
+	ShapeScalar = "scalar"
+	ShapeTable  = "table"
+)
+
+var labelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// checkShape applies the rules for shape and by.
+func (q Query) checkShape() error {
+	switch q.Shape {
+	case "", ShapeScalar:
+		if q.By != "" {
+			return fmt.Errorf("query %q: by needs shape: table", q.ID)
+		}
+	case ShapeTable:
+		switch {
+		case q.By == "":
+			return fmt.Errorf("query %q: shape table needs by", q.ID)
+		case !labelName.MatchString(q.By):
+			return fmt.Errorf("query %q: by %q is not a Prometheus label name", q.ID, q.By)
+		case q.Source != "" && q.Source != SourcePrometheus:
+			return fmt.Errorf("query %q: shape table is only supported for source prometheus", q.ID)
+		}
+	default:
+		return fmt.Errorf("query %q: unknown shape %q, want scalar or table", q.ID, q.Shape)
+	}
+	return nil
 }
 
 // Catalog is the set of queries an installation allows.
@@ -84,6 +121,9 @@ func LoadCatalog(path string) (*Catalog, error) {
 			return nil, fmt.Errorf("%s: query %q has no unit", path, q.ID)
 		case !aggregates[q.Aggregate]:
 			return nil, fmt.Errorf("%s: query %q has unknown aggregate %q", path, q.ID, q.Aggregate)
+		}
+		if err := q.checkShape(); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		if _, dup := c.byID[q.ID]; dup {
 			return nil, fmt.Errorf("%s: duplicate query %q", path, q.ID)

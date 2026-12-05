@@ -652,6 +652,17 @@ func TestNoProcedure(t *testing.T) {
 	if inv.Evidence != nil || inv.Decision != nil || inv.Playbook != nil || inv.Timeline != nil || inv.TimelineState != "" {
 		t.Errorf("investigation = %+v, want no evidence, decision, playbook or timeline", inv)
 	}
+	// The target is known, so the window and catalogue a later read would use are stored.
+	if want := Window(clockStart.Add(-10*time.Minute), clockStart); inv.Window == nil ||
+		!inv.Window.Start.Time.Equal(want.Start) || !inv.Window.End.Time.Equal(want.End) {
+		t.Errorf("window = %+v, want %v–%v", inv.Window, want.Start, want.End)
+	}
+	if inv.CatalogRevision != h.know.Catalog.Revision() {
+		t.Errorf("catalogRevision = %q, want %q", inv.CatalogRevision, h.know.Catalog.Revision())
+	}
+	if inv.Target == nil || inv.Target.Namespace != "staging-demo" || inv.Target.Deployment != "demo-worker" {
+		t.Errorf("target = %+v, want staging-demo/demo-worker", inv.Target)
+	}
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)
 	}
@@ -743,8 +754,9 @@ func TestNoTarget(t *testing.T) {
 	if inv.Outcome != v1alpha1.OutcomeNoTarget {
 		t.Errorf("outcome = %s, want NoTarget", inv.Outcome)
 	}
-	if inv.Evidence != nil || inv.Target != nil || inv.Decision != nil || inv.TimelineState != "" {
-		t.Errorf("investigation = %+v, want no evidence, target or timeline state", inv)
+	if inv.Evidence != nil || inv.Target != nil || inv.Decision != nil || inv.TimelineState != "" ||
+		inv.Window != nil || inv.CatalogRevision != "" {
+		t.Errorf("investigation = %+v, want no evidence, target, timeline state, window or catalogue revision", inv)
 	}
 	if p, k := h.prom.callCount(), h.kube.callCount(); p != 0 || k != 0 {
 		t.Errorf("calls: prometheus %d, kubernetes %d; want none", p, k)

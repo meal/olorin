@@ -1,0 +1,100 @@
+{
+  "scenario": "b-pool",
+  "step": "hypotheses",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer understand a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nGive one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.\nUse only what the evidence shows. Do not build a hypothesis on a record that was not measured.\nWrite in words only. The text of a hypothesis must not contain any digit or number, not even one copied from the evidence: a hypothesis with a digit in it is discarded. Say \"most\", \"few\", \"all\" or \"none\" instead, and point to the evidence by listing its IDs in the evidence list, not in the text.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query database.pool_connections_by_client\nEvidence:\nE1 Oldest message age: 240 s\nE2 Oldest message age at the start of the window: 20 s\nE3 Average enqueue rate: 14 msg/s\nE4 Average dequeue rate: 5 msg/s\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: 1 ratio\nE7 Database connection wait p95: 850 ms\nE8 Free database connections: 0 connections\nE9 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections\nPlaybook hypothesis: Workers are waiting for database connections; adding workers would add contention.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "hypotheses",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "hypotheses": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "E1",
+                        "E2",
+                        "E3",
+                        "E4",
+                        "E5",
+                        "E6",
+                        "E7",
+                        "E8",
+                        "E9"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "text",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "hypotheses"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "medium"
+  },
+  "response": {
+    "id": "chatcmpl-271",
+    "object": "chat.completion",
+    "created": 1796409510,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\n  \"hypotheses\": [\n    {\n      \"evidence\": [\"E3\", \"E4\", \"E7\", \"E8\", \"E9\"],\n      \"text\": \"The reporting client holds the vast majority of database pool connections, starving the worker of connections and forcing it to wait, which reduces dequeue throughput below the enqueue rate and causes the queue to grow.\"\n    },\n    {\n      \"evidence\": [\"E3\", \"E4\", \"E5\", \"E6\"],\n      \"text\": \"The small number of ready worker replicas are all saturated, and even without database contention they may be insufficient to match the incoming message rate.\"\n    }\n  ]\n}",
+          "reasoning": "Let me analyze the evidence to form hypotheses about why OldestMessageAgeHigh is occurring on demo-worker (staging).\n\nEvidence summary:\n- E1: Oldest message age is 240s (high, triggering the alert)\n- E2: Oldest message age at start of window was 20s (so it grew significantly)\n- E3: Average enqueue rate: 14 msg/s\n- E4: Average dequeue rate: 5 msg/s\n- E5: Ready worker replicas: 2 replicas\n- E6: Share of workers busy: 1 ratio (all workers are busy)\n- E7: Database connection wait p95: 850 ms\n- E8: Free database connections: 0 connections\n- E9: Database pool connections by client: reporting = 19 connections; worker = 1 connections\n\nThe playbook hypothesis says: Workers are waiting for database connections; adding workers would add contention.\n\nLet me think about what the evidence shows:\n\n1. The dequeue rate (5 msg/s) is much lower than the enqueue rate (14 msg/s), so messages are accumulating. This explains the growing oldest message age.\n\n2. All workers are busy (E6 = 1 ratio), and there are only 2 replicas (E5). So the workers are saturated.\n\n3. The database pool is exhausted: 0 free connections (E8), and the p95 wait is 850 ms (E7). The reporting client holds 19 connections while the worker holds only 1 connection (E9).\n\nSo the most likely cause: The reporting client is hogging the database connection pool (19 out of 20 connections), leaving the worker with only 1 connection. This causes workers to wait for database connections (850ms p95 wait), which slows down processing, causing dequeue rate to drop below enqueue rate, and messages to accumulate.\n\nLet me formulate hypotheses:\n\nHypothesis 1 (most likely): The reporting client is consuming the vast majority of database pool connections, starving the worker of connections and causing it to wait, which reduces dequeue throughput below enqueue rate. Evidence: E7, E8, E9, E4, E3.\n\nHypothesis 2: The worker replicas are insufficient for the incoming message volume, and all workers are saturated, causing the queue to grow. Evidence: E3, E4, E5, E6.\n\nWait, but hypothesis 2 is somewhat subsumed by hypothesis 1. The workers ARE saturated, but the reason they're saturated is the database contention. However, even without the database issue, 2 workers might not handle 14 msg/s. But the evidence shows the database is the bottleneck (0 free connections, 850ms wait). Let me think about whether hypothesis 2 is independent.\n\nActually, hypothesis 2 could be valid as a contributing factor: even if the database were fine, 2 workers might not keep up with 14 msg/s. But the evidence strongly points to the database as the primary bottleneck. Let me keep it as a secondary hypothesis.\n\nHypothesis 3: Could there be a third hypothesis? The evidence doesn't really support a third distinct cause. The data clearly points to database connection starvation as the primary issue, with worker saturation as a consequence. I don't think I can build a third hypothesis from the evidence without speculating.\n\nLet me stick with two hypotheses.\n\nNow, formatting: no digits in the hypothesis text. Let me check:\n- \"19\" → \"most\" or \"the vast majority\"\n- \"1\" → \"a single\"\n- \"2\" → \"a small number\" or \"few\"\n- \"14\" → \"high\"\n- \"5\" → \"low\"\n- \"850\" → \"high\"\n- \"0\" → \"none\"\n- \"240\" → \"high\"\n- \"20\" → \"low\"\n\nLet me write the hypotheses:\n\nHypothesis 1: The reporting client holds the vast majority of database pool connections, starving the worker of connections and forcing it to wait, which reduces dequeue throughput below the enqueue rate and causes the queue to grow. (Evidence: E3, E4, E7, E8, E9)\n\nHypothesis 2: The small number of ready worker replicas are all saturated, and even without database contention they may be insufficient to match the incoming message rate. (Evidence: E3, E4, E5, E6)\n\nLet me check for digits: none present. Good.\n\nNow let me format as JSON. The schema isn't explicitly given but I'll use a reasonable structure with hypotheses array containing text and evidence IDs."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 388,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens": 1162,
+      "total_tokens": 1550
+    }
+  }
+}

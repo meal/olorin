@@ -1,0 +1,33 @@
+# Synthetic stored Incident with no matching procedure; the model chose the
+# reads. catalogRevision is filled in by the test from the test knowledge.
+apiVersion: olorin.dev/v1alpha1
+kind: Incident
+metadata: {namespace: olorin, name: inc-np}
+spec:
+  source: grafana-staging
+  cluster: demo
+  environment: staging
+  alertName: DiskFull
+  service: demo-worker
+  fingerprint: beef
+  startsAt: "2026-01-15T10:05:00Z"
+  state: firing
+status:
+  investigation:
+    outcome: NoProcedure
+    startedAt: "2026-01-15T10:06:00Z"
+    completedAt: "2026-01-15T10:06:01Z"
+    window: {start: "2026-01-15T09:51:00Z", end: "2026-01-15T10:06:00Z"}
+    target: {namespace: staging-demo, deployment: demo-worker}
+    advice:
+      state: Complete
+      model: qwen-27b
+      promptRevision: "sha256:0000000000000000"
+      startedAt: "2026-01-15T10:06:02Z"
+      completedAt: "2026-01-15T10:06:15Z"
+      reads:
+        - {id: E1, queryID: worker.ready_replicas, source: kubernetes, state: available, value: "2", unit: replicas, observedAt: "2026-01-15T10:05:55Z", requestedBy: model}
+        - {id: E2, queryID: worker.busy_ratio, source: prometheus, state: available, value: "0.97", unit: ratio, observedAt: "2026-01-15T10:05:55Z", requestedBy: model}
+      hypotheses:
+        - text: The workers are saturated, which fits a backlog but not a full disk.
+          evidence: [E1, E2]

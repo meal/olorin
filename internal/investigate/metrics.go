@@ -8,7 +8,8 @@ import (
 	"github.com/meal/olorin/api/v1alpha1"
 )
 
-// Metrics counts investigations once their result is written.
+// Metrics counts investigations and assessments once their result is
+// written, and model calls as they happen.
 type Metrics struct {
 	investigations       *prometheus.CounterVec
 	duration             prometheus.Histogram
@@ -16,6 +17,11 @@ type Metrics struct {
 	eventListFailures    prometheus.Counter
 	eventListTruncations prometheus.Counter
 	notApplied           *prometheus.CounterVec
+
+	assessments       *prometheus.CounterVec
+	modelCallDuration *prometheus.HistogramVec
+	tokens            *prometheus.CounterVec
+	hypothesesDropped prometheus.Counter
 }
 
 // Reasons a matching playbook is not applied.
@@ -47,7 +53,23 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			"Incidents whose matching playbook was not applied, by reason: target_mismatch (its action target is not the configured target of the service) or ambiguous (several playbooks match)."),
 			[]string{"reason"}),
 	}
-	reg.MustRegister(m.investigations, m.duration, m.evidence, m.eventListFailures, m.eventListTruncations, m.notApplied)
+	advice := func(name, help string) prometheus.CounterOpts {
+		return prometheus.CounterOpts{Namespace: "olorin", Subsystem: "advice", Name: name, Help: help}
+	}
+	m.assessments = prometheus.NewCounterVec(advice("assessments_total",
+		"Assessments written, by state: Complete, Rejected, NoEvidence or Failed."), []string{"state"})
+	m.modelCallDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "olorin", Subsystem: "advice", Name: "model_call_duration_seconds",
+		Help:    "Duration of one call to the model, by step: reads or hypotheses.",
+		Buckets: []float64{0.5, 1, 2.5, 5, 10, 20, 30, 60, 90, 120, 300},
+	}, []string{"step"})
+	m.tokens = prometheus.NewCounterVec(advice("tokens_total",
+		"Tokens the model server reported, by step (reads or hypotheses) and kind (prompt or completion)."),
+		[]string{"step", "kind"})
+	m.hypothesesDropped = prometheus.NewCounter(advice("hypotheses_dropped_total",
+		"Hypotheses in written assessments that failed the checks and were dropped."))
+	reg.MustRegister(m.investigations, m.duration, m.evidence, m.eventListFailures, m.eventListTruncations, m.notApplied,
+		m.assessments, m.modelCallDuration, m.tokens, m.hypothesesDropped)
 	return m
 }
 
@@ -74,4 +96,21 @@ func (m *Metrics) written(inv *v1alpha1.Investigation, n notes, took time.Durati
 		m.eventListTruncations.Inc()
 	}
 	m.investigations.WithLabelValues(string(inv.Outcome)).Inc()
+}
+
+// adviceWritten records one assessment whose result was stored.
+func (m *Metrics) adviceWritten(a *v1alpha1.Advice) {
+	m.hypothesesDropped.Add(float64(a.Dropped))
+	m.assessments.WithLabelValues(string(a.State)).Inc()
+}
+
+// modelCalled records the duration of one model call, whatever its result.
+func (m *Metrics) modelCalled(step string, took time.Duration) {
+	m.modelCallDuration.WithLabelValues(step).Observe(took.Seconds())
+}
+
+// usage records the token counts the model server reported for one call.
+func (m *Metrics) usage(step string, prompt, completion int) {
+	m.tokens.WithLabelValues(step, "prompt").Add(float64(max(prompt, 0)))
+	m.tokens.WithLabelValues(step, "completion").Add(float64(max(completion, 0)))
 }

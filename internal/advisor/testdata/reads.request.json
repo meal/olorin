@@ -1,0 +1,42 @@
+{
+  "model": "some-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You help an on-call engineer investigate a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nChoose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.\nPrefer reads from a source that has answered: a read from a source whose records are all \"not measured\" will fail the same way.\nReply with JSON only, matching the given schema."
+    },
+    {
+      "role": "user",
+      "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query database.pool_connections_by_client\nEvidence:\nE1 Oldest message age: 240 s\nE2 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections; more rows not shown\nE3 Database connection wait p95: not measured (no data)\nE4 Free database connections: not measured (timeout)\nCatalogue of further reads:\ndatabase.pool_connections_in_use: Database connections in use\nworker.busy_workers: Workers busy\nChoose at most 2.\n"
+    }
+  ],
+  "temperature": 0,
+  "stream": false,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "reads",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "reads": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "enum": [
+                "database.pool_connections_in_use",
+                "worker.busy_workers"
+              ]
+            }
+          }
+        },
+        "required": [
+          "reads"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

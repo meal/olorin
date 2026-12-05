@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,5 +131,133 @@ func TestLoadRejects(t *testing.T) {
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join("testdata", "absent.yaml")); err == nil {
 		t.Fatal("Load succeeded on a missing file")
+	}
+}
+
+// withAdvisor writes valid.yaml with the given advisor block appended and
+// returns the file's path.
+func withAdvisor(t *testing.T, block string) string {
+	t.Helper()
+	base, err := os.ReadFile(filepath.Join("testdata", "valid.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "advisor.yaml")
+	if err := os.WriteFile(path, append(base, []byte(block)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadAdvisor(t *testing.T) {
+	cfg, err := Load(withAdvisor(t, `
+advisor:
+  url: http://model.example.invalid:11434/v1
+  model: some-model
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Advisor{URL: "http://model.example.invalid:11434/v1", Model: "some-model", Budget: 90 * time.Second}
+	if cfg.Advisor == nil || *cfg.Advisor != want {
+		t.Errorf("Advisor = %+v, want %+v (defaults: budget 90s, no reasoning)", cfg.Advisor, want)
+	}
+
+	cfg, err = Load(withAdvisor(t, `
+advisor:
+  url: https://model.example.invalid/v1
+  model: some-model
+  tokenFile: /etc/olorin/tokens/advisor
+  budget: 2m
+  reasoning:
+    reads: low
+    hypotheses: medium
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want = Advisor{URL: "https://model.example.invalid/v1", Model: "some-model", TokenFile: "/etc/olorin/tokens/advisor", Budget: 2 * time.Minute}
+	want.Reasoning.Reads, want.Reasoning.Hypotheses = "low", "medium"
+	if cfg.Advisor == nil || *cfg.Advisor != want {
+		t.Errorf("Advisor = %+v, want %+v", cfg.Advisor, want)
+	}
+}
+
+func TestLoadNoAdvisor(t *testing.T) {
+	cfg, err := Load(filepath.Join("testdata", "valid.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Advisor != nil {
+		t.Errorf("Advisor = %+v, want nil without an advisor block", cfg.Advisor)
+	}
+}
+
+func TestLoadAdvisorRejects(t *testing.T) {
+	const ok = "  url: http://model.example.invalid/v1\n  model: m\n"
+	tests := []struct {
+		name, block, want string
+	}{
+		{"url without scheme", "  url: model.example.invalid/v1\n  model: m\n", "advisor.url"},
+		{"ftp url", "  url: ftp://model.example.invalid/v1\n  model: m\n", "advisor.url"},
+		{"url without host", "  url: http:///v1\n  model: m\n", "advisor.url"},
+		{"url with user info", "  url: http://u:p@model.example.invalid/v1\n  model: m\n", "advisor.url"},
+		{"url with query", "  url: \"http://model.example.invalid/v1?x=1\"\n  model: m\n", "advisor.url"},
+		{"url with fragment", "  url: \"http://model.example.invalid/v1#x\"\n  model: m\n", "advisor.url"},
+		{"no url", "  model: m\n", "advisor.url"},
+		{"empty model", "  url: http://model.example.invalid/v1\n", "advisor.model"},
+		{"budget too short", ok + "  budget: 5s\n", "advisor.budget"},
+		{"budget too long", ok + "  budget: 301s\n", "advisor.budget"},
+		{"budget not a duration", ok + "  budget: abc\n", "advisor.budget"},
+		{"reasoning reads with a digit", ok + "  reasoning:\n    reads: low1\n", "advisor.reasoning.reads"},
+		{"reasoning reads upper case", ok + "  reasoning:\n    reads: Low\n", "advisor.reasoning.reads"},
+		{"reasoning hypotheses with a space", ok + "  reasoning:\n    hypotheses: \"very high\"\n", "advisor.reasoning.hypotheses"},
+		{"unknown field", ok + "  temperature: 1\n", "temperature"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := withAdvisor(t, "\nadvisor:\n"+tt.block)
+			cfg, err := Load(path)
+			if err == nil {
+				t.Fatalf("Load succeeded: %+v", cfg.Advisor)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %q does not contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadAdvisorBudgetBounds(t *testing.T) {
+	for _, b := range []string{"10s", "300s"} {
+		cfg, err := Load(withAdvisor(t, "\nadvisor:\n  url: http://model.example.invalid/v1\n  model: m\n  budget: "+b+"\n"))
+		if err != nil {
+			t.Errorf("budget %s: %v, want accepted", b, err)
+			continue
+		}
+		if want, _ := time.ParseDuration(b); cfg.Advisor.Budget != want {
+			t.Errorf("budget %s: got %v", b, cfg.Advisor.Budget)
+		}
+	}
+}
+
+func TestCheckURLAndReasoning(t *testing.T) {
+	if err := CheckURL("--url", "http://model.example.invalid/v1"); err != nil {
+		t.Errorf("CheckURL on a good URL: %v", err)
+	}
+	for _, raw := range []string{"", "model:1", "ftp://h", "http:///v1", "http://u:p@h", "http://h/?x=1", "http://h/?", "http://h/#x"} {
+		if err := CheckURL("--url", raw); err == nil || !strings.HasPrefix(err.Error(), "--url: ") {
+			t.Errorf("CheckURL(%q) = %v, want an error starting with the field", raw, err)
+		}
+	}
+	for _, v := range []string{"", "low", "medium"} {
+		if err := CheckReasoning("--reasoning-reads", v); err != nil {
+			t.Errorf("CheckReasoning(%q) = %v", v, err)
+		}
+	}
+	for _, v := range []string{"Low", "low1", "very high", "-"} {
+		if err := CheckReasoning("--reasoning-reads", v); err == nil || !strings.HasPrefix(err.Error(), "--reasoning-reads: ") {
+			t.Errorf("CheckReasoning(%q) = %v, want an error starting with the field", v, err)
+		}
 	}
 }

@@ -1,0 +1,61 @@
+{
+  "model": "some-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You help an on-call engineer understand a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken, and the procedure's own hypothesis if it has one.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nGive one to three hypotheses about the cause, most likely first, one sentence each. If the measured evidence supports fewer than three, give fewer; one is fine.\nUse only what the evidence shows. Do not build a hypothesis on a record that was not measured.\nWrite in words only. The text of a hypothesis must not contain any digit or number, not even one copied from the evidence: a hypothesis with a digit in it is discarded. Say \"most\", \"few\", \"all\" or \"none\" instead, and point to the evidence by listing its IDs in the evidence list, not in the text.\nReply with JSON only, matching the given schema."
+    },
+    {
+      "role": "user",
+      "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query database.pool_connections_by_client\nEvidence:\nE1 Oldest message age: 240 s\nE2 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections; more rows not shown\nE3 Database connection wait p95: not measured (no data)\nE4 Free database connections: not measured (timeout)\nPlaybook hypothesis: Workers are waiting for database connections; adding workers would add contention.\n"
+    }
+  ],
+  "temperature": 0,
+  "stream": false,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "hypotheses",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "hypotheses": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "maxLength": 300
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "E1",
+                      "E2"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "text",
+                "evidence"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "hypotheses"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

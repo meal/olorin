@@ -17,8 +17,10 @@ the result in `status.investigation`. `olorin brief <incident>` prints the brief
 of a stored investigation. Nothing is ever executed: a proposed change is only
 a line in a brief. The replay below still works from recorded, fully synthetic
 incidents, and the [demo](#demo) runs the same alert against a live workload and
-a real Prometheus inside kind. The Slack thread, the model that chooses reads
-and the supervised staging action come in later stages.
+a real Prometheus inside kind. Optionally, a language model you run adds an
+[assessment](#model-assessment-optional) to each investigation: further reads
+and hypotheses that cite the evidence, never a change to the decision. The
+Slack thread and the supervised staging action come in later stages.
 
 ## Try the replay
 
@@ -395,6 +397,78 @@ when it fired and when it resolved.
   action while evidence is missing, a missing-evidence list that names
   available evidence, and similar) is refused with an error instead of printed.
 
+### Model assessment (optional)
+
+With an `advisor` block in the configuration, a language model adds an
+assessment to each investigation of a firing incident, once per episode,
+after the rule-based investigation is stored:
+
+- When the playbook's next step is a read, the operator makes that read
+  itself first, whatever the model does.
+- The model may choose up to two further catalogue queries to read (four when
+  no playbook matched); the operator runs them with its own sources.
+- The model then writes one to three hypotheses, each citing the available
+  records it rests on. The operator checks every answer: only IDs it offered,
+  only available records cited, each at most once and at most 16 of them,
+  printable text of at most 300 characters, and no standalone number in the
+  text once the row labels of the tables it cites are removed (so a
+  hypothesis may name a row `worker-2`, but not say `3 workers` or `1_000`).
+  A hypothesis that fails is dropped.
+
+The result is stored in `status.investigation.advice` (state `Complete`,
+`Rejected`, `NoEvidence` or `Failed` with an error class) and `olorin brief`
+prints it after the rule-based hypothesis, as `Model assessment (<model>; not
+verified, may be wrong):` or `Model assessment: not available (<class>).`
+
+What it never does: change the decision, the next step or the proposed
+change; delay or remove the rule-based brief (a model that is slow, down or
+wrong leaves the brief as it was); put anything from the model's answer into
+a query, an address or a credential; or see event text, alert labels and
+annotations, or error details. The request holds the alert name, service and
+environment, the decision line, the evidence (ID, description, state, value or
+table rows and unit, or error class), the unread catalogue entries and the
+playbook's hypothesis.
+
+```yaml
+advisor:
+  url: http://model.internal:11434/v1    # base URL of an OpenAI-compatible API
+  model: qwen-27b                        # passed through as the request's model
+  tokenFile: /etc/olorin/tokens/advisor  # optional bearer token
+  budget: 90s                            # whole assessment; default 90s, 10s–300s
+  reasoning:                             # sent as reasoning_effort; omitted when unset
+    reads: low
+    hypotheses: medium
+```
+
+With the chart, set this as `config.advisor`; the token is key `advisor` of
+the tokens Secret. The Advisor needs knowledge: an `advisor` block without it
+stops the operator at start-up. `url` is checked like the Prometheus one, and
+redirects are never followed. The server must speak `/chat/completions` with
+`response_format` of type `json_schema`.
+
+**Use a private endpoint.** Measurements from your cluster, with the names of
+your service, alert and queries, are sent to this address, and nothing
+filters them for an outside provider. Point it at a model server you run.
+
+Timings measured with Ollama 0.40.19 and Qwen3.8 27B (Q4), one incident
+shaped like the demo's scenario B:
+
+| Step | `reasoning_effort` | Wall time | Completion tokens |
+|---|---|---|---|
+| choose reads | `none` | 2 s | 79 |
+| choose reads | `low` | 15 s | 697 |
+| hypotheses | `low` | 21 s | 815 |
+| hypotheses | `medium` | 37 s | 1,765 |
+| hypotheses | `high` | 58 s | 2,765 |
+| both in one call | default | 65 s | 3,010 |
+
+`reasoning` has no default, because a server rejects `reasoning_effort` for a
+model that cannot think (HTTP 400, the assessment then fails as
+`bad_response`). For a thinking model set it: left at the model's own
+default, both steps may not fit the budget. `reads: low` and
+`hypotheses: medium` (about 50 s in the measurement above) are recommended.
+A model that has to be loaded first takes that time out of the budget.
+
 ### Known limits
 
 - One investigation per episode, with no re-run. A source that is down at alert
@@ -511,20 +585,24 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
   (2 replicas, 200 ms per message, one pool connection per message);
   `demo-producer` (14 messages per second: more than the two workers' 10,
   less than the 15 that three would manage, so the proposed change would
-  keep up); and `demo-reporting`, off by default, which holds 19 of the 20
-  connections when scaled to one replica;
+  keep up); `demo-reporting`, off by default, which holds 19 of the 20
+  connections when scaled to one replica; and `demo-advisor`, which answers
+  the operator's model requests with recorded answers of a real model (see
+  below);
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
-It installs the chart with the demo knowledge (`examples/demo/knowledge/`)
-and `evidence.prometheus.url` pointing at that Prometheus, then posts
-`OldestMessageAgeHigh` for `demo-worker` three times, each a new episode
+It installs the chart with the demo knowledge (`examples/demo/knowledge/`),
+`evidence.prometheus.url` pointing at that Prometheus and the Advisor
+pointing at `demo-advisor` (model name `recorded`), then posts
+`OldestMessageAgeHigh` for `demo-worker` four times, each a new episode
 after the previous one was resolved:
 
-| Scenario | What runs | Expected conclusion |
-| --- | --- | --- |
-| A, workers are the bottleneck | Producer faster than two workers, pool idle. | Outcome `Complete`, decision `action demo.scale-worker`: the brief proposes scaling `staging-demo/demo-worker` from 2 to 3. |
-| B, the database is the bottleneck | Reporting on: the workers wait for the one free connection. | Outcome `Complete`, decision `query database.pool_connections_by_client`, no proposed change. |
-| C, Prometheus is down | Prometheus scaled to zero. | Outcome `Partial`: ready replicas measured, every Prometheus record in `error`, no proposed change. |
+| Scenario | What runs | Expected conclusion | Model assessment |
+| --- | --- | --- | --- |
+| A, workers are the bottleneck | Producer faster than two workers, pool idle. | Outcome `Complete`, decision `action demo.scale-worker`: the brief proposes scaling `staging-demo/demo-worker` from 2 to 3. | `Complete`, no playbook read; the brief shows the assessment and still proposes the change. |
+| B, the database is the bottleneck | Reporting on: the workers wait for the one free connection. | Outcome `Complete`, decision `query database.pool_connections_by_client`, no proposed change. | `Complete`; the operator reads the pool's connections by client (a table with a row `reporting`) and a hypothesis cites it. |
+| C, Prometheus is down | Prometheus scaled to zero. | Outcome `Partial`: ready replicas measured, every Prometheus record in `error`, no proposed change. | `Complete` or `NoEvidence`; every cited record is available. |
+| D, the model server is down | Prometheus back, reporting on, `demo-advisor` scaled to zero. | As in B. | `Failed` (`unreachable` or `timeout`); the playbook's read is still made and stored; the brief says the assessment is not available. |
 
 Before each alert the script waits until Prometheus measures that scenario's
 situation on two consecutive polls (for A: the oldest message older than 30 s,
@@ -532,9 +610,21 @@ messages being taken, and every playbook condition met: connection-wait p95
 at most 50 ms, at least 5 free connections, busy ratio at least 0.9; for B: a
 p95 above 100 ms, twice the playbook's threshold), never for a fixed time, and
 fails naming the query, its expression and its last value when that does not
-happen in time. It then checks the stored investigation and `olorin brief`,
-and prints each brief. It asserts on outcomes, decisions, evidence states and
-brief lines, never on a measured value.
+happen in time. It then checks the stored investigation, waits for the stored assessment,
+checks it and `olorin brief`, and prints each brief. It asserts on outcomes,
+decisions, evidence states, the assessment's state, reads and cited records,
+and brief lines, never on a measured value. With the recorded answers it also
+checks that the stored hypotheses are exactly the recorded ones.
+
+`demo-advisor` is the demo binary's `advisor-replay` role. It serves
+`/chat/completions` from `testdata/advisor/recordings/`: unedited requests
+and answers of a real model (Qwen3.8 27B, reasoning `low` and `medium`),
+captured for the demo's scenarios and baked into the demo image. It answers only a request whose step and
+decision line match a recording and that offers every ID the recorded answer
+uses, and refuses anything else (HTTP 422), so the assessment then fails as
+`bad_response`. The live measurements differ slightly from the recorded
+ones; the answer is still a real model's answer to the same situation and
+passes the same checks.
 
 What is simulated:
 
@@ -545,19 +635,23 @@ What is simulated:
   retention, one static target) is for the demo only, not a recommendation.
 - A brief taken a few minutes after the start shows average rates below the
   configured ones, because its fifteen-minute window includes the start-up.
+- No model runs in the default demo: `demo-advisor` replays recorded answers
+  of a real model. The operator's requests, checks and storage are real.
 
 ```sh
-make demo-e2e                  # builds both images, runs all three scenarios
+make demo-e2e                  # builds both images, runs all four scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 
-Once the images are built, a run takes about two and a half to three minutes
-on a laptop, most of it waiting for scenario A's symptom; the first run also
-downloads the kind node image and Prometheus.
+Once the images are built, a run of all four scenarios, D included, takes
+about two and a half to three minutes on a laptop, most of it waiting for
+scenario A's symptom; the first run also downloads the kind node image and
+Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
-then scales Prometheus back to one replica and `demo-reporting` to zero
-(scenario C leaves them the other way round), and prints the commands that
+then scales Prometheus and `demo-advisor` back to one replica and
+`demo-reporting` to zero (the scenarios leave them the other way round), and
+prints the commands that
 list the Incidents and run `olorin brief <incident>` in the operator pod, an
 `export KUBECONFIG=…` line for its own kubeconfig, and the command that
 deletes the cluster and the run's temporary directory, which also holds the
@@ -566,6 +660,37 @@ posted alert payloads and the Helm values file. The next run deletes a kept
 the run ends, also on failure and on Ctrl-C. Like `make e2e` it never reads
 or writes `~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job
 on before scenario A, so A must fail: it shows the checks can fail.
+`DEMO_E2E_BREAK=advice` starts `demo-advisor` with no recordings, so it does
+not start and A must fail on the assessment.
+
+To run the demo against a live model instead of the recordings:
+
+```sh
+ADVISOR_URL=http://model.internal:11434/v1 ADVISOR_MODEL=qwen-27b \
+  ADVISOR_REASONING_READS=low ADVISOR_REASONING_HYPOTHESES=medium make demo-e2e
+```
+
+The address must be reachable from inside the kind node: an IP address the
+node can route to, not a name only your host resolves (`localhost` is the
+node itself). Docker Desktop on macOS may not reach other machines on the
+local network from the node; a forwarder on the host is then needed. The
+live path passes no bearer token, so the server must accept requests
+without one. The two reasoning variables are optional. Then only states,
+cited records and that a `Complete` assessment holds a hypothesis are
+asserted, never the model's text or the number of its hypotheses, and
+scenario D, which stops `demo-advisor`, is skipped.
+
+After a change to the prompts the recordings no longer match
+(`TestRecordings` fails by design). Re-capture them from any
+OpenAI-compatible server with
+
+```sh
+go run ./cmd/demo advisor-capture --url http://model.internal:11434/v1 --model qwen-27b \
+  --reasoning-reads low --reasoning-hypotheses medium \
+  --scenarios testdata/advisor/scenarios --out testdata/advisor/recordings
+```
+
+and commit them unedited; `make demo-image` bakes them into the image.
 
 ## Layout
 
@@ -592,12 +717,14 @@ internal/collect/kube/        Kubernetes evidence source and event timeline
 internal/investigate/         investigation controller, stored brief
 internal/playbook/            playbook loading, matching, fail-closed decision
 internal/brief/               brief model, validation, text renderer
+internal/advisor/             model client, prompts, answer checks, replay
 internal/replay/              scenario loading and the pipeline
 internal/demo/                demo backend and its clients
 examples/demo/knowledge/      query catalogue and the demo playbook
 examples/demo/manifests/      demo workload and Prometheus for kind
 testdata/incidents/<name>/    one recorded incident
 testdata/grafana/             captured Grafana webhook payloads
+testdata/advisor/             advisor scenarios and recorded model answers
 testdata/golden/              expected brief text per scenario
 ```
 

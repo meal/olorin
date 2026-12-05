@@ -1,0 +1,119 @@
+{
+  "alert": {
+    "name": "QueueConsumerLagHigh",
+    "service": "demo-worker",
+    "environment": "staging"
+  },
+  "decision": "none",
+  "evidence": [],
+  "unread": [
+    {
+      "id": "queue.oldest_message_age",
+      "description": "Oldest message age"
+    },
+    {
+      "id": "queue.oldest_message_age_window_start",
+      "description": "Oldest message age at the start of the window"
+    },
+    {
+      "id": "queue.enqueue_rate",
+      "description": "Average enqueue rate"
+    },
+    {
+      "id": "queue.dequeue_rate",
+      "description": "Average dequeue rate"
+    },
+    {
+      "id": "worker.ready_replicas",
+      "description": "Ready worker replicas"
+    },
+    {
+      "id": "worker.busy_ratio",
+      "description": "Share of workers busy"
+    },
+    {
+      "id": "database.connection_wait_p95",
+      "description": "Database connection wait p95"
+    },
+    {
+      "id": "database.connection_headroom",
+      "description": "Free database connections"
+    },
+    {
+      "id": "database.pool_connections_by_client",
+      "description": "Database pool connections by client"
+    },
+    {
+      "id": "database.pool_connections_in_use",
+      "description": "Database connections in use"
+    },
+    {
+      "id": "worker.busy_workers",
+      "description": "Workers busy"
+    }
+  ],
+  "maxReads": 4,
+  "hypothesis": "",
+  "results": {
+    "queue.oldest_message_age": {
+      "state": "available",
+      "value": 240,
+      "unit": "s"
+    },
+    "queue.oldest_message_age_window_start": {
+      "state": "available",
+      "value": 20,
+      "unit": "s"
+    },
+    "queue.enqueue_rate": {
+      "state": "available",
+      "value": 14,
+      "unit": "msg/s"
+    },
+    "queue.dequeue_rate": {
+      "state": "available",
+      "value": 10,
+      "unit": "msg/s"
+    },
+    "worker.ready_replicas": {
+      "state": "available",
+      "value": 2,
+      "unit": "replicas"
+    },
+    "worker.busy_ratio": {
+      "state": "available",
+      "value": 1,
+      "unit": "ratio"
+    },
+    "database.connection_wait_p95": {
+      "state": "available",
+      "value": 12,
+      "unit": "ms"
+    },
+    "database.connection_headroom": {
+      "state": "available",
+      "value": 18,
+      "unit": "connections"
+    },
+    "database.pool_connections_by_client": {
+      "state": "available",
+      "rows": [
+        {
+          "label": "worker",
+          "value": 2
+        }
+      ],
+      "unit": "connections"
+    },
+    "database.pool_connections_in_use": {
+      "state": "available",
+      "value": 2,
+      "unit": "connections"
+    },
+    "worker.busy_workers": {
+      "state": "available",
+      "value": 2,
+      "unit": "workers"
+    }
+  }
+}

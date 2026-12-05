@@ -5,9 +5,11 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,12 +189,12 @@ func testKnowledge(t *testing.T, target string) *investigate.Knowledge {
 // TestOperatorInvestigates posts a firing alert to an operator with knowledge.
 // The workload lives in a namespace the manager's cache does not cover, so
 // the Kubernetes reads only succeed through an uncached reader.
-func TestOperatorInvestigates(t *testing.T) {
-	_, restCfg, c := testenv.Start(t)
+// demoWorkload creates demo-worker in a namespace of its own with two ready
+// replicas and returns the namespace.
+func demoWorkload(t *testing.T, c client.Client) string {
+	t.Helper()
 	ctx := context.Background()
-	ns := testenv.Namespace(t, c)
 	workloads := testenv.Namespace(t, c)
-
 	labels := map[string]string{"app": "demo-worker"}
 	d := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: workloads, Name: "demo-worker"},
@@ -212,6 +214,14 @@ func TestOperatorInvestigates(t *testing.T) {
 	if err := c.Status().Update(ctx, d); err != nil {
 		t.Fatal(err)
 	}
+	return workloads
+}
+
+func TestOperatorInvestigates(t *testing.T) {
+	_, restCfg, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+	workloads := demoWorkload(t, c)
 	ev := &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: workloads, Name: "demo-worker.scaled"},
 		InvolvedObject: corev1.ObjectReference{Kind: "Deployment", Namespace: workloads, Name: "demo-worker"},
@@ -372,4 +382,90 @@ func eventually(t *testing.T, what string, check func() string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("%s: %s", what, last)
+}
+
+// adviceRun delivers the demo alert to an operator with the test knowledge and
+// cfg, waits for the investigation and returns the incident's key.
+func adviceRun(t *testing.T, cfg func(*config.Config)) (client.Client, client.ObjectKey) {
+	t.Helper()
+	_, restCfg, c := testenv.Start(t)
+	ns := testenv.Namespace(t, c)
+	workloads := demoWorkload(t, c)
+	conf := testConfig(t)
+	conf.Sources[0].Services = []config.Service{{Name: "demo-worker", Namespace: workloads, Deployment: "demo-worker"}}
+	cfg(conf)
+	url, _ := run(t, restCfg, ns, conf, false, testKnowledge(t, workloads+"/demo-worker"))
+	if code := post(t, url, fixture(t, "firing")); code != http.StatusOK {
+		t.Fatalf("firing: status %d, want 200", code)
+	}
+	key := client.ObjectKey{Namespace: ns, Name: incident.Name(sourceName, fpDemo, time.Date(2026, 11, 30, 12, 30, 30, 0, time.UTC))}
+	eventually(t, "investigation of "+key.Name, func() string {
+		var inc v1alpha1.Incident
+		if err := c.Get(context.Background(), key, &inc); err != nil {
+			return err.Error()
+		}
+		if inc.Status.Investigation == nil {
+			return "no investigation"
+		}
+		return ""
+	})
+	return c, key
+}
+
+// TestOperatorAdvises: with an advisor block the advice controller runs and
+// writes its result, whatever the model answers.
+func TestOperatorAdvises(t *testing.T) {
+	var requests atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		// No recording answers this test's decision.
+		http.Error(w, "no recorded answer", http.StatusUnprocessableEntity)
+	}))
+	t.Cleanup(model.Close)
+	c, key := adviceRun(t, func(cfg *config.Config) {
+		cfg.Advisor = &config.Advisor{URL: model.URL, Model: "recorded", Budget: 10 * time.Second}
+	})
+	var adv *v1alpha1.Advice
+	eventually(t, "advice of "+key.Name, func() string {
+		var inc v1alpha1.Incident
+		if err := c.Get(context.Background(), key, &inc); err != nil {
+			return err.Error()
+		}
+		if adv = inc.Status.Investigation.Advice; adv == nil {
+			return "no advice"
+		}
+		return ""
+	})
+	if adv.Model != "recorded" || adv.State != v1alpha1.AdviceFailed || adv.ErrorClass != "bad_response" {
+		t.Errorf("advice = %+v, want Failed/bad_response from the configured model", adv)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("model requests = %d, want 1", got)
+	}
+}
+
+// TestOperatorWithoutAdvisor: without an advisor block no advice controller
+// runs; the investigation is all there is.
+func TestOperatorWithoutAdvisor(t *testing.T) {
+	c, key := adviceRun(t, func(*config.Config) {})
+	end := time.Now().Add(time.Second)
+	for time.Now().Before(end) {
+		var inc v1alpha1.Incident
+		if err := c.Get(context.Background(), key, &inc); err != nil {
+			t.Fatal(err)
+		}
+		if inc.Status.Investigation.Advice != nil {
+			t.Fatalf("advice written without an advisor: %+v", inc.Status.Investigation.Advice)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestAdvisorRequiresKnowledge(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Advisor = &config.Advisor{URL: "http://127.0.0.1:1/v1", Model: "m", Budget: 10 * time.Second}
+	_, err := New(&rest.Config{Host: "http://127.0.0.1:1"}, Options{Namespace: "olorin", Config: cfg})
+	if err == nil || !strings.Contains(err.Error(), "advisor requires --knowledge") {
+		t.Errorf("New: %v, want the advisor to require knowledge", err)
+	}
 }

@@ -1,0 +1,74 @@
+{
+  "scenario": "b-pool",
+  "step": "reads",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer investigate a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nChoose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.\nPrefer reads from a source that has answered: a read from a source whose records are all \"not measured\" will fail the same way.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: query database.pool_connections_by_client\nEvidence:\nE1 Oldest message age: 240 s\nE2 Oldest message age at the start of the window: 20 s\nE3 Average enqueue rate: 14 msg/s\nE4 Average dequeue rate: 5 msg/s\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: 1 ratio\nE7 Database connection wait p95: 850 ms\nE8 Free database connections: 0 connections\nE9 Database pool connections by client, table: reporting = 19 connections; worker = 1 connections\nCatalogue of further reads:\ndatabase.pool_connections_in_use: Database connections in use\nworker.busy_workers: Workers busy\nChoose at most 2.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "reads",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "reads": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "database.pool_connections_in_use",
+                  "worker.busy_workers"
+                ]
+              }
+            }
+          },
+          "required": [
+            "reads"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "low"
+  },
+  "response": {
+    "id": "chatcmpl-970",
+    "object": "chat.completion",
+    "created": 1796409480,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"reads\":[]}",
+          "reasoning": "Let me analyze this incident step by step.\n\n**Alert:** OldestMessageAgeHigh on demo-worker (staging)\n\n**Evidence so far:**\n- E1: Oldest message age is 240s (high, triggering the alert)\n- E2: Started at 20s, so it's growing\n- E3: Enqueue rate: 14 msg/s\n- E4: Dequeue rate: 5 msg/s\n- E5: Ready worker replicas: 2\n- E6: Share of workers busy: 1 (all workers are busy)\n- E7: Database connection wait p95: 850ms (high)\n- E8: Free database connections: 0 (pool exhausted)\n- E9: Database pool connections by client: reporting = 19, worker = 1\n\n**Analysis:**\nThe picture is becoming clear:\n- Messages are piling up (enqueue 14/s vs dequeue 5/s)\n- All workers are busy (share = 1)\n- Database pool is exhausted (0 free connections)\n- The reporting client is holding 19 connections while workers only have 1\n- Workers are waiting 850ms for connections\n\nSo the root cause is: the reporting client is hogging database connections, starving the workers, which causes them to be slow, which causes message backlog.\n\n**Decision made:** query database.pool_connections_by_client — this has already been done (E9).\n\n**Now I need to choose from the catalogue:**\n1. `database.pool_connections_in_use` — Database connections in use\n2. `worker.busy_workers` — Workers busy\n\nLet me think about what would be most useful:\n\n- `database.pool_connections_in_use`: We already know from E8 that free connections = 0, and from E9 we know the breakdown (reporting=19, worker=1). So total in use = 20. This is essentially derivable from what we already have. It would confirm the pool is fully utilized but doesn't add much new information.\n\n- `worker.busy_workers`: We already know from E5 that there are 2 ready replicas and E6 that the share of workers busy is 1. So busy_workers = 2. This is also derivable.\n\nBoth reads are essentially redundant given the evidence we already have. The diagnosis is already clear: reporting is starving workers of DB connections.\n\nHowever, if I must choose, which is more useful?\n\nActually, let me reconsider. The question says \"Choose none if the measurements so far already suffice.\"\n\nThe measurements so far already tell us:\n- Workers are all busy (E5, E6)\n- DB pool is exhausted (E8)\n- Reporting is hogging connections (E9)\n- Workers are waiting for connections (E7)\n\nThis is a complete picture. The root cause is identified: reporting client is consuming too many DB connections, starving workers.\n\nSo I should choose none.\n\nWait, but let me reconsider whether there's any ambiguity. Could there be another cause? For instance, could the workers be slow for a reason other than DB connections? The evidence strongly points to DB connection starvation as the cause (850ms wait, 0 free connections, reporting holding 19). \n\nI think the measurements suffice. I'll choose none."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 367,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens": 720,
+      "total_tokens": 1087
+    }
+  }
+}

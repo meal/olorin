@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -435,5 +436,178 @@ func TestStep(t *testing.T) {
 		if got := Step(evidence.Window{Start: now.Add(-tc.window), End: now}); got != tc.want {
 			t.Errorf("Step(%v) = %v, want %v", tc.window, got, tc.want)
 		}
+	}
+}
+
+func tableQuery() evidence.Query {
+	q := query("last")
+	q.Shape, q.By = evidence.ShapeTable, "client"
+	return q
+}
+
+// seriesBody builds a matrix body (constructed, not captured): each entry is
+// a metric JSON object and the timestamp of its one point.
+func seriesBody(entries ...[2]string) []byte {
+	parts := make([]string, 0, len(entries))
+	for i, e := range entries {
+		parts = append(parts, fmt.Sprintf(`{"metric":%s,"values":[[%s,"%d"]]}`, e[0], e[1], i+1))
+	}
+	return []byte(`{"status":"success","data":{"resultType":"matrix","result":[` + strings.Join(parts, ",") + `]}}`)
+}
+
+func collectTable(t *testing.T, body []byte, end int64) evidence.Evidence {
+	t.Helper()
+	s := &Source{URL: serve(t, 200, body).URL}
+	return s.Collect(context.Background(), tableQuery(), target, windowEndingAt(time.Unix(end, 0)))
+}
+
+// TestTable reads range-table.json, a synthetic body in the shape of
+// range-multi.json with three series labelled by client.
+func TestTable(t *testing.T) {
+	body := capture(t, "range-table.json")
+	ev := collectTable(t, body, 1796318647)
+	if ev.State != evidence.StateAvailable || ev.ErrorClass != "" {
+		t.Fatalf("got %+v, want available", ev)
+	}
+	want := []evidence.Row{{Label: "api", Value: 9}, {Label: "worker-2", Value: 9}, {Label: "report", Value: 4}}
+	if !reflect.DeepEqual(ev.Rows, want) {
+		t.Errorf("rows = %v, want %v (value descending, then label)", ev.Rows, want)
+	}
+	if ev.Value != 0 || ev.Truncated || ev.ObservedAt.Unix() != 1796318647 {
+		t.Errorf("value %v truncated %v observed %v, want 0, false, 1796318647", ev.Value, ev.Truncated, ev.ObservedAt.Unix())
+	}
+	if ev.Link != "prometheus:demo.age" || ev.Unit != "seconds" {
+		t.Errorf("metadata wrong: %+v", ev)
+	}
+
+	// The same body read as a scalar is still the error it always was.
+	s := &Source{URL: serve(t, 200, body).URL}
+	sc := s.Collect(context.Background(), query("last"), target, windowEndingAt(time.Unix(1796318647, 0)))
+	if sc.State != evidence.StateError || sc.ErrorClass != evidence.ClassMultipleSeries || sc.Rows != nil {
+		t.Errorf("scalar read of a table body: %+v, want multiple_series", sc)
+	}
+}
+
+func TestTableAggregatePerSeries(t *testing.T) {
+	// Each series is reduced with the query's aggregate: the minimum of
+	// worker-2's 8, 9, 9 is 8 and of report's 3, 4, 4 is 3.
+	q := tableQuery()
+	q.Aggregate = "min"
+	s := &Source{URL: serve(t, 200, capture(t, "range-table.json")).URL}
+	ev := s.Collect(context.Background(), q, target, windowEndingAt(time.Unix(1796318647, 0)))
+	want := []evidence.Row{{Label: "api", Value: 9}, {Label: "worker-2", Value: 8}, {Label: "report", Value: 3}}
+	if !reflect.DeepEqual(ev.Rows, want) {
+		t.Errorf("min rows = %v, want %v", ev.Rows, want)
+	}
+}
+
+func TestTableTruncated(t *testing.T) {
+	// Constructed: twelve series, values 1..12.
+	var entries [][2]string
+	for i := 0; i < 12; i++ {
+		entries = append(entries, [2]string{fmt.Sprintf(`{"client":"c%02d"}`, i), "1796318647"})
+	}
+	ev := collectTable(t, seriesBody(entries...), 1796318647)
+	if ev.State != evidence.StateAvailable || len(ev.Rows) != evidence.MaxRows || !ev.Truncated {
+		t.Fatalf("got %d rows truncated %v state %v, want %d rows truncated", len(ev.Rows), ev.Truncated, ev.State, evidence.MaxRows)
+	}
+	if ev.Rows[0].Label != "c11" || ev.Rows[0].Value != 12 || ev.Rows[9].Value != 3 {
+		t.Errorf("rows = %v, want the ten largest, largest first", ev.Rows)
+	}
+}
+
+func TestTableBadResponse(t *testing.T) {
+	cases := map[string][][2]string{
+		"series without the by label": {{`{"client":"a"}`, "1796318647"}, {`{"job":"demo"}`, "1796318647"}},
+		"duplicate label value":       {{`{"client":"a"}`, "1796318647"}, {`{"client":"a","job":"x"}`, "1796318647"}},
+	}
+	for name, entries := range cases {
+		t.Run(name, func(t *testing.T) {
+			ev := collectTable(t, seriesBody(entries...), 1796318647)
+			if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadResponse || ev.Rows != nil {
+				t.Errorf("got %+v, want bad_response", ev)
+			}
+		})
+	}
+}
+
+func TestTableStaleSeries(t *testing.T) {
+	end := int64(1796318647)
+	stale := strconv.FormatInt(end-600, 10) // older than maxAge (2m)
+	fresh := strconv.FormatInt(end, 10)
+
+	ev := collectTable(t, seriesBody([2]string{`{"client":"old"}`, stale}, [2]string{`{"client":"new"}`, fresh}), end)
+	if ev.State != evidence.StateAvailable || len(ev.Rows) != 1 || ev.Rows[0].Label != "new" || ev.Truncated {
+		t.Errorf("one stale series: %+v, want only the fresh row", ev)
+	}
+	ev = collectTable(t, seriesBody([2]string{`{"client":"a"}`, stale}, [2]string{`{"client":"b"}`, stale}), end)
+	if ev.State != evidence.StateMissing || ev.Rows != nil || ev.ErrorClass != "" {
+		t.Errorf("all stale: %+v, want missing", ev)
+	}
+	ev = collectTable(t, capture(t, "range-empty.json"), end)
+	if ev.State != evidence.StateMissing {
+		t.Errorf("no series: %+v, want missing", ev)
+	}
+}
+
+// TestTableLabels uses constructed label values: punctuation, a newline, a
+// non-ASCII one and a long one. Labels are reduced to letters, digits and
+// _ . : / - and cut to 63 bytes.
+func TestTableLabels(t *testing.T) {
+	long := strings.Repeat("a", 80)
+	ev := collectTable(t, seriesBody(
+		[2]string{`{"client":"reporting 19, worker"}`, "1796318647"},
+		[2]string{`{"client":"line\none"}`, "1796318647"},
+		[2]string{`{"client":"` + long + `"}`, "1796318647"},
+		[2]string{`{"client":"a=b;(c)é"}`, "1796318647"},
+		[2]string{`{"client":"ok.name:1/x-y_z"}`, "1796318647"},
+	), 1796318647)
+	if ev.State != evidence.StateAvailable || len(ev.Rows) != 5 {
+		t.Fatalf("got %+v", ev)
+	}
+	got := map[string]bool{}
+	for _, r := range ev.Rows {
+		got[r.Label] = true
+		if !evidence.ValidLabel(r.Label) {
+			t.Errorf("label %q is not valid", r.Label)
+		}
+	}
+	for _, want := range []string{"reporting_19__worker", "line_one", strings.Repeat("a", 63), "a_b__c__", "ok.name:1/x-y_z"} {
+		if !got[want] {
+			t.Errorf("labels = %v, lack %q", ev.Rows, want)
+		}
+	}
+
+	for name, entries := range map[string][][2]string{
+		"equal after cleaning": {{`{"client":"a\nb"}`, "1796318647"}, {`{"client":"a b"}`, "1796318647"}},
+		"only replaced":        {{`{"client":"\n"}`, "1796318647"}},
+		"only punctuation":     {{`{"client":" , "}`, "1796318647"}},
+		"empty":                {{`{"client":""}`, "1796318647"}},
+	} {
+		ev = collectTable(t, seriesBody(entries...), 1796318647)
+		if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadResponse {
+			t.Errorf("%s: %+v, want bad_response", name, ev)
+		}
+	}
+}
+
+// TestTableObservedAtOfKeptRows is constructed: twelve series; the two
+// smallest, which are cut, carry the newest samples.
+func TestTableObservedAtOfKeptRows(t *testing.T) {
+	end := int64(1796318647)
+	var entries [][2]string
+	for i := 0; i < 12; i++ {
+		at := end - 30
+		if i < 2 { // values 1 and 2: dropped
+			at = end
+		}
+		entries = append(entries, [2]string{fmt.Sprintf(`{"client":"c%02d"}`, i), strconv.FormatInt(at, 10)})
+	}
+	ev := collectTable(t, seriesBody(entries...), end)
+	if len(ev.Rows) != evidence.MaxRows || !ev.Truncated {
+		t.Fatalf("got %d rows, truncated %v", len(ev.Rows), ev.Truncated)
+	}
+	if ev.ObservedAt.Unix() != end-30 {
+		t.Errorf("ObservedAt = %d, want %d (latest among the kept rows)", ev.ObservedAt.Unix(), end-30)
 	}
 }

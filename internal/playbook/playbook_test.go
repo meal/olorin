@@ -1,6 +1,7 @@
 package playbook
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -241,5 +242,68 @@ func TestLoadRejectsActionWithOmittedFrom(t *testing.T) {
 	_, err := Load("testdata/no-from.yaml", catalog(t))
 	if err == nil || !strings.Contains(err.Error(), "from") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+const tableCatalog = `queries:
+  - {id: a.value, unit: s, aggregate: last, description: A}
+  - {id: b.value, unit: s, aggregate: last, description: B}
+  - {id: c.by_client, unit: conns, aggregate: last, description: C by client, source: prometheus, expr: "sum by (client) (c)", shape: table, by: client}
+`
+
+// tablePlaybook is a minimal playbook; the three %s are the evidence list's
+// extra entry, the impact baseline and the otherwise query.
+const tablePlaybook = `id: t.table
+version: 1
+match: {alert: A, service: s}
+evidence: [a.value, b.value%s]
+impact: {statement: x, symptom: a.value, baseline: %s}
+hypothesis: h
+conditions:
+  - evidence: a.value
+    op: ">="
+    threshold: 1
+    otherwise: {query: %s, hypothesis: h2}
+action: {id: act, type: SetDeploymentReplicas, target: ns/d, from: 1, to: 2}
+`
+
+func loadTablePlaybook(t *testing.T, body string) error {
+	t.Helper()
+	dir := t.TempDir()
+	cp := filepath.Join(dir, "queries.yaml")
+	if err := os.WriteFile(cp, []byte(tableCatalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := evidence.LoadCatalog(cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp := filepath.Join(dir, "pb.yaml")
+	if err := os.WriteFile(pp, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Load(pp, cat)
+	return err
+}
+
+func TestLoadTableQueries(t *testing.T) {
+	// A table may be the read a failed condition points at.
+	if err := loadTablePlaybook(t, fmt.Sprintf(tablePlaybook, "", "b.value", "c.by_client")); err != nil {
+		t.Errorf("otherwise.query: %v, want it accepted", err)
+	}
+	rejected := map[string]string{
+		"in evidence":     fmt.Sprintf(tablePlaybook, ", c.by_client", "b.value", "b.value"),
+		"as the baseline": fmt.Sprintf(tablePlaybook, ", c.by_client", "c.by_client", "b.value"),
+		"as the symptom":  strings.Replace(fmt.Sprintf(tablePlaybook, ", c.by_client", "b.value", "b.value"), "symptom: a.value", "symptom: c.by_client", 1),
+		"in a condition": strings.Replace(fmt.Sprintf(tablePlaybook, ", c.by_client", "b.value", "b.value"),
+			"- evidence: a.value", "- evidence: c.by_client", 1),
+	}
+	for name, body := range rejected {
+		t.Run(name, func(t *testing.T) {
+			err := loadTablePlaybook(t, body)
+			if err == nil || !strings.Contains(err.Error(), "c.by_client") || !strings.Contains(err.Error(), "table") {
+				t.Fatalf("err = %v, want an error naming the table query c.by_client", err)
+			}
+		})
 	}
 }

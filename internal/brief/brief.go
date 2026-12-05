@@ -38,6 +38,30 @@ type Hypothesis struct {
 	EvidenceRefs []string
 }
 
+// Assessment is a language model's reading of the evidence. It is shown
+// after the rule-based hypothesis and never changes anything above it.
+// Unavailable, when set, says why there is no assessment; Withheld means a
+// stored assessment failed its checks and is not shown. Otherwise
+// Hypotheses hold the model's text, each citing available records.
+type Assessment struct {
+	Model       string
+	Unavailable string
+	Withheld    bool
+	Hypotheses  []Hypothesis
+}
+
+// Who asked for a record read for the assessment (Evidence.RequestedBy).
+const (
+	RequestedByPlaybook = "playbook"
+	RequestedByModel    = "model"
+)
+
+// Why an assessment is not shown, as the brief words it.
+const (
+	AssessmentRejected   = "the answer failed the checks"
+	AssessmentNoEvidence = "nothing could be measured"
+)
+
 // RunbookRef pins the procedure a recommendation comes from.
 type RunbookRef struct {
 	ID       string
@@ -68,7 +92,8 @@ type Brief struct {
 	Impact          Fact // statement; refs are [baseline, symptom] when both are available
 	Facts           []Fact
 	Hypotheses      []Hypothesis
-	MissingEvidence []string // evidence IDs
+	Assessment      *Assessment // nil: no model was asked, nothing is printed
+	MissingEvidence []string    // evidence IDs
 	RunbookRef      *RunbookRef
 	HistoryRefs     []string // verified outcome records; none exist yet
 	NextStep        NextStep
@@ -108,12 +133,16 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 		}
 	}
 
-	available := make(map[string]string, len(ev)) // query ID -> evidence ID
+	available := make(map[string]string, len(ev)) // query ID -> evidence ID of a single value
 	for _, e := range ev {
 		if e.State != evidence.StateAvailable {
 			continue
 		}
-		available[e.QueryID] = e.ID
+		if !isTable(e) {
+			// A table is a fact like any other, but never impact evidence
+			// or the basis of a condition.
+			available[e.QueryID] = e.ID
+		}
 		b.Facts = append(b.Facts, Fact{Label: Describe(cat, e.QueryID), EvidenceRefs: []string{e.ID}})
 	}
 
@@ -146,6 +175,11 @@ func Build(a Alert, tl []Event, pb *playbook.Playbook, d playbook.Decision,
 		b.Hypotheses = []Hypothesis{h}
 	}
 	return b
+}
+
+// isTable reports whether e is an available table measurement.
+func isTable(e evidence.Evidence) bool {
+	return e.State == evidence.StateAvailable && len(e.Rows) > 0
 }
 
 func appendRef(refs []string, id string) []string {

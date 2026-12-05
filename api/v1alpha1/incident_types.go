@@ -181,6 +181,81 @@ type Investigation struct {
 	// records written before the field existed.
 	// +optional
 	TimelineState TimelineState `json:"timelineState,omitempty"`
+	// Advice is written once, by the advice controller, after the rest of
+	// the investigation. It is the model's assessment and never changes the
+	// decision.
+	// +optional
+	Advice *Advice `json:"advice,omitempty"`
+}
+
+// Limits of the stored advice.
+const (
+	MaxAdviceReads      = 5
+	MaxAdviceHypotheses = 3
+	MaxAdviceText       = 300 // characters
+	MaxAdviceCitations  = 16  // records one hypothesis cites
+)
+
+// AdviceState says how an assessment ended.
+// +kubebuilder:validation:Enum=Complete;Rejected;NoEvidence;Failed
+type AdviceState string
+
+const (
+	// AdviceComplete means at least one hypothesis passed the checks.
+	AdviceComplete AdviceState = "Complete"
+	// AdviceRejected means the model answered but every hypothesis failed
+	// the checks.
+	AdviceRejected AdviceState = "Rejected"
+	// AdviceNoEvidence means no record was available, so the model was not
+	// asked for hypotheses.
+	AdviceNoEvidence AdviceState = "NoEvidence"
+	// AdviceFailed means a model call failed; ErrorClass says how.
+	AdviceFailed AdviceState = "Failed"
+)
+
+// Who asked for an extra read.
+const (
+	RequestedByPlaybook = "playbook"
+	RequestedByModel    = "model"
+)
+
+// Advice is a language model's assessment of an investigation: the extra
+// reads made for it and the hypotheses that passed the operator's checks.
+type Advice struct {
+	State AdviceState `json:"state"`
+	// ErrorClass is set only when State is Failed: unreachable, timeout,
+	// bad_response or forbidden.
+	// +optional
+	ErrorClass string `json:"errorClass,omitempty"`
+	// Model is the model name as configured.
+	Model string `json:"model"`
+	// PromptRevision identifies the prompts the model was asked with.
+	PromptRevision string      `json:"promptRevision"`
+	StartedAt      metav1.Time `json:"startedAt"`
+	CompletedAt    metav1.Time `json:"completedAt"`
+	// Reads are the records read for the assessment, numbered after the
+	// investigation's own, each with RequestedBy set.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=5
+	Reads []EvidenceRecord `json:"reads,omitempty"`
+	// Hypotheses are the model's explanations that passed the checks.
+	// +optional
+	// +kubebuilder:validation:MaxItems=3
+	Hypotheses []AdviceHypothesis `json:"hypotheses,omitempty"`
+	// Dropped counts the hypotheses that failed the checks.
+	// +optional
+	Dropped int32 `json:"dropped,omitempty"`
+}
+
+// AdviceHypothesis is one explanation and the records it cites.
+type AdviceHypothesis struct {
+	// +kubebuilder:validation:MaxLength=300
+	Text string `json:"text"`
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Evidence []string `json:"evidence"`
 }
 
 // TimeWindow is the closed range [start, end].
@@ -212,12 +287,21 @@ type EvidenceRecord struct {
 	Source  string `json:"source"`
 	// +kubebuilder:validation:Enum=available;missing;error
 	State string `json:"state"`
+	// Value is set for a single measurement; a table has Rows instead.
 	// +optional
 	// +kubebuilder:validation:MaxLength=32
 	Value string `json:"value,omitempty"`
+	// Rows is a table measurement, largest value first.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	Rows []EvidenceRow `json:"rows,omitempty"`
+	// Truncated is set when the table had more rows than are kept.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
 	// +optional
 	Unit string `json:"unit,omitempty"`
-	// ObservedAt is the time of the point the value came from.
+	// ObservedAt is the time of the point the value came from; for a table,
+	// the latest among its rows.
 	// +optional
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 	// ErrorClass is set only when State is error: unreachable, timeout,
@@ -226,6 +310,23 @@ type EvidenceRecord struct {
 	// sent.
 	// +optional
 	ErrorClass string `json:"errorClass,omitempty"`
+	// RequestedBy is set only on a read made for the advice: playbook or
+	// model.
+	// +optional
+	// +kubebuilder:validation:Enum=playbook;model
+	RequestedBy string `json:"requestedBy,omitempty"`
+}
+
+// EvidenceRow is one line of a table measurement. Label is text from a
+// metric label reduced to letters, digits and _ . : / -, at most 63 bytes;
+// Value is formatted like EvidenceRecord.Value.
+type EvidenceRow struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_.:/-]+$`
+	Label string `json:"label"`
+	// +kubebuilder:validation:MaxLength=32
+	Value string `json:"value"`
 }
 
 // DecisionRecord is the next step chosen from the evidence.

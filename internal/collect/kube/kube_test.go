@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func TestReads(t *testing.T) {
 				ObservedAt: t0, Value: tc.want, State: evidence.StateAvailable,
 				Link: "kubernetes:deployments/" + ns + "/demo-worker",
 			}
-			if got != want {
+			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %+v\nwant %+v", got, want)
 			}
 		})

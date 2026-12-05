@@ -1,0 +1,75 @@
+{
+  "scenario": "a-scale",
+  "step": "reads",
+  "promptRevision": "sha256:fbed0d0f6eb0",
+  "request": {
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You help an on-call engineer investigate a Kubernetes incident.\nYou are given the alert, the next step an automatic procedure decided on, the measurements taken so far, and a catalogue of further measurements that can be read.\nA record marked \"not measured\" means the monitoring source could not be read; it says nothing about the system being monitored.\nChoose the reads from the catalogue that would best tell apart the likely causes of the incident, most useful first. Choose none if the measurements so far already suffice.\nPrefer reads from a source that has answered: a read from a source whose records are all \"not measured\" will fail the same way.\nReply with JSON only, matching the given schema."
+      },
+      {
+        "role": "user",
+        "content": "Alert: OldestMessageAgeHigh on demo-worker (staging).\nDecision: action demo.scale-worker\nEvidence:\nE1 Oldest message age: 240 s\nE2 Oldest message age at the start of the window: 20 s\nE3 Average enqueue rate: 14 msg/s\nE4 Average dequeue rate: 10 msg/s\nE5 Ready worker replicas: 2 replicas\nE6 Share of workers busy: 1 ratio\nE7 Database connection wait p95: 12 ms\nE8 Free database connections: 18 connections\nCatalogue of further reads:\ndatabase.pool_connections_by_client: Database pool connections by client\ndatabase.pool_connections_in_use: Database connections in use\nworker.busy_workers: Workers busy\nChoose at most 2.\n"
+      }
+    ],
+    "temperature": 0,
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "reads",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "reads": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "database.pool_connections_by_client",
+                  "database.pool_connections_in_use",
+                  "worker.busy_workers"
+                ]
+              }
+            }
+          },
+          "required": [
+            "reads"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "reasoning_effort": "low"
+  },
+  "response": {
+    "id": "chatcmpl-29",
+    "object": "chat.completion",
+    "created": 1796409433,
+    "model": "hf.co/unsloth/Qwen3.8-27B-GGUF:Qwen3.8-27B-Q4_1.gguf",
+    "system_fingerprint": "fp_ollama",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"reads\":[]}",
+          "reasoning": "Let me analyze this incident:\n\n**Alert:** OldestMessageAgeHigh on demo-worker (staging)\n\n**Evidence so far:**\n- E1: Oldest message age is 240s (high, triggering the alert)\n- E2: At start of window it was 20s (so it grew from 20s to 240s)\n- E3: Average enqueue rate: 14 msg/s\n- E4: Average dequeue rate: 10 msg/s\n- E5: Ready worker replicas: 2\n- E6: Share of workers busy: 1 (all workers are busy)\n- E7: Database connection wait p95: 12 ms (low, not a bottleneck)\n- E8: Free database connections: 18 (plenty available)\n\n**Decision:** action demo.scale-worker (scale up workers)\n\n**Analysis:**\nThe situation is clear:\n- Messages are coming in at 14 msg/s but only being processed at 10 msg/s\n- All 2 workers are busy (share = 1)\n- Database is NOT the bottleneck (low wait time, plenty of free connections)\n\nThis is a classic throughput problem: the workers can't keep up with the incoming message rate. The decision to scale workers makes sense.\n\nNow, what further reads would help distinguish between likely causes?\n\nThe likely causes for the message age growing are:\n1. **Insufficient worker capacity** (workers can't keep up) - supported by E6 (all busy) and E3\u003eE4\n2. **Database bottleneck** - ruled out by E7 and E8\n3. **Workers are stuck/slow for some other reason** - possible but less likely given the evidence\n\nThe decision is already to scale workers. The evidence already strongly supports this:\n- All workers are busy (E6)\n- Dequeue rate \u003c enqueue rate (E4 \u003c E3)\n- Database is not the issue (E7, E8)\n\nWhat could the catalogue reads add?\n\n- `database.pool_connections_by_client`: Would show which clients are using connections. But we already know DB isn't the bottleneck (E7: 12ms wait, E8: 18 free connections). This is unlikely to change the diagnosis.\n- `database.pool_connections_in_use`: Similar - we already know DB is fine.\n- `worker.busy_workers`: Would show the actual count of busy workers. We already know from E6 that the share is 1 (all busy) and E5 says there are 2 replicas. So we'd expect 2 busy workers. This is somewhat redundant but could confirm.\n\nActually, let me reconsider. The evidence already tells us:\n- All workers are busy (E6 = 1)\n- There are 2 workers (E5)\n- DB is not the bottleneck (E7, E8)\n- Throughput is insufficient (E3 \u003e E4)\n\nThe decision to scale workers is well-supported. The measurements so far already suffice to justify the action. There's no ambiguity that needs resolving.\n\nHowever, if I had to pick something, `worker.busy_workers` would confirm the count (should be 2), but it's essentially redundant with E5 + E6.\n\nI think the answer is to choose none - the measurements already suffice to justify the scaling decision. The cause is clearly insufficient worker capacity, not a database issue.\n\nWait, let me reconsider whether there's any ambiguity. Could there be a scenario where workers are busy but not because of throughput? For example, if workers are stuck on long-running tasks? But the dequeue rate of 10 msg/s shows they ARE processing, just not fast enough. The ratio of enqueue to dequeue (14:10) with all workers busy clearly indicates capacity is the issue.\n\nI'll go with choosing none."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 355,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens": 831,
+      "total_tokens": 1186
+    }
+  }
+}

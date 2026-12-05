@@ -28,7 +28,32 @@ type Config struct {
 	Sources          []Source
 	// Prometheus is nil when the file has no evidence.prometheus block.
 	Prometheus *Prometheus
+	// Advisor is nil when the file has no advisor block.
+	Advisor *Advisor
 }
+
+// Advisor is the language model that chooses further reads and explains an
+// investigation. URL is the base of an OpenAI-compatible API; TokenFile is
+// optional. Budget bounds a whole assessment. A Reasoning level is sent as
+// reasoning_effort only when set.
+type Advisor struct {
+	URL       string
+	Model     string
+	TokenFile string
+	Budget    time.Duration
+	Reasoning struct{ Reads, Hypotheses string }
+}
+
+// Advisor budget limits.
+const (
+	DefaultAdvisorBudget = 90 * time.Second
+	MinAdvisorBudget     = 10 * time.Second
+	MaxAdvisorBudget     = 300 * time.Second
+)
+
+// reasoningLevel is what a reasoning value may be made of: a word such as
+// low, medium or high.
+var reasoningLevel = regexp.MustCompile(`^[a-z]+$`)
 
 // Prometheus is where the operator queries metrics. TokenFile is optional.
 type Prometheus struct {
@@ -67,6 +92,20 @@ type file struct {
 	Evidence         *struct {
 		Prometheus *Prometheus `yaml:"prometheus"`
 	} `yaml:"evidence"`
+	Advisor *advisorFile `yaml:"advisor"`
+}
+
+// advisorFile is the on-disk advisor block; budget is a string so a bad value
+// is reported by field name.
+type advisorFile struct {
+	URL       string `yaml:"url"`
+	Model     string `yaml:"model"`
+	TokenFile string `yaml:"tokenFile"`
+	Budget    string `yaml:"budget"`
+	Reasoning struct {
+		Reads      string `yaml:"reads"`
+		Hypotheses string `yaml:"hypotheses"`
+	} `yaml:"reasoning"`
 }
 
 // Load reads and validates the configuration at path. Every error names the
@@ -145,25 +184,73 @@ func (f *file) validate() (*Config, error) {
 		}
 		cfg.Prometheus = f.Evidence.Prometheus
 	}
+	if f.Advisor != nil {
+		a, err := f.Advisor.validate()
+		if err != nil {
+			return nil, err
+		}
+		cfg.Advisor = a
+	}
 	return cfg, nil
 }
 
-func (p *Prometheus) validate() error {
-	u, err := url.Parse(p.URL)
+func (p *Prometheus) validate() error { return CheckURL("evidence.prometheus.url", p.URL) }
+
+// CheckURL accepts an http or https URL with a host and no user info, query
+// string or fragment. The error starts with field.
+func CheckURL(field, raw string) error {
+	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("evidence.prometheus.url: %q is not a URL: %w", p.URL, err)
+		return fmt.Errorf("%s: %q is not a URL: %w", field, raw, err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("evidence.prometheus.url: %q must start with http:// or https://", p.URL)
+		return fmt.Errorf("%s: %q must start with http:// or https://", field, raw)
 	}
 	if u.Hostname() == "" {
-		return fmt.Errorf("evidence.prometheus.url: %q has no host", p.URL)
+		return fmt.Errorf("%s: %q has no host", field, raw)
 	}
 	if u.User != nil {
-		return fmt.Errorf("evidence.prometheus.url: must not contain user info; use tokenFile for credentials")
+		return fmt.Errorf("%s: must not contain user info; use tokenFile for credentials", field)
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Errorf("evidence.prometheus.url: must not contain a query string or fragment")
+		return fmt.Errorf("%s: must not contain a query string or fragment", field)
+	}
+	return nil
+}
+
+func (f *advisorFile) validate() (*Advisor, error) {
+	if err := CheckURL("advisor.url", f.URL); err != nil {
+		return nil, err
+	}
+	if f.Model == "" {
+		return nil, fmt.Errorf("advisor.model: must not be empty")
+	}
+	a := &Advisor{URL: f.URL, Model: f.Model, TokenFile: f.TokenFile, Budget: DefaultAdvisorBudget}
+	if f.Budget != "" {
+		d, err := time.ParseDuration(f.Budget)
+		if err != nil {
+			return nil, fmt.Errorf("advisor.budget: %q is not a duration such as 90s", f.Budget)
+		}
+		if d < MinAdvisorBudget || d > MaxAdvisorBudget {
+			return nil, fmt.Errorf("advisor.budget: %s is outside %s to %s", d, MinAdvisorBudget, MaxAdvisorBudget)
+		}
+		a.Budget = d
+	}
+	if err := CheckReasoning("advisor.reasoning.reads", f.Reasoning.Reads); err != nil {
+		return nil, err
+	}
+	if err := CheckReasoning("advisor.reasoning.hypotheses", f.Reasoning.Hypotheses); err != nil {
+		return nil, err
+	}
+	a.Reasoning.Reads, a.Reasoning.Hypotheses = f.Reasoning.Reads, f.Reasoning.Hypotheses
+	return a, nil
+}
+
+// CheckReasoning accepts "" (not sent) or a reasoning_effort level made of
+// lower-case letters, such as low or medium. The error starts with field.
+func CheckReasoning(field, v string) error {
+	if v != "" && !reasoningLevel.MatchString(v) {
+		return fmt.Errorf("%s: %q must be lower-case letters only, such as low or medium", field, v)
 	}
 	return nil
 }

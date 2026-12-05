@@ -385,3 +385,88 @@ func TestInvestigationIsBounded(t *testing.T) {
 		mustNoError(t, c.Status().Update(ctx, inc))
 	})
 }
+
+// fullAdvice is an assessment at its limits: five reads, three hypotheses,
+// a 300-character text.
+func fullAdvice() *v1alpha1.Advice {
+	at := func(m int) metav1.Time { return metav1.NewTime(time.Date(2026, 12, 3, 10, m, 0, 0, time.UTC)) }
+	observed := at(9)
+	adv := &v1alpha1.Advice{
+		State: v1alpha1.AdviceComplete, Model: "some-model", PromptRevision: "sha256:0123456789ab",
+		StartedAt: at(11), CompletedAt: at(12), Dropped: 1,
+	}
+	for i := 9; i < 9+v1alpha1.MaxAdviceReads; i++ {
+		adv.Reads = append(adv.Reads, v1alpha1.EvidenceRecord{
+			ID: fmt.Sprintf("E%d", i), QueryID: "q", Source: "prometheus", State: "available", Value: "1", Unit: "s",
+			ObservedAt: &observed, RequestedBy: v1alpha1.RequestedByModel,
+		})
+	}
+	adv.Reads[0].RequestedBy = v1alpha1.RequestedByPlaybook
+	for range v1alpha1.MaxAdviceHypotheses {
+		adv.Hypotheses = append(adv.Hypotheses, v1alpha1.AdviceHypothesis{
+			Text: strings.Repeat("é", v1alpha1.MaxAdviceText), Evidence: []string{"E1", "E9"},
+		})
+	}
+	return adv
+}
+
+func TestAdviceRoundTrip(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	inc := newIncident(ns, "inc-advice")
+	mustNoError(t, c.Create(ctx, inc))
+	want := fullInvestigation()
+	want.Advice = fullAdvice()
+	inc.Status.Investigation = want
+	mustNoError(t, c.Status().Update(ctx, inc))
+
+	var got v1alpha1.Incident
+	mustNoError(t, c.Get(ctx, client.ObjectKeyFromObject(inc), &got))
+	gotJSON, err := json.Marshal(got.Status.Investigation)
+	mustNoError(t, err)
+	wantJSON, err := json.Marshal(want)
+	mustNoError(t, err)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("investigation:\n got %s\nwant %s", gotJSON, wantJSON)
+	}
+}
+
+func TestAdviceIsBounded(t *testing.T) {
+	_, _, c := testenv.Start(t)
+	ctx := context.Background()
+	ns := testenv.Namespace(t, c)
+
+	cases := []struct {
+		name   string
+		mutate func(*v1alpha1.Advice)
+	}{
+		{"unknown state", func(a *v1alpha1.Advice) { a.State = "Maybe" }},
+		{"4 hypotheses", func(a *v1alpha1.Advice) { a.Hypotheses = append(a.Hypotheses, a.Hypotheses[0]) }},
+		{"301-character text", func(a *v1alpha1.Advice) { a.Hypotheses[0].Text = strings.Repeat("é", v1alpha1.MaxAdviceText+1) }},
+		{"hypothesis without evidence", func(a *v1alpha1.Advice) { a.Hypotheses[0].Evidence = []string{} }},
+		{"17 cited records", func(a *v1alpha1.Advice) {
+			a.Hypotheses[0].Evidence = nil
+			for i := range v1alpha1.MaxAdviceCitations + 1 {
+				a.Hypotheses[0].Evidence = append(a.Hypotheses[0].Evidence, fmt.Sprintf("E%d", i+1))
+			}
+		}},
+		{"6 reads", func(a *v1alpha1.Advice) {
+			r := a.Reads[4]
+			r.ID = "E14"
+			a.Reads = append(a.Reads, r)
+		}},
+		{"unknown requester", func(a *v1alpha1.Advice) { a.Reads[0].RequestedBy = "operator" }},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inc := newIncident(ns, "inc-advice-bounded-"+string(rune('a'+i)))
+			mustNoError(t, c.Create(ctx, inc))
+			inc.Status.Investigation = fullInvestigation()
+			inc.Status.Investigation.Advice = fullAdvice()
+			tc.mutate(inc.Status.Investigation.Advice)
+			requireInvalid(t, c.Status().Update(ctx, inc))
+		})
+	}
+}

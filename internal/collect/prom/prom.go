@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/evidence"
 )
 
@@ -78,9 +80,25 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 		return ev
 	}
 
-	samples, f := s.fetch(ctx, q.Expand(t), w)
+	all, f := s.fetch(ctx, q.Expand(t), w, q.IsTable())
 	if f != nil {
 		return failed(f)
+	}
+	if q.IsTable() {
+		rows, observedAt, truncated, f := tableRows(q, all, w.End)
+		if f != nil {
+			return failed(f)
+		}
+		if len(rows) == 0 {
+			ev.State = evidence.StateMissing
+			return ev
+		}
+		ev.State, ev.Rows, ev.Truncated, ev.ObservedAt = evidence.StateAvailable, rows, truncated, observedAt
+		return ev
+	}
+	var samples []evidence.Sample
+	if len(all) == 1 {
+		samples = all[0].samples
 	}
 	state, value, observedAt, nonFinite := evidence.Reduce(q, samples, w.End)
 	if nonFinite {
@@ -103,19 +121,77 @@ func fail(class, format string, args ...any) *readError {
 
 // cut bounds a detail to maxDetail bytes on a rune boundary.
 func cut(s string) string {
-	if len(s) <= maxDetail {
+	n := maxDetail
+	if len(s) <= n {
 		return s
 	}
-	n := maxDetail
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
 	return s[:n]
 }
 
-// fetch returns the single series' points inside the requested grid
-// [gridStart, w.End], or a failure. w is in whole seconds.
-func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]evidence.Sample, *readError) {
+// series is one result series: its labels and its points inside the window.
+type series struct {
+	metric  map[string]string
+	samples []evidence.Sample
+}
+
+// tableRows reduces every series with the query's aggregate and turns the
+// ones that have a current value into rows, largest value first. A series
+// without the by label, or two with the same label after cleaning, is a bad
+// response. observedAt is the newest observation among the rows kept; truncated
+// says more than evidence.MaxRows rows existed.
+func tableRows(q evidence.Query, all []series, end time.Time) (rows []evidence.Row, observedAt time.Time, truncated bool, f *readError) {
+	labels := make([]string, len(all))
+	seen := make(map[string]bool, len(all))
+	for i, sr := range all {
+		raw := sr.metric[q.By]
+		label, ok := evidence.CleanLabel(kube.Printable(raw))
+		if !ok {
+			return nil, time.Time{}, false, fail(evidence.ClassBadResponse, "series %d has no usable %q label", i+1, q.By)
+		}
+		if seen[label] {
+			return nil, time.Time{}, false, fail(evidence.ClassBadResponse, "two series have the %s label %q", q.By, cut(label))
+		}
+		seen[label], labels[i] = true, label
+	}
+	type entry struct {
+		row evidence.Row
+		at  time.Time
+	}
+	var kept []entry
+	for i, sr := range all {
+		state, value, at, nonFinite := evidence.Reduce(q, sr.samples, end)
+		if nonFinite {
+			return nil, time.Time{}, false, fail(evidence.ClassNotANumber, "the value of series %q is NaN or infinite", labels[i])
+		}
+		if state == evidence.StateAvailable {
+			kept = append(kept, entry{evidence.Row{Label: labels[i], Value: value}, at})
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool {
+		if kept[i].row.Value != kept[j].row.Value {
+			return kept[i].row.Value > kept[j].row.Value
+		}
+		return kept[i].row.Label < kept[j].row.Label
+	})
+	if len(kept) > evidence.MaxRows {
+		kept, truncated = kept[:evidence.MaxRows], true
+	}
+	for _, k := range kept {
+		rows = append(rows, k.row)
+		if k.at.After(observedAt) {
+			observedAt = k.at
+		}
+	}
+	return rows, observedAt, truncated, nil
+}
+
+// fetch returns the series' points inside the requested grid
+// [gridStart, w.End], or a failure. Without table it accepts at most one
+// series. w is in whole seconds.
+func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window, table bool) ([]series, *readError) {
 	timeout := s.QueryTimeout
 	if timeout <= 0 {
 		timeout = defaultQuery
@@ -188,7 +264,7 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window) ([]e
 	case len(body) > maxBody:
 		return nil, fail(evidence.ClassBadResponse, "response body is larger than %d bytes", maxBody)
 	}
-	return parse(body, grid)
+	return parse(body, grid, table)
 }
 
 // transportClass maps a failed request to timeout (deadline, cancellation) or unreachable.
@@ -206,13 +282,15 @@ type rangeResponse struct {
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
+			Metric map[string]string    `json:"metric"`
 			Values [][2]json.RawMessage `json:"values"`
 		} `json:"result"`
 	} `json:"data"`
 }
 
-// parse decodes a query_range body into the points of its one series that lie in w.
-func parse(body []byte, w evidence.Window) ([]evidence.Sample, *readError) {
+// parse decodes a query_range body into its series, keeping the points that
+// lie in w. Unless table is set, more than one series is an error.
+func parse(body []byte, w evidence.Window, table bool) ([]series, *readError) {
 	var r rangeResponse
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fail(evidence.ClassBadResponse, "decode response: %v", err)
@@ -220,29 +298,29 @@ func parse(body []byte, w evidence.Window) ([]evidence.Sample, *readError) {
 	if r.Status != "success" || r.Data.ResultType != "matrix" {
 		return nil, fail(evidence.ClassBadResponse, "response has status %q and result type %q, want success and matrix", r.Status, r.Data.ResultType)
 	}
-	switch len(r.Data.Result) {
-	case 0:
-		return nil, nil
-	case 1:
-	default:
-		return nil, fail(evidence.ClassMultipleSeries, "the query returned %d series, want one", len(r.Data.Result))
+	if n := len(r.Data.Result); n > 1 && !table {
+		return nil, fail(evidence.ClassMultipleSeries, "the query returned %d series, want one", n)
 	}
-	var out []evidence.Sample
-	for _, p := range r.Data.Result[0].Values {
-		var ts float64
-		var raw string
-		if json.Unmarshal(p[0], &ts) != nil || json.Unmarshal(p[1], &raw) != nil {
-			return nil, fail(evidence.ClassBadResponse, "malformed point %s", cut(string(p[0])+","+string(p[1])))
+	out := make([]series, 0, len(r.Data.Result))
+	for _, rs := range r.Data.Result {
+		sr := series{metric: rs.Metric}
+		for _, p := range rs.Values {
+			var ts float64
+			var raw string
+			if json.Unmarshal(p[0], &ts) != nil || json.Unmarshal(p[1], &raw) != nil {
+				return nil, fail(evidence.ClassBadResponse, "malformed point %s", cut(string(p[0])+","+string(p[1])))
+			}
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil && !errors.Is(err, strconv.ErrRange) { // out of range is ±Inf: not a number
+				return nil, fail(evidence.ClassBadResponse, "point value: %v", err)
+			}
+			at := time.UnixMilli(int64(ts * 1000))
+			if at.Before(w.Start) || at.After(w.End) {
+				continue
+			}
+			sr.samples = append(sr.samples, evidence.Sample{T: at, V: v})
 		}
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil && !errors.Is(err, strconv.ErrRange) { // out of range is ±Inf: not a number
-			return nil, fail(evidence.ClassBadResponse, "point value: %v", err)
-		}
-		at := time.UnixMilli(int64(ts * 1000))
-		if at.Before(w.Start) || at.After(w.End) {
-			continue
-		}
-		out = append(out, evidence.Sample{T: at, V: v})
+		out = append(out, sr)
 	}
 	return out, nil
 }

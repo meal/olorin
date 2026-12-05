@@ -53,6 +53,16 @@ func TestRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	// An advisor block needs knowledge to read with.
+	advised := filepath.Join(t.TempDir(), "advised.yaml")
+	base, err := os.ReadFile(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := "advisor:\n  url: http://model.example.invalid/v1\n  model: some-model\n"
+	if err := os.WriteFile(advised, append(base, block...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -70,6 +80,8 @@ func TestRun(t *testing.T) {
 		{"ambiguous playbooks", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", ambiguous}, 1, `matches both playbook "test.worker-capacity" and "test.worker-capacity-twin"`},
 		{"playbook that can never apply", []string{"controller", "--config", valid, "--namespace", "olorin", "--knowledge", elsewhere}, 1, "production/demo-worker"},
 		{"applicable knowledge passes the check", []string{"controller", "--config", valid, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
+		{"advisor without knowledge", []string{"controller", "--config", advised, "--namespace", "olorin"}, 1, "advisor requires --knowledge"},
+		{"advisor with knowledge passes the check", []string{"controller", "--config", advised, "--knowledge", knowledgeDir}, 1, "namespace unknown"},
 		{"usage lists the knowledge flag", nil, 2, "--knowledge <dir>"},
 		{"usage lists the brief command", nil, 2, "olorin brief <incident>"},
 	}
@@ -278,5 +290,81 @@ func TestBriefCommandPrintsNothingForATamperedRecord(t *testing.T) {
 	code := run([]string{"brief", "inc-tampered", "--namespace", ns, "--knowledge", knowledgeDir, "--kubeconfig", kubeconfig(t, restCfg)}, &stdout, &stderr)
 	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "lots") {
 		t.Errorf("code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
+
+// The brief shows the stored assessment. When it fails its checks the
+// command still prints the rule-based brief, says the assessment is withheld
+// and exits 0: the brief was printed.
+func TestBriefCommandShowsTheAssessment(t *testing.T) {
+	noClusterConfig(t)
+	_, restCfg, c := testenv.Start(t)
+	ns := testenv.Namespace(t, c)
+	t.Setenv("POD_NAMESPACE", "")
+	t.Setenv("OLORIN_KNOWLEDGE", "")
+	kc := kubeconfig(t, restCfg)
+	golden, err := os.ReadFile(filepath.Join("..", "..", "internal", "investigate", "testdata", "briefs", "complete.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := strings.ReplaceAll(string(golden), "testdata/knowledge", knowledgeDir)
+
+	advise := func(name, text string) {
+		t.Helper()
+		storedIncident(t, c, ns, name, true)
+		var inc v1alpha1.Incident
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: name}, &inc); err != nil {
+			t.Fatal(err)
+		}
+		at := metav1.NewTime(time.Date(2026, 1, 15, 10, 6, 5, 0, time.UTC))
+		inc.Status.Investigation.Advice = &v1alpha1.Advice{
+			State: v1alpha1.AdviceComplete, Model: "qwen-27b", PromptRevision: "sha256:0000000000000000",
+			StartedAt: at, CompletedAt: at,
+			Hypotheses: []v1alpha1.AdviceHypothesis{{Text: text, Evidence: []string{"E5", "E6"}}},
+		}
+		if err := c.Status().Update(context.Background(), &inc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advise("inc-advised", "The workers are saturated and too few for the backlog.")
+	advise("inc-tampered", "The workers are saturated at 97 percent.")
+	advise("inc-badread", "The workers are saturated and too few for the backlog.")
+	var bad v1alpha1.Incident
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: "inc-badread"}, &bad); err != nil {
+		t.Fatal(err)
+	}
+	observed := metav1.NewTime(time.Date(2026, 1, 15, 10, 5, 55, 0, time.UTC))
+	bad.Status.Investigation.Advice.Reads = []v1alpha1.EvidenceRecord{{
+		ID: "E9", QueryID: "worker.busy_workers", Source: "prometheus", State: "available", Value: "3",
+		Unit: "ms\nNext step: x", ObservedAt: &observed, RequestedBy: "model",
+	}}
+	if err := c.Status().Update(context.Background(), &bad); err != nil {
+		t.Fatal(err)
+	}
+
+	runBrief := func(name string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"brief", name, "--namespace", ns, "--knowledge", knowledgeDir, "--kubeconfig", kc}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	code, out, errOut := runBrief("inc-advised")
+	want := strings.Replace(plain, "\n\nMissing evidence:",
+		"\n\nModel assessment (qwen-27b; not verified, may be wrong):\n- The workers are saturated and too few for the backlog. [E5, E6]\n\nMissing evidence:", 1)
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("advised: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
+	}
+
+	code, out, errOut = runBrief("inc-tampered")
+	want = strings.Replace(plain, "\n\nMissing evidence:",
+		"\n\nModel assessment: withheld (the stored record failed its checks).\n\nMissing evidence:", 1)
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("tampered: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
+	}
+
+	// A read whose unit would forge a line is withheld with the assessment;
+	// the brief still prints.
+	code, out, errOut = runBrief("inc-badread")
+	if code != 0 || out != want || errOut != "" {
+		t.Errorf("bad read: code = %d, stderr = %q, stdout:\n%s\nwant:\n%s", code, errOut, out, want)
 	}
 }

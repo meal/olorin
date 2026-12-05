@@ -1,6 +1,6 @@
 // Package operator wires the webhook receiver, the Incident controller and,
-// with knowledge, the investigation controller into one controller-runtime
-// manager.
+// with knowledge, the investigation controller and, with an advisor, the
+// advice controller into one controller-runtime manager.
 package operator
 
 import (
@@ -26,6 +26,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/meal/olorin/api/v1alpha1"
+	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/collect/prom"
 	"github.com/meal/olorin/internal/config"
@@ -38,6 +39,9 @@ import (
 // leaderElectionID names the Lease that elects the controller.
 const leaderElectionID = "olorin-controller"
 
+// errAdvisorNeedsKnowledge: the advice controller reads the catalogue.
+var errAdvisorNeedsKnowledge = errors.New("advisor requires --knowledge")
+
 // Options configure New.
 type Options struct {
 	Namespace   string
@@ -49,6 +53,8 @@ type Options struct {
 	LeaderElect bool
 	Now         func() time.Time // nil → time.Now
 	// Knowledge enables the investigation controller; nil → no investigations.
+	// Config.Advisor additionally enables the advice controller and needs
+	// Knowledge.
 	Knowledge *investigate.Knowledge
 
 	// Registerer receives the receiver's and the investigation controller's
@@ -69,6 +75,9 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 	}
 	if opts.Config == nil {
 		return nil, errors.New("config is required")
+	}
+	if opts.Config.Advisor != nil && opts.Knowledge == nil {
+		return nil, errAdvisorNeedsKnowledge
 	}
 	if opts.WebhookAddr == "" {
 		opts.WebhookAddr = ":8080"
@@ -139,27 +148,54 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 	return mgr, nil
 }
 
-// setupInvestigation adds the investigation controller. Its Kubernetes reads
-// reach namespaces outside the manager's cache, so they use the API reader.
+// setupInvestigation adds the investigation controller and, with an advisor
+// configured, the advice controller; both read with the same sources and
+// count in the same metrics. Kubernetes reads reach namespaces outside the
+// manager's cache, so they use the API reader.
 func setupInvestigation(mgr ctrl.Manager, opts Options) error {
 	kubeSource := &kube.Source{Reader: mgr.GetAPIReader(), Now: opts.Now}
 	var promSource evidence.LiveSource = evidence.DisabledSource{Name: evidence.SourcePrometheus}
 	if p := opts.Config.Prometheus; p != nil {
 		promSource = &prom.Source{URL: p.URL, TokenFile: p.TokenFile}
 	}
+	sources := map[string]evidence.LiveSource{
+		evidence.SourcePrometheus: promSource,
+		evidence.SourceKubernetes: kubeSource,
+	}
+	metrics := investigate.NewMetrics(opts.Registerer)
 	r := &investigate.Reconciler{
 		Client:    mgr.GetClient(),
 		Config:    opts.Config,
 		Knowledge: opts.Knowledge,
-		Sources: map[string]evidence.LiveSource{
-			evidence.SourcePrometheus: promSource,
-			evidence.SourceKubernetes: kubeSource,
-		},
-		Timeline: kubeSource.Timeline,
-		Now:      opts.Now,
-		Metrics:  investigate.NewMetrics(opts.Registerer),
+		Sources:   sources,
+		Timeline:  kubeSource.Timeline,
+		Now:       opts.Now,
+		Metrics:   metrics,
 	}
-	return r.SetupWithManager(mgr)
+	if err := r.SetupWithManager(mgr); err != nil {
+		return err
+	}
+	a := opts.Config.Advisor
+	if a == nil {
+		return nil
+	}
+	advice := &investigate.AdviceReconciler{
+		Client:    mgr.GetClient(),
+		Config:    opts.Config,
+		Knowledge: opts.Knowledge,
+		Sources:   sources,
+		Advisor: &advisor.Client{
+			URL: a.URL, Model: a.Model, TokenFile: a.TokenFile,
+			Reasoning: advisor.Reasoning{Reads: a.Reasoning.Reads, Hypotheses: a.Reasoning.Hypotheses},
+		},
+		Budget:  a.Budget,
+		Now:     opts.Now,
+		Metrics: metrics,
+	}
+	if err := advice.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up advice controller: %w", err)
+	}
+	return nil
 }
 
 // webhookServer serves the receiver. It runs on every replica, not only the

@@ -163,12 +163,17 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 		return inv, n
 	}
 
-	svc, ok := r.service(inc)
+	svc, ok := configuredService(r.Config, inc)
 	if !ok {
 		return finish(v1alpha1.OutcomeNoTarget)
 	}
 	target := evidence.Target{Namespace: svc.Namespace, Service: svc.Name, Deployment: svc.Deployment}
 	inv.Target = &v1alpha1.InvestigationTarget{Namespace: target.Namespace, Deployment: target.Deployment}
+	// With a known target the window and catalogue are stored even when no
+	// playbook applies: the advice controller reads over them.
+	w := Window(inc.Spec.StartsAt.Time, started)
+	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
+	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
 
 	pb, err := playbook.Match(r.Knowledge.Playbooks, inc.Spec.AlertName, inc.Spec.Service)
 	if err != nil {
@@ -188,17 +193,14 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 		return finish(v1alpha1.OutcomeNoProcedure)
 	}
 
-	w := Window(inc.Spec.StartsAt.Time, started)
-	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
 	inv.Playbook = &v1alpha1.PlaybookRef{ID: pb.ID, Version: int32(pb.Version), Revision: pb.Revision}
-	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
 
 	evs := make([]evidence.Evidence, 0, len(pb.Evidence))
 	outcome := v1alpha1.OutcomeComplete
 	down := map[string]string{} // source → class of the failure that took it out of this run
 	for i, id := range pb.Evidence {
 		q, _ := r.Knowledge.Catalog.Query(id) // playbook.Load checked every ID
-		ev := r.collect(ctx, q, target, w, down)
+		ev := collect(ctx, r.Sources, r.queryTimeout, q, target, w, down)
 		ev.ID = "E" + strconv.Itoa(i+1)
 		if ev.State != evidence.StateAvailable {
 			outcome = v1alpha1.OutcomePartial
@@ -217,20 +219,28 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	return finish(outcome)
 }
 
-// service returns the configured target of the incident's service.
-func (r *Reconciler) service(inc *v1alpha1.Incident) (config.Service, bool) {
-	src, ok := r.Config.Source(inc.Spec.Source)
+// configuredService returns the configured target of the incident's service:
+// the only target either controller reads. Without configuration there is
+// none.
+func configuredService(cfg *config.Config, inc *v1alpha1.Incident) (config.Service, bool) {
+	if cfg == nil {
+		return config.Service{}, false
+	}
+	src, ok := cfg.Source(inc.Spec.Source)
 	if !ok {
 		return config.Service{}, false
 	}
 	return src.Service(inc.Spec.Service)
 }
 
-// collect answers one query. A query not started before the deadline is not
-// sent. Once a source is unreachable or times out, down holds its class and
-// its remaining queries in this run are not sent either. A query not sent is
-// recorded as not_attempted.
-func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
+// collect answers one query from sources, each read bounded by timeout (0 →
+// 5s). A query not started before ctx's deadline is not sent. Once a source
+// is unreachable or times out, down holds its class and its remaining
+// queries in this run are not sent either. A query not sent is recorded as
+// not_attempted. Both the investigation and the advice controller read
+// through it.
+func collect(ctx context.Context, sources map[string]evidence.LiveSource, timeout time.Duration,
+	q evidence.Query, t evidence.Target, w evidence.Window, down map[string]string) evidence.Evidence {
 	unsent := func(why string) evidence.Evidence {
 		return evidence.Evidence{
 			Source: q.Source, QueryID: q.ID, Unit: q.Unit, Start: w.Start, End: w.End,
@@ -243,11 +253,10 @@ func (r *Reconciler) collect(ctx context.Context, q evidence.Query, t evidence.T
 	if class, ok := down[q.Source]; ok {
 		return unsent("an earlier query to this source failed as " + class)
 	}
-	src, ok := r.Sources[q.Source]
+	src, ok := sources[q.Source]
 	if !ok || src == nil {
 		src = evidence.DisabledSource{Name: q.Source}
 	}
-	timeout := r.queryTimeout
 	if timeout <= 0 {
 		timeout = defaultQueryTimeout
 	}
@@ -300,13 +309,21 @@ func (r *Reconciler) timeline(ctx context.Context, t evidence.Target, w evidence
 	return out, state, nil
 }
 
-// record is the stored form of one measurement. Value and ObservedAt are set
-// only for available evidence; the error class only for an error.
+// record is the stored form of one measurement. Value (or Rows for a table)
+// and ObservedAt are set only for available evidence; the error class only
+// for an error.
 func record(e evidence.Evidence) v1alpha1.EvidenceRecord {
 	rec := v1alpha1.EvidenceRecord{ID: e.ID, QueryID: e.QueryID, Source: e.Source, State: string(e.State), Unit: e.Unit}
 	switch e.State {
 	case evidence.StateAvailable:
-		rec.Value = strconv.FormatFloat(e.Value, 'g', -1, 64)
+		if len(e.Rows) > 0 {
+			for _, r := range e.Rows {
+				rec.Rows = append(rec.Rows, v1alpha1.EvidenceRow{Label: r.Label, Value: formatNumber(r.Value)})
+			}
+			rec.Truncated = e.Truncated
+		} else {
+			rec.Value = formatNumber(e.Value)
+		}
 		if !e.ObservedAt.IsZero() {
 			at := metav1.NewTime(e.ObservedAt)
 			rec.ObservedAt = &at
@@ -316,6 +333,9 @@ func record(e evidence.Evidence) v1alpha1.EvidenceRecord {
 	}
 	return rec
 }
+
+// formatNumber is how a stored value is written; it parses back exactly.
+func formatNumber(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 
 // decisionRecord is the stored form of a decision; the hypothesis is cut to
 // v1alpha1.MaxHypothesis characters.

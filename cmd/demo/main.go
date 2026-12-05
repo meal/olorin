@@ -1,5 +1,7 @@
 // Command demo runs one role of the demo workload: the backend (a queue and a
-// connection pool with metrics) or one of its clients.
+// connection pool with metrics) or one of its clients. Two further roles work
+// with a language model's answers for the advisor scenarios: advisor-capture
+// records them and advisor-replay serves the recordings.
 package main
 
 import (
@@ -17,17 +19,26 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/demo"
 )
 
 const usage = `usage: demo backend [flags]
        demo worker|producer|reporting --backend <url> [flags]
+       demo advisor-capture --url <url> --model <name> --scenarios <dir> --out <dir> [flags]
+       demo advisor-replay --recordings <dir> [flags]
 
 roles:
   backend     serve the queue, the connection pool and /metrics
   worker      take messages, one pool connection each, and work on them
   producer    enqueue messages at a steady rate
   reporting   hold pool connections until stopped
+  advisor-capture
+              send the advisor scenarios to an OpenAI-compatible server and
+              write each request and answer to --out
+  advisor-replay
+              serve the recorded answers as an OpenAI-compatible server
 
 flags of backend:
   --listen <addr>        listen address (default :8080)
@@ -46,6 +57,19 @@ flags of reporting:
   --backend <url>        backend base URL (default $DEMO_BACKEND)
   --id <name>            connection holder (default $HOSTNAME)
   --connections <n>      pool connections to hold (default 19)
+
+flags of advisor-capture:
+  --url <url>            API base URL, e.g. http://host:11434/v1
+  --model <name>         model name sent with each request
+  --token-file <path>    file holding a bearer token (optional)
+  --reasoning-reads <level>       reasoning_effort for choosing reads (optional)
+  --reasoning-hypotheses <level>  reasoning_effort for hypotheses (optional)
+  --scenarios <dir>      directory of scenario files
+  --out <dir>            directory to write <scenario>.<step>.json into
+
+flags of advisor-replay:
+  --listen <addr>        listen address (default :8080)
+  --recordings <dir>     directory of recordings made by advisor-capture
 `
 
 const shutdownTimeout = 5 * time.Second
@@ -76,6 +100,9 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		poolSize, conns     int
 		work                time.Duration
 		rate                float64
+		capture             advisor.Client
+		scenarios, out      string
+		recordings          string
 	)
 	switch role {
 	case "backend":
@@ -92,6 +119,17 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		fs.StringVar(&backend, "backend", os.Getenv("DEMO_BACKEND"), "")
 		fs.StringVar(&id, "id", os.Getenv("HOSTNAME"), "")
 		fs.IntVar(&conns, "connections", 19, "")
+	case "advisor-capture":
+		fs.StringVar(&capture.URL, "url", "", "")
+		fs.StringVar(&capture.Model, "model", "", "")
+		fs.StringVar(&capture.TokenFile, "token-file", "", "")
+		fs.StringVar(&capture.Reasoning.Reads, "reasoning-reads", "", "")
+		fs.StringVar(&capture.Reasoning.Hypotheses, "reasoning-hypotheses", "", "")
+		fs.StringVar(&scenarios, "scenarios", "", "")
+		fs.StringVar(&out, "out", "", "")
+	case "advisor-replay":
+		fs.StringVar(&listen, "listen", ":8080", "")
+		fs.StringVar(&recordings, "recordings", "", "")
 	default:
 		return usageError(stderr, fmt.Sprintf("unknown command %q", role))
 	}
@@ -100,6 +138,12 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		return usageError(stderr, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	if role == "advisor-capture" {
+		return runCapture(ctx, &capture, scenarios, out, stderr)
+	}
+	if role == "advisor-replay" {
+		return runReplay(ctx, listen, recordings, stderr)
 	}
 	if role != "backend" {
 		if u, err := url.Parse(backend); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -113,7 +157,8 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		if poolSize <= 0 {
 			return usageError(stderr, "--pool-size must be positive")
 		}
-		err = serve(ctx, listen, demo.NewBackend(demo.Options{PoolSize: poolSize}).Handler())
+		err = serve(ctx, listen, demo.NewBackend(demo.Options{PoolSize: poolSize}).Handler(),
+			func(addr string) { slog.Info("demo backend listening", "addr", addr) })
 	case "worker":
 		if id == "" {
 			return usageError(stderr, "--id (or $HOSTNAME) is required")
@@ -140,6 +185,53 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	return 0
 }
 
+// runCapture checks the advisor-capture flags and runs the capture. The
+// server's address is never printed.
+func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, stderr io.Writer) int {
+	if err := config.CheckURL("--url", c.URL); err != nil {
+		return usageError(stderr, err.Error())
+	}
+	if c.Model == "" {
+		return usageError(stderr, "--model is required")
+	}
+	if err := config.CheckReasoning("--reasoning-reads", c.Reasoning.Reads); err != nil {
+		return usageError(stderr, err.Error())
+	}
+	if err := config.CheckReasoning("--reasoning-hypotheses", c.Reasoning.Hypotheses); err != nil {
+		return usageError(stderr, err.Error())
+	}
+	if scenarios == "" || out == "" {
+		return usageError(stderr, "--scenarios and --out are required")
+	}
+	if err := advisor.Capture(ctx, c, scenarios, out, stderr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "demo: advisor-capture: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stderr, "demo: advisor-capture wrote its exchanges to %s\n", out)
+	return 0
+}
+
+// runReplay serves the recordings in dir until ctx ends. The address it
+// listens on is printed once the port is open.
+func runReplay(ctx context.Context, listen, dir string, stderr io.Writer) int {
+	if dir == "" {
+		return usageError(stderr, "--recordings is required")
+	}
+	rec, err := advisor.LoadRecordings(dir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demo: advisor-replay: %v\n", err)
+		return 1
+	}
+	err = serve(ctx, listen, advisor.NewReplay(rec), func(addr string) {
+		_, _ = fmt.Fprintf(stderr, "demo: advisor-replay listening on %s with %d recordings\n", addr, len(rec))
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demo: advisor-replay: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func usageError(stderr io.Writer, msg string) int {
 	_, _ = fmt.Fprintf(stderr, "demo: %s\n%s", msg, usage)
 	return 2
@@ -147,8 +239,13 @@ func usageError(stderr io.Writer, msg string) int {
 
 // serve runs h on addr until ctx ends, then stops within shutdownTimeout.
 // Requests blocked in the backend are released by ending ctx, which every
-// request context derives from.
-func serve(ctx context.Context, addr string, h http.Handler) error {
+// request context derives from. announce is called with the bound address
+// once the port is open.
+func serve(ctx context.Context, addr string, h http.Handler, announce func(addr string)) error {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -156,8 +253,8 @@ func serve(ctx context.Context, addr string, h http.Handler) error {
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	slog.Info("demo backend listening", "addr", addr)
+	go func() { errc <- srv.Serve(l) }()
+	announce(l.Addr().String())
 	select {
 	case err := <-errc:
 		return err

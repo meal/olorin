@@ -3,12 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/evidence"
 )
 
 func TestRunUsageErrors(t *testing.T) {
@@ -32,6 +43,17 @@ func TestRunUsageErrors(t *testing.T) {
 		{"bad connections", []string{"reporting", "--backend", "http://b", "--connections", "-1"}, "--connections must be positive"},
 		{"bad pool size", []string{"backend", "--pool-size", "0"}, "--pool-size must be positive"},
 		{"stray argument", []string{"backend", "extra"}, `unexpected argument "extra"`},
+		{"capture without url", []string{"advisor-capture", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
+		{"capture with a bad url", []string{"advisor-capture", "--url", "model:11434", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
+		{"capture with an empty query", []string{"advisor-capture", "--url", "http://m/v1?", "--model", "m", "--scenarios", "s", "--out", "o"}, "--url: "},
+		{"capture without model", []string{"advisor-capture", "--url", "http://m", "--scenarios", "s", "--out", "o"}, "--model is required"},
+		{"capture without scenarios", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--out", "o"}, "--scenarios and --out are required"},
+		{"capture without out", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s"}, "--scenarios and --out are required"},
+		{"capture with a bad reasoning level", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s", "--out", "o", "--reasoning-reads", "Low"}, "--reasoning-reads"},
+		{"replay without recordings", []string{"advisor-replay"}, "--recordings is required"},
+		{"flag of replay on backend", []string{"backend", "--recordings", "r"}, "flag provided but not defined: -recordings"},
+		{"flag of capture on replay", []string{"advisor-replay", "--model", "m"}, "flag provided but not defined: -model"},
+		{"flag of capture on backend", []string{"backend", "--model", "m"}, "flag provided but not defined: -model"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,4 +138,192 @@ func TestBackendServesAndStopsOnSIGTERM(t *testing.T) {
 		t.Fatal("backend did not stop after SIGTERM")
 	}
 	<-blocked
+}
+
+// TestAdvisorCapture runs the capture role against a local server that
+// answers with constructed, schema-valid content: no reads, and one
+// hypothesis citing the first record the request offers.
+func TestAdvisorCapture(t *testing.T) {
+	firstID := regexp.MustCompile(`"enum":\["(E[0-9]+)"`)
+	var auth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		auth.Store(r.Header.Get("Authorization"))
+		content := `{"reads":[]}`
+		if m := firstID.FindSubmatch(body); m != nil {
+			content = `{"hypotheses":[{"text":"Workers wait.","evidence":["` + string(m[1]) + `"]}]}`
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL + "/v1", "--model", "some-model",
+		"--token-file", token, "--reasoning-reads", "low", "--reasoning-hypotheses", "medium",
+		"--scenarios", "../../testdata/advisor/scenarios", "--out", out}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr:\n%s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), srv.URL) || strings.Contains(stderr.String(), "secret") {
+		t.Errorf("stderr names the server or the token:\n%s", stderr.String())
+	}
+	for _, line := range []string{"a-scale reads: chose none\n", "a-scale hypotheses: kept 1, dropped 0\n",
+		"no-procedure hypotheses: skipped, no record is available\n"} {
+		if !strings.Contains(stderr.String(), line) {
+			t.Errorf("stderr lacks %q:\n%s", line, stderr.String())
+		}
+	}
+	if got := auth.Load(); got != "Bearer secret" {
+		t.Errorf("Authorization = %v", got)
+	}
+	// No reads were chosen, so no-procedure has nothing to explain.
+	var names []string
+	entries, _ := os.ReadDir(out)
+	for _, e := range entries {
+		names = append(names, e.Name())
+		data, err := os.ReadFile(filepath.Join(out, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), srv.URL) || strings.Contains(string(data), "secret") {
+			t.Errorf("%s names the server or the token", e.Name())
+		}
+	}
+	want := []string{"a-scale.hypotheses.json", "a-scale.reads.json", "b-pool.hypotheses.json", "b-pool.reads.json",
+		"c-prometheus-down.hypotheses.json", "c-prometheus-down.reads.json", "no-procedure.reads.json"}
+	if strings.Join(names, " ") != strings.Join(want, " ") {
+		t.Errorf("files = %v, want %v", names, want)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "a-scale.reads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"reasoning_effort": "low"`) || !strings.Contains(string(data), `"model": "some-model"`) {
+		t.Errorf("a-scale.reads.json lacks the configured model or reasoning:\n%s", data)
+	}
+}
+
+func TestAdvisorCaptureFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such model", http.StatusNotFound)
+	}))
+	defer srv.Close()
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL, "--model", "m",
+		"--scenarios", "../../testdata/advisor/scenarios", "--out", t.TempDir()}, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "bad_response") || strings.Contains(stderr.String(), srv.URL) {
+		t.Errorf("exit code %d, stderr:\n%s\nwant 1 and a bad_response error without the address", code, stderr.String())
+	}
+}
+
+// lineSignal is a stderr that closes ready once it has seen the line saying
+// where the role listens.
+type lineSignal struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	ready chan struct{}
+	done  bool
+}
+
+func (l *lineSignal) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf.Write(p)
+	if !l.done && strings.Contains(l.buf.String(), "listening on ") && strings.HasSuffix(l.buf.String(), "\n") {
+		l.done = true
+		close(l.ready)
+	}
+	return len(p), nil
+}
+
+func (l *lineSignal) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// TestAdvisorReplay starts the replay role on port 0 and asks it, with a
+// real client, for the answers recorded for each scenario.
+func TestAdvisorReplay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &lineSignal{ready: make(chan struct{})}
+	code := make(chan int, 1)
+	go func() {
+		code <- runContext(ctx, []string{"advisor-replay", "--listen", "127.0.0.1:0", "--recordings", "../../testdata/advisor/recordings"}, stderr)
+	}()
+	select {
+	case <-stderr.ready:
+	case c := <-code:
+		t.Fatalf("the role ended with exit code %d; stderr:\n%s", c, stderr.String())
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the role did not start; stderr:\n%s", stderr.String())
+	}
+	m := regexp.MustCompile(`listening on (\S+) with 8 recordings`).FindStringSubmatch(stderr.String())
+	if m == nil {
+		t.Fatalf("stderr does not name the address and the recordings:\n%s", stderr.String())
+	}
+	base := "http://" + m[1]
+
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("/healthz: status %d", resp.StatusCode)
+	}
+
+	// The scenario no-procedure: the model chose four reads.
+	in := advisor.Input{
+		Alert:    advisor.Alert{Name: "QueueConsumerLagHigh", Service: "demo-worker", Environment: "staging"},
+		Decision: "none",
+		Unread: []evidence.Query{{ID: "queue.oldest_message_age", Description: "Oldest message age"},
+			{ID: "worker.ready_replicas", Description: "Ready worker replicas"},
+			{ID: "queue.enqueue_rate", Description: "Average enqueue rate"},
+			{ID: "queue.dequeue_rate", Description: "Average dequeue rate"},
+			{ID: "database.connection_wait_p95", Description: "Database connection wait"}},
+		MaxReads: 4,
+	}
+	reads, aerr := (&advisor.Client{URL: base, Model: "m"}).ChooseReads(context.Background(), in)
+	if aerr != nil {
+		t.Fatalf("ChooseReads: %v", aerr)
+	}
+	if strings.Join(reads, " ") != "worker.ready_replicas queue.enqueue_rate queue.dequeue_rate database.connection_wait_p95" {
+		t.Errorf("reads = %v", reads)
+	}
+
+	cancel()
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Errorf("exit code %d, want 0; stderr:\n%s", c, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the role did not stop")
+	}
+}
+
+func TestAdvisorReplayFails(t *testing.T) {
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-replay", "--recordings", t.TempDir()}, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "no recordings") {
+		t.Errorf("exit code %d, stderr:\n%s\nwant 1 and a no-recordings error", code, stderr.String())
+	}
+	stderr.Reset()
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	code = runContext(context.Background(), []string{"advisor-replay", "--listen", held.Addr().String(), "--recordings", "../../testdata/advisor/recordings"}, &stderr)
+	if code != 1 {
+		t.Errorf("a bad listen address: exit code %d, want 1; stderr:\n%s", code, stderr.String())
+	}
 }

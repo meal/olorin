@@ -1,21 +1,33 @@
 #!/usr/bin/env bash
 # Acceptance run of the demo (run through `make demo-e2e`, which builds both
 # images first). Creates a throw-away kind cluster with its own kubeconfig,
-# runs the demo workload and a real Prometheus in it, installs the chart with
-# the demo knowledge and, for three situations measured live, posts the same
-# alert as a new episode and checks what the operator concluded:
+# runs the demo workload, a real Prometheus and demo-advisor (a server that
+# answers with the recorded answers of a real model) in it, installs the chart
+# with the demo knowledge and the Advisor pointed at demo-advisor and, for four
+# situations measured live, posts the same alert as a new episode and checks
+# what the operator concluded and what the model assessment added:
 #   A  workers are the bottleneck      -> propose scaling demo-worker
 #   B  the database is the bottleneck  -> read the pool's connections, no change
 #   C  Prometheus is down              -> Partial, no change
+#   D  the model server is down        -> as B; the assessment Failed
 # Before each alert it waits until Prometheus measures that scenario's
 # symptom, never for a fixed time. Assertions are on outcomes, decisions,
-# evidence states and brief lines, never on measured values.
+# evidence states, the stored assessment and brief lines, never on measured
+# values.
+#
+# With ADVISOR_URL and ADVISOR_MODEL set (and optionally
+# ADVISOR_REASONING_READS and ADVISOR_REASONING_HYPOTHESES) the Advisor uses
+# that OpenAI-compatible server instead; it must be reachable from inside the
+# kind node. Then only states, cited records and that a Complete assessment
+# holds a hypothesis are asserted, never the model's text or the number of
+# its hypotheses, and scenario D is skipped.
 #
 # The cluster is deleted on exit, also on failure and on Ctrl-C; with
 # KEEP_CLUSTER=1 it is kept and the commands to use and delete it are printed.
 # DEMO_E2E_BREAK=action turns the reporting job on before scenario A, so A
-# must fail (proves the checks can fail). ~/.kube/config is never read or
-# written.
+# must fail; DEMO_E2E_BREAK=advice starts demo-advisor with no recordings, so
+# A must fail on the assessment (both prove the checks can fail).
+# ~/.kube/config is never read or written.
 set -euo pipefail
 
 NAME=demo-e2e
@@ -37,6 +49,7 @@ KIND_VERSION=v0.33.0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KNOWLEDGE="$ROOT/examples/demo/knowledge"
 MANIFESTS="$ROOT/examples/demo/manifests"
+RECORDINGS="$ROOT/testdata/advisor/recordings"
 WORK="$(mktemp -d)"
 export KUBECONFIG="$WORK/kubeconfig"
 PF_PID=""
@@ -52,9 +65,21 @@ BREAK="${DEMO_E2E_BREAK:-}"
 install_cleanup
 
 case "$BREAK" in
-"" | action) ;;
-*) echo "$NAME: DEMO_E2E_BREAK must be empty or 'action', got '$BREAK'" >&2; exit 2 ;;
+"" | action | advice) ;;
+*) echo "$NAME: DEMO_E2E_BREAK must be empty, 'action' or 'advice', got '$BREAK'" >&2; exit 2 ;;
 esac
+
+# The Advisor: demo-advisor's recorded answers, or a live server.
+LIVE="${ADVISOR_URL:-}"
+if [ -n "$LIVE" ]; then
+  [ -n "${ADVISOR_MODEL:-}" ] || { echo "$NAME: ADVISOR_URL is set but ADVISOR_MODEL is not" >&2; exit 2; }
+  [ "$BREAK" != advice ] || { echo "$NAME: DEMO_E2E_BREAK=advice breaks demo-advisor, which ADVISOR_URL replaces" >&2; exit 2; }
+  ADV_URL=$ADVISOR_URL
+  ADV_MODEL=$ADVISOR_MODEL
+else
+  ADV_URL=http://demo-advisor.$DEMO_NAMESPACE.svc:8080
+  ADV_MODEL=recorded
+fi
 
 # on_keep runs when KEEP_CLUSTER=1 leaves the cluster: it brings the workload
 # back to its default (Prometheus up, reporting off; scenario C ends with the
@@ -65,7 +90,9 @@ on_keep() {
     echo "$NAME: could not scale prometheus back to 1" >&2
   kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-reporting --replicas=0 --request-timeout=20s >/dev/null 2>&1 ||
     echo "$NAME: could not scale demo-reporting back to 0" >&2
-  echo "$NAME: Prometheus is scaled back to 1 and demo-reporting to 0."
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-advisor --replicas=1 --request-timeout=20s >/dev/null 2>&1 ||
+    echo "$NAME: could not scale demo-advisor back to 1" >&2
+  echo "$NAME: Prometheus and demo-advisor are scaled back to 1 and demo-reporting to 0."
   echo "List the Incidents with:"
   printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.meal.github.io\n' "$KUBECONFIG" "$NAMESPACE"
   echo "Print the brief of one with:"
@@ -75,11 +102,17 @@ on_keep() {
 diagnostics() {
   echo "---- diagnostics ----" >&2
   kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
+  echo "-- advice --" >&2
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json 2>/dev/null |
+    jq -r '.items[] | "\(.metadata.name): \(.status.investigation.advice // {} | {state, errorClass,
+      reads: [.reads[]? | {id, queryID, state, errorClass, requestedBy}], hypotheses: ([.hypotheses[]?] | length), dropped} | tojson)"' >&2 || true
   kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
   kubectl -n "$NAMESPACE" describe pods >&2 || true
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/name=olorin --tail=200 >&2 || true
   kubectl -n "$DEMO_NAMESPACE" get deployments,pods,events -o wide >&2 || true
   kubectl -n "$DEMO_NAMESPACE" logs deploy/demo-backend --tail=50 >&2 || true
+  kubectl -n "$DEMO_NAMESPACE" logs -l app=demo-advisor --tail=50 >&2 || true
+  kubectl -n "$DEMO_NAMESPACE" logs -l app=demo-advisor --tail=50 --previous >&2 2>/dev/null || true
   kubectl -n "$MONITORING_NAMESPACE" get deployments,pods,events -o wide >&2 || true
   kubectl -n "$MONITORING_NAMESPACE" logs deploy/prometheus --tail=50 >&2 || true
   echo "---- end diagnostics ----" >&2
@@ -245,6 +278,87 @@ proposes_target() {
 }
 
 brief_lacks() { ! grep -qE -- "$1" "$WORK/brief.out" || fail "the brief has '$1': $(cat "$WORK/brief.out")"; }
+brief_has() { grep -qE -- "$1" "$WORK/brief.out" || fail "the brief lacks '$1': $(cat "$WORK/brief.out")"; }
+
+# --- the model assessment ------------------------------------------------------
+# SCEN names the scenario in failure messages. The assessment is written after
+# the rest of the investigation, so await_advice polls for it and then keeps
+# the investigation as JSON in $WORK/investigation.json for the checks.
+SCEN=""
+advised() { [ -n "$(investigation .advice.state)" ]; }
+inv() { jq -r "$@" "$WORK/investigation.json"; }
+advice_summary() {
+  inv '.advice | "state=\(.state) errorClass=\(.errorClass // "") reads=[\([.reads[]? |
+    "\(.id) \(.queryID) \(.state)\(if .errorClass then " (\(.errorClass))" else "" end) by \(.requestedBy)"] | join(", "))]" +
+    " hypotheses=\([.hypotheses[]?] | length) dropped=\(.dropped // 0)"'
+}
+await_advice() {
+  local t=$SECONDS
+  # Above the 90 s default budget.
+  wait_for "status.investigation.advice on $INC" 150 advised
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o json |
+    jq '.status.investigation' >"$WORK/investigation.json" || fail "cannot read the investigation of $INC"
+  ok "the assessment is stored after $((SECONDS - t))s: $(advice_summary)"
+}
+
+# advice_state STATE...: the assessment's state is one of STATE.
+advice_state() {
+  local got want
+  got="$(inv '.advice.state')"
+  for want in "$@"; do [ "$got" = "$want" ] && return 0; done
+  fail "scenario $SCEN: want advice state $*, have $(advice_summary)"
+}
+
+# cited_available: every record a hypothesis cites is an available record of
+# the investigation or of the assessment's own reads.
+cited_available() {
+  local bad
+  bad="$(inv '([.evidence[]?, .advice.reads[]?] | map(select(.state == "available") | .id)) as $ok
+    | [.advice.hypotheses[]?.evidence[] | select(. as $id | $ok | any(. == $id) | not)] | unique | join(" ")')"
+  [ -z "$bad" ] || fail "scenario $SCEN: hypotheses cite records that are not available: $bad; $(advice_summary)"
+  ok "every record the assessment cites is available"
+}
+
+# recorded RECORDING: with demo-advisor, the stored hypotheses are exactly the
+# recorded answer's, text and cited records. Not checked against a live model.
+recorded() {
+  [ -z "$LIVE" ] || return 0
+  local want got
+  want="$(jq -c '.response.choices[0].message.content | fromjson | .hypotheses | map({text, evidence})' "$RECORDINGS/$1.hypotheses.json")" ||
+    fail "cannot read $RECORDINGS/$1.hypotheses.json"
+  got="$(jq -c '[.advice.hypotheses[]? | {text, evidence}]' "$WORK/investigation.json")"
+  [ "$got" = "$want" ] || fail "scenario $SCEN: stored hypotheses $got, want the recorded $want"
+  ok "the stored hypotheses are the recorded answer $1"
+}
+
+# hypothesized: a Complete assessment holds at least one hypothesis. The
+# recorded answers are compared whole; this is what a live model is held to.
+hypothesized() {
+  [ "$(inv '[.advice.hypotheses[]?] | length')" -ge 1 ] ||
+    fail "scenario $SCEN: a Complete assessment without hypotheses: $(advice_summary)"
+  ok "the assessment holds at least one hypothesis"
+}
+
+# assessment_shown: the brief has the assessment's header and every stored
+# hypothesis.
+assessment_shown() {
+  grep -qxF "Model assessment ($ADV_MODEL; not verified, may be wrong):" "$WORK/brief.out" ||
+    fail "the brief has no model assessment header: $(cat "$WORK/brief.out")"
+  local text
+  while IFS= read -r text; do
+    grep -qF -- "- $text [" "$WORK/brief.out" || fail "the brief does not show the hypothesis '$text': $(cat "$WORK/brief.out")"
+  done < <(inv '.advice.hypotheses[]?.text')
+}
+
+# playbook_read: the assessment's first read is the operator's read of the
+# pool's connections by client, available; sets E_POOL to its ID.
+E_POOL=""
+playbook_read() {
+  [ "$(inv '.advice.reads[0] | "\(.queryID)|\(.requestedBy)|\(.state)"')" = \
+    "database.pool_connections_by_client|playbook|available" ] ||
+    fail "scenario $SCEN: the first read is not the playbook's available read of database.pool_connections_by_client: $(advice_summary)"
+  E_POOL="$(inv '.advice.reads[0].id')"
+}
 
 # ---------------------------------------------------------------------------
 
@@ -263,7 +377,22 @@ load_image "$DEMO_IMAGE"
 for ns in "$NAMESPACE" "$DEMO_NAMESPACE" "$MONITORING_NAMESPACE"; do
   kubectl create namespace "$ns"
 done
-kubectl apply -f "$MANIFESTS/demo.yaml" -f "$MANIFESTS/prometheus.yaml"
+if [ "$BREAK" = advice ]; then
+  # demo-advisor reads an empty directory instead of the recordings: it
+  # refuses to start, so the operator cannot reach a model.
+  echo "DEMO_E2E_BREAK=advice: demo-advisor gets no recordings; scenario A must fail on the assessment"
+  kubectl create --dry-run=client -o json -f "$MANIFESTS/demo.yaml" |
+    jq 'def broken: if .kind == "Deployment" and .metadata.name == "demo-advisor" then
+          .spec.template.spec |= (.volumes = [{name: "empty", emptyDir: {}}]
+            | .containers[0].args = ["advisor-replay", "--listen=:8080", "--recordings=/empty"]
+            | .containers[0].volumeMounts = [{name: "empty", mountPath: "/empty"}])
+        else . end;
+        if .kind == "List" then .items |= map(broken) else broken end' >"$WORK/demo.json" ||
+    fail "cannot write the broken demo manifest"
+  kubectl apply -f "$WORK/demo.json" -f "$MANIFESTS/prometheus.yaml"
+else
+  kubectl apply -f "$MANIFESTS/demo.yaml" -f "$MANIFESTS/prometheus.yaml"
+fi
 kubectl -n "$NAMESPACE" create secret generic olorin-tokens --from-literal="$SOURCE=$TOKEN"
 
 cat >"$WORK/values.yaml" <<VALUES
@@ -288,7 +417,17 @@ config:
   evidence:
     prometheus:
       url: http://prometheus.$MONITORING_NAMESPACE.svc:9090
+  advisor:
+    url: $(jq -n --arg v "$ADV_URL" '$v')
+    model: $(jq -n --arg v "$ADV_MODEL" '$v')
 VALUES
+if [ -n "${ADVISOR_REASONING_READS:-}${ADVISOR_REASONING_HYPOTHESES:-}" ]; then
+  echo "    reasoning:" >>"$WORK/values.yaml"
+  [ -z "${ADVISOR_REASONING_READS:-}" ] ||
+    echo "      reads: $(jq -n --arg v "$ADVISOR_REASONING_READS" '$v')" >>"$WORK/values.yaml"
+  [ -z "${ADVISOR_REASONING_HYPOTHESES:-}" ] ||
+    echo "      hypotheses: $(jq -n --arg v "$ADVISOR_REASONING_HYPOTHESES" '$v')" >>"$WORK/values.yaml"
+fi
 helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
   -f "$WORK/values.yaml" \
   --set-file "knowledge.queries=$KNOWLEDGE/queries.yaml" \
@@ -296,7 +435,9 @@ helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
   --wait --timeout 180s ||
   fail "helm install"
 
-for d in demo-backend demo-worker demo-producer demo-reporting; do
+DEMO_DEPLOYMENTS="demo-backend demo-worker demo-producer demo-reporting"
+[ "$BREAK" = advice ] || DEMO_DEPLOYMENTS+=" demo-advisor"
+for d in $DEMO_DEPLOYMENTS; do
   kubectl -n "$DEMO_NAMESPACE" rollout status "deployment/$d" --timeout=180s ||
     fail "the $d Deployment did not roll out"
 done
@@ -306,7 +447,16 @@ kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeou
 kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
   fail "the operator did not roll out"
 ok "the operator, the demo workload and Prometheus are running ($((SECONDS - RUN_START))s)"
+if [ -n "$LIVE" ]; then
+  echo "the Advisor uses the model $ADV_MODEL at the address in ADVISOR_URL"
+elif [ "$BREAK" = advice ]; then
+  echo "DEMO_E2E_BREAK=advice: demo-advisor has no recordings; A must fail on the assessment"
+else
+  ok "the Advisor uses demo-advisor's recorded answers"
+fi
 start_pf
+# The catalogue entries the model may choose besides the playbook's.
+wait_symptoms 120 "database.pool_connections_in_use finite" "worker.busy_workers finite"
 
 if [ "$BREAK" = action ]; then
   echo "DEMO_E2E_BREAK=action: turning the reporting job on before scenario A; A must fail"
@@ -343,6 +493,8 @@ ok "outcome Complete, all eight evidence records available"
 [ "$(investigation .timelineState)" = Complete ] ||
   fail "scenario A: timelineState is '$(investigation .timelineState)', want Complete"
 ok "timelineState is Complete"
+SCEN=A
+await_advice
 brief
 # The target must be on the proposal itself: the evidence links name the
 # Deployment in every brief.
@@ -350,6 +502,17 @@ proposes_target "$WORK/brief.out" ||
   fail "the brief's Next step line does not propose a change to $DEMO_NAMESPACE/demo-worker: $(cat "$WORK/brief.out")"
 brief_lacks '^Notice:'
 ok "the brief proposes the change to $DEMO_NAMESPACE/demo-worker and prints no notice"
+advice_state Complete
+[ "$(inv '[.advice.reads[]? | select(.requestedBy == "playbook")] | length')" = 0 ] ||
+  fail "scenario A: an action decision has no playbook read, have: $(advice_summary)"
+ok "advice Complete, no playbook read"
+hypothesized
+cited_available
+recorded a-scale
+[ "$(inv '.decision | "\(.kind) \(.actionID)"')" = "action demo.scale-worker" ] ||
+  fail "scenario A: after the assessment the decision is $(inv '.decision | tojson'), want action demo.scale-worker"
+assessment_shown
+ok "the decision is still action demo.scale-worker; the brief shows the model assessment and still proposes the change"
 DUR_A=$((SECONDS - T))
 echo "=== Scenario A passed in ${DUR_A}s ==="
 
@@ -373,11 +536,34 @@ fire Firing,Resolved
 ok "the decision is query database.pool_connections_by_client, blocked by database.connection_wait_p95"
 [ "$(investigation .outcome)" = Complete ] || fail "scenario B: outcome is '$(investigation .outcome)', want Complete"
 ok "outcome Complete"
+SCEN=B
+await_advice
 brief
 grep '^Next step:' "$WORK/brief.out" | grep -qF 'Database pool connections by client' ||
   fail "the brief's Next step line does not read the pool's connections: $(cat "$WORK/brief.out")"
 brief_lacks 'Proposed change'
 ok "the brief's next step reads the pool's connections by client; no change proposed"
+advice_state Complete
+playbook_read
+# Captured first: under pipefail an early exit of grep -q could fail jq.
+labels="$(inv '.advice.reads[0].rows[]?.label')"
+grep -qx reporting <<<"$labels" ||
+  fail "scenario B: $E_POOL has no row labelled reporting: $(inv '.advice.reads[0].rows | tojson')"
+ok "advice Complete; the first read is the playbook's $E_POOL database.pool_connections_by_client, available, with a row labelled reporting"
+[ "$(jq -r --arg id "$E_POOL" '[.advice.hypotheses[]? | select(any(.evidence[]; . == $id))] | length' "$WORK/investigation.json")" -ge 1 ] ||
+  fail "scenario B: no hypothesis cites $E_POOL: $(inv '.advice.hypotheses | tojson')"
+ok "a hypothesis cites $E_POOL"
+hypothesized
+cited_available
+recorded b-pool
+[ "$(inv '.decision | "\(.kind) \(.queryID) \(.failedCondition)"')" = \
+  "query database.pool_connections_by_client database.connection_wait_p95" ] ||
+  fail "scenario B: after the assessment the decision is $(inv '.decision | tojson')"
+grep -E '^- Database pool connections by client: ' "$WORK/brief.out" | grep -E '(: |, )reporting [0-9]' |
+  grep -qF "[$E_POOL] (read because the playbook asked)" ||
+  fail "the brief has no fact of $E_POOL with the reporting row: $(cat "$WORK/brief.out")"
+assessment_shown
+ok "the decision is unchanged; the brief shows the table fact $E_POOL and the model assessment"
 DUR_B=$((SECONDS - T))
 echo "=== Scenario B passed in ${DUR_B}s ==="
 
@@ -409,6 +595,8 @@ printf '%s\n' "$PROM_RECORDS" | grep -qE '\|error\|(unreachable|timeout)$' ||
 ok "worker.ready_replicas available; every Prometheus record is an error (unreachable, timeout or not_attempted)"
 [ "$(investigation .decision.kind)" = query ] || fail "scenario C: want a query decision, got $(decision)"
 ok "the decision is a query, not an action ($(decision))"
+SCEN=C
+await_advice
 brief
 awk '/^Missing evidence:/ { in_section = 1; next } in_section && /^$/ { exit } in_section' \
   "$WORK/brief.out" >"$WORK/missing.out"
@@ -419,7 +607,53 @@ for rec in $PROM_RECORDS; do
 done
 brief_lacks 'Proposed change'
 ok "the brief lists every Prometheus record under Missing evidence and proposes no change"
+advice_state Complete NoEvidence
+cited_available
+recorded c-prometheus-down
+ok "advice $(inv '.advice.state'); it rests on no record that is not available"
 DUR_C=$((SECONDS - T))
 echo "=== Scenario C passed in ${DUR_C}s ==="
 
-echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, total $((SECONDS - RUN_START))s)"
+# --- D: the model server is down -----------------------------------------------
+echo "=== Scenario D: the model server is down ==="
+T=$SECONDS
+if [ -n "$LIVE" ]; then
+  echo "scenario D stops demo-advisor, which ADVISOR_URL replaces: skipped"
+  DUR_D=skipped
+else
+  resolve Resolved,Resolved,Resolved
+  # Prometheus comes back with empty storage; the reporting job is still on.
+  kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=1
+  kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeout=180s ||
+    fail "Prometheus did not come back"
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-advisor --replicas=0
+  advisor_gone() {
+    local pods
+    pods="$(kubectl -n "$DEMO_NAMESPACE" get pods -l app=demo-advisor -o name)" || return 1
+    [ -z "$pods" ]
+  }
+  wait_for "the demo-advisor pod to be gone" 120 advisor_gone
+  ok "demo-advisor is scaled to zero and its pod is gone"
+  wait_symptoms 300 "queue.oldest_message_age > 30" "database.connection_wait_p95 > 100"
+  fire Firing,Resolved,Resolved,Resolved
+  [ "$(investigation .decision.kind)" = query ] &&
+    [ "$(investigation .decision.queryID)" = database.pool_connections_by_client ] ||
+    fail "scenario D: want decision query database.pool_connections_by_client, got $(decision)"
+  ok "the decision is query database.pool_connections_by_client"
+  SCEN=D
+  await_advice
+  advice_state Failed
+  case "$(inv '.advice.errorClass')" in
+  unreachable | timeout) ;;
+  *) fail "scenario D: want advice error class unreachable or timeout, have $(advice_summary)" ;;
+  esac
+  playbook_read
+  ok "advice Failed ($(inv '.advice.errorClass')); the playbook's read $E_POOL is stored and available"
+  brief
+  brief_has '^Model assessment: not available \('
+  ok "the brief says the model assessment is not available"
+  DUR_D="$((SECONDS - T))s"
+fi
+echo "=== Scenario D: ${DUR_D} ==="
+
+echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, total $((SECONDS - RUN_START))s)"

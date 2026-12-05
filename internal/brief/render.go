@@ -3,6 +3,7 @@ package brief
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -21,7 +22,108 @@ var number = regexp.MustCompile(`\b\d+(\.\d+)?\b`)
 // references none, may hold none.
 func Numbers(text string) []string { return number.FindAllString(text, -1) }
 
+// gluedNumber matches an ASCII digit run that starts a token and runs straight
+// into a letter: "3x", "2nd", "10ms". A letter before the digits ("p95",
+// "E9") makes a name and does not match.
+var gluedNumber = regexp.MustCompile(`(^|[^A-Za-z0-9_])[0-9]+[A-Za-z]`)
+
+// wordToken matches a run of ASCII label characters; underscoreDigits a
+// digit run joined to an underscore within one.
+var (
+	wordToken        = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	underscoreDigits = regexp.MustCompile(`[0-9]_|_[0-9]`)
+)
+
+// underscoreNumber reports whether a token of text that does not start with a
+// letter joins digits with an underscore: "1_000", "3_workers", "10_". A
+// token starting with a letter is a name ("p95_wait", "wait_p95").
+func underscoreNumber(text string) bool {
+	for _, tok := range wordToken.FindAllString(text, -1) {
+		if c := tok[0]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && underscoreDigits.MatchString(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// FreeOfNumbers reports whether model-written text states no number at all:
+// Numbers finds none, no digit is glued to a following letter or, outside a
+// name, to an underscore, and no rune outside ASCII is a number (fullwidth or
+// Arabic-Indic digits, "½", "Ⅻ"). Row labels the text may name are removed
+// before calling it (StripLabels).
+func FreeOfNumbers(text string) bool {
+	if len(Numbers(text)) > 0 || gluedNumber.MatchString(text) || underscoreNumber(text) {
+		return false
+	}
+	return !strings.ContainsFunc(text, func(r rune) bool { return r > unicode.MaxASCII && unicode.IsNumber(r) })
+}
+
 func formatValue(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// StripLabels removes the row labels of the table records in ev from text,
+// longest label first, so that digits inside a label ("worker-2") are not read
+// as measurements. A label is removed only where it stands as a whole token:
+// not preceded by a label character, and not followed by a label character
+// other than "."; a "." after it ends the token only when no letter or digit
+// follows, so a sentence may end with a label but "5.5" is not the label "5"
+// followed by ".5". Each removed label becomes a space. A label without an
+// ASCII letter ("5", "10-2") is never removed: it would hide a number.
+func StripLabels(text string, ev []evidence.Evidence) string {
+	var labels []string
+	for _, e := range ev {
+		if !isTable(e) {
+			continue
+		}
+		for _, r := range e.Rows {
+			if hasLetter(r.Label) {
+				labels = append(labels, r.Label)
+			}
+		}
+	}
+	sort.SliceStable(labels, func(i, j int) bool { return len(labels[i]) > len(labels[j]) })
+	for _, l := range labels {
+		text = stripToken(text, l)
+	}
+	return text
+}
+
+func hasLetter(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' })
+}
+
+func alnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// stripToken replaces each whole-token occurrence of label in text with a space.
+func stripToken(text, label string) string {
+	var out strings.Builder
+	i := 0
+	for {
+		j := strings.Index(text[i:], label)
+		if j < 0 {
+			out.WriteString(text[i:])
+			return out.String()
+		}
+		start, end := i+j, i+j+len(label)
+		whole := start == 0 || !evidence.IsLabelChar(rune(text[start-1]))
+		if whole && end < len(text) {
+			switch c := text[end]; {
+			case c == '.':
+				whole = end+1 >= len(text) || !alnum(text[end+1])
+			case alnum(c) || c == '_' || c == ':' || c == '/' || c == '-':
+				whole = false
+			}
+		}
+		out.WriteString(text[i:start])
+		if whole {
+			out.WriteByte(' ')
+		} else {
+			out.WriteString(label)
+		}
+		i = end
+	}
+}
 
 // Validate checks that the brief says nothing it cannot back: every reference
 // resolves, facts rest on available evidence, free text holds no number that
@@ -34,6 +136,7 @@ func Validate(b Brief) error {
 	}
 	checkText := func(what, text string, refs []string, needAvailable bool) error {
 		allowed := map[string]bool{}
+		var cited []evidence.Evidence
 		for _, ref := range refs {
 			e, ok := byID[ref]
 			if !ok {
@@ -43,10 +146,16 @@ func Validate(b Brief) error {
 				return fmt.Errorf("%s rests on evidence %s, which is %s", what, ref, e.State)
 			}
 			if e.State == evidence.StateAvailable {
-				allowed[formatValue(e.Value)] = true
+				if !isTable(e) {
+					allowed[formatValue(e.Value)] = true // a table's own Value is zero and means nothing
+				}
+				for _, r := range e.Rows {
+					allowed[formatValue(r.Value)] = true
+				}
+				cited = append(cited, e)
 			}
 		}
-		for _, tok := range Numbers(text) {
+		for _, tok := range Numbers(StripLabels(text, cited)) {
 			if !allowed[tok] {
 				return fmt.Errorf("%s contains the number %s, which is not a referenced measurement: %q", what, tok, text)
 			}
@@ -61,8 +170,24 @@ func Validate(b Brief) error {
 			}
 		}
 	}
+	for _, e := range b.Evidence {
+		if !isTable(e) {
+			continue
+		}
+		for _, r := range e.Rows {
+			if !evidence.ValidLabel(r.Label) {
+				return fmt.Errorf("evidence %s has the row label %q, which is empty, longer than %d bytes or has characters outside %s",
+					e.ID, r.Label, evidence.MaxLabel, evidence.LabelChars)
+			}
+		}
+	}
 	if err := checkText("impact", b.Impact.Label, b.Impact.EvidenceRefs, true); err != nil {
 		return err
+	}
+	for _, ref := range b.Impact.EvidenceRefs {
+		if isTable(byID[ref]) {
+			return fmt.Errorf("impact references %s, a table", ref)
+		}
 	}
 	if n := len(b.Impact.EvidenceRefs); n != 0 && n != 2 {
 		return fmt.Errorf("impact must reference baseline and symptom evidence, or none; got %d", n)
@@ -80,6 +205,12 @@ func Validate(b Brief) error {
 			return err
 		}
 	}
+	if err := validateAssessment(b, byID); err != nil {
+		return err
+	}
+	// Records read for the assessment may fail without touching the
+	// decision: only the investigation's own count against an action.
+	var ownMissing []string
 	for _, id := range b.MissingEvidence {
 		e, ok := byID[id]
 		if !ok {
@@ -88,22 +219,30 @@ func Validate(b Brief) error {
 		if e.State == evidence.StateAvailable {
 			return fmt.Errorf("evidence %s is listed as missing but is available", id)
 		}
+		if e.RequestedBy == "" {
+			ownMissing = append(ownMissing, id)
+		}
 	}
 	if err := checkText("next step", b.NextStep.Summary, nil, false); err != nil {
 		return err
 	}
 	switch b.NextStep.Kind {
 	case playbook.StepAction:
+		own := 0
 		for _, e := range b.Evidence {
+			if e.RequestedBy != "" {
+				continue
+			}
+			own++
 			if e.State != evidence.StateAvailable {
 				return fmt.Errorf("an action cannot be proposed while evidence %s is %s", e.ID, e.State)
 			}
 		}
 		switch {
-		case len(b.Evidence) == 0:
+		case own == 0:
 			return fmt.Errorf("an action cannot be proposed without evidence")
-		case len(b.MissingEvidence) > 0:
-			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", b.MissingEvidence)
+		case len(ownMissing) > 0:
+			return fmt.Errorf("an action cannot be proposed while evidence is missing: %v", ownMissing)
 		case b.NextStep.Withheld:
 			if b.NextStep.ID == "" || b.NextStep.Action != nil || b.NextStep.Verify != nil {
 				return fmt.Errorf("a withheld action must name its ID and carry no typed action or verification")
@@ -146,6 +285,50 @@ func Validate(b Brief) error {
 	return nil
 }
 
+// validateAssessment checks the model's text like the rest of the brief, but
+// stricter about numbers: it may state none at all, not even one of a record
+// it cites (row labels apart). Each hypothesis cites available records, and
+// each record read for the assessment names who asked for it.
+func validateAssessment(b Brief, byID map[string]evidence.Evidence) error {
+	for _, e := range b.Evidence {
+		switch e.RequestedBy {
+		case "", RequestedByPlaybook, RequestedByModel:
+		default:
+			return fmt.Errorf("evidence %s was requested by %q", e.ID, e.RequestedBy)
+		}
+	}
+	a := b.Assessment
+	if a == nil {
+		return nil
+	}
+	if a.Withheld && (a.Unavailable != "" || len(a.Hypotheses) > 0) {
+		return fmt.Errorf("a withheld assessment shows nothing")
+	}
+	if a.Unavailable != "" && len(a.Hypotheses) > 0 {
+		return fmt.Errorf("an unavailable assessment holds hypotheses")
+	}
+	for _, h := range a.Hypotheses {
+		if len(h.EvidenceRefs) == 0 {
+			return fmt.Errorf("assessment %q cites no evidence", h.Text)
+		}
+		var cited []evidence.Evidence
+		for _, ref := range h.EvidenceRefs {
+			e, ok := byID[ref]
+			if !ok {
+				return fmt.Errorf("assessment references unknown evidence %s", ref)
+			}
+			if e.State != evidence.StateAvailable {
+				return fmt.Errorf("assessment rests on evidence %s, which is %s", ref, e.State)
+			}
+			cited = append(cited, e)
+		}
+		if !FreeOfNumbers(StripLabels(h.Text, cited)) {
+			return fmt.Errorf("assessment states a number: %q", h.Text)
+		}
+	}
+	return nil
+}
+
 // Render validates the brief and renders it as plain text. All times are UTC.
 func Render(b Brief) (string, error) {
 	if err := Validate(b); err != nil {
@@ -162,7 +345,20 @@ func Render(b Brief) (string, error) {
 		}
 		return " [" + strings.Join(ids, ", ") + "]"
 	}
-	measured := func(e evidence.Evidence) string { return formatValue(e.Value) + " " + e.Unit }
+	measured := func(e evidence.Evidence) string {
+		if !isTable(e) {
+			return formatValue(e.Value) + " " + e.Unit
+		}
+		rows := make([]string, len(e.Rows))
+		for i, r := range e.Rows {
+			rows[i] = r.Label + " " + formatValue(r.Value)
+		}
+		out := strings.Join(rows, ", ") + " " + e.Unit
+		if e.Truncated {
+			out += " (more not shown)"
+		}
+		return out
+	}
 
 	var w strings.Builder
 	if b.Notice != "" {
@@ -204,8 +400,12 @@ func Render(b Brief) (string, error) {
 	w.WriteString("\n")
 	for _, f := range b.Facts {
 		e := byID[f.EvidenceRefs[0]]
-		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s\n", f.Label, measured(e),
-			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs))
+		if isTable(e) {
+			fmt.Fprintf(&w, "- %s: %s%s%s\n", f.Label, measured(e), refs(f.EvidenceRefs), readNote(e))
+			continue
+		}
+		fmt.Fprintf(&w, "- %s: %s (%s–%s UTC)%s%s\n", f.Label, measured(e),
+			e.Start.UTC().Format("15:04:05"), e.End.UTC().Format("15:04:05"), refs(f.EvidenceRefs), readNote(e))
 	}
 
 	w.WriteString("\nHypothesis:")
@@ -215,6 +415,19 @@ func Render(b Brief) (string, error) {
 	for _, h := range b.Hypotheses {
 		fmt.Fprintf(&w, " %s%s", h.Text, refs(h.EvidenceRefs))
 	}
+	if a := b.Assessment; a != nil {
+		switch {
+		case a.Withheld:
+			w.WriteString("\n\nModel assessment: withheld (the stored record failed its checks).")
+		case a.Unavailable != "":
+			fmt.Fprintf(&w, "\n\nModel assessment: not available (%s).", a.Unavailable)
+		default:
+			fmt.Fprintf(&w, "\n\nModel assessment (%s; not verified, may be wrong):", a.Model)
+			for _, h := range a.Hypotheses {
+				fmt.Fprintf(&w, "\n- %s%s", h.Text, refs(h.EvidenceRefs))
+			}
+		}
+	}
 	w.WriteString("\n\nMissing evidence:")
 	if len(b.MissingEvidence) == 0 {
 		w.WriteString(" none")
@@ -223,7 +436,7 @@ func Render(b Brief) (string, error) {
 	for _, id := range b.MissingEvidence {
 		// The source's raw error text is deliberately not shown; a live
 		// source's error class is.
-		fmt.Fprintf(&w, "- %s %s: %s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]))
+		fmt.Fprintf(&w, "- %s %s: %s%s%s\n", id, byID[id].QueryID, byID[id].State, classNote(byID[id]), readNote(byID[id]))
 	}
 
 	// Event text comes from the cluster as written; it is not measured data.
@@ -294,7 +507,7 @@ func Render(b Brief) (string, error) {
 		if e.State == evidence.StateAvailable {
 			fmt.Fprintf(&w, " %s observed %s", measured(e), e.ObservedAt.UTC().Format(stamp))
 		}
-		fmt.Fprintf(&w, " window %s/%s %s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link)
+		fmt.Fprintf(&w, " window %s/%s %s%s\n", e.Start.UTC().Format(stamp), e.End.UTC().Format(stamp), e.Link, readNote(e))
 	}
 	return w.String(), nil
 }
@@ -314,6 +527,15 @@ func (b Brief) renderedText() []string {
 	}
 	for _, e := range b.Evidence {
 		out = append(out, e.ID, e.QueryID, e.Unit, e.Link, e.ErrorClass)
+		for _, r := range e.Rows {
+			out = append(out, r.Label)
+		}
+	}
+	if a := b.Assessment; a != nil {
+		out = append(out, a.Model, a.Unavailable)
+		for _, h := range a.Hypotheses {
+			out = append(out, h.Text)
+		}
 	}
 	if r := b.RunbookRef; r != nil {
 		out = append(out, r.ID, r.Path, r.Revision)
@@ -326,6 +548,17 @@ func (b Brief) renderedText() []string {
 		out = append(out, v.Checks...)
 	}
 	return out
+}
+
+// readNote says who asked for a record read for the assessment.
+func readNote(e evidence.Evidence) string {
+	switch e.RequestedBy {
+	case RequestedByPlaybook:
+		return " (read because the playbook asked)"
+	case RequestedByModel:
+		return " (requested by the model)"
+	}
+	return ""
 }
 
 // classNote is the error class of a failed live read, e.g. " (timeout)".
