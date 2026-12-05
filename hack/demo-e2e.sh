@@ -13,7 +13,21 @@
 # Before each alert it waits until Prometheus measures that scenario's
 # symptom, never for a fixed time. Assertions are on outcomes, decisions,
 # evidence states, the stored assessment and brief lines, never on measured
-# values.
+# values (B's Slack message is checked for the 19 connections the reporting
+# job is configured to hold).
+#
+# The chart also runs the Slack process (`olorin slack`) against demo-slack, a
+# fake of Slack's API in the cluster that keeps what it receives in memory.
+# Each scenario checks, by polling, the message the fake holds for its
+# incident: one message per incident, under the ts stored in
+# status.delivery, kept current, and closed (Resolved, one thread reply) once
+# the next scenario resolves the incident. After the last scenario the Slack
+# pod is deleted; its successor must post and reply nothing again.
+# With SLACK_TOKEN_FILE and SLACK_CHANNEL set (both or neither) the Slack
+# process posts to that channel of a real workspace instead; the token goes
+# into a Secret from the file and is never printed, the channel is not
+# printed, and only status.delivery is asserted (Delivered, a well-formed ts,
+# closed once resolved); the restart check is skipped.
 #
 # With ADVISOR_URL and ADVISOR_MODEL set (and optionally
 # ADVISOR_REASONING_READS and ADVISOR_REASONING_HYPOTHESES) the Advisor uses
@@ -26,7 +40,9 @@
 # KEEP_CLUSTER=1 it is kept and the commands to use and delete it are printed.
 # DEMO_E2E_BREAK=action turns the reporting job on before scenario A, so A
 # must fail; DEMO_E2E_BREAK=advice starts demo-advisor with no recordings, so
-# A must fail on the assessment (both prove the checks can fail).
+# A must fail on the assessment; DEMO_E2E_BREAK=slack starts demo-slack with
+# another token than the Slack process holds, so A must fail on
+# status.delivery.state (all three prove the checks can fail).
 # DEMO_E2E_THEN names a program that is run once every scenario has passed,
 # with the cluster's kubeconfig and before the cluster is deleted
 # (`make demo-video` records the README's terminal recording with it).
@@ -68,9 +84,30 @@ BREAK="${DEMO_E2E_BREAK:-}"
 install_cleanup
 
 case "$BREAK" in
-"" | action | advice) ;;
-*) echo "$NAME: DEMO_E2E_BREAK must be empty, 'action' or 'advice', got '$BREAK'" >&2; exit 2 ;;
+"" | action | advice | slack) ;;
+*) echo "$NAME: DEMO_E2E_BREAK must be empty, 'action', 'advice' or 'slack', got '$BREAK'" >&2; exit 2 ;;
 esac
+
+# Slack: demo-slack, or a real workspace. The channel's value is never
+# printed, not even in an error.
+SLACK_REAL=""
+if [ -n "${SLACK_TOKEN_FILE:-}${SLACK_CHANNEL:-}" ]; then
+  [ -n "${SLACK_TOKEN_FILE:-}" ] && [ -n "${SLACK_CHANNEL:-}" ] ||
+    { echo "$NAME: set both SLACK_TOKEN_FILE and SLACK_CHANNEL, or neither" >&2; exit 2; }
+  [ "$BREAK" != slack ] ||
+    { echo "$NAME: DEMO_E2E_BREAK=slack breaks demo-slack, which SLACK_TOKEN_FILE and SLACK_CHANNEL replace" >&2; exit 2; }
+  [ -f "$SLACK_TOKEN_FILE" ] && [ -r "$SLACK_TOKEN_FILE" ] && [ -s "$SLACK_TOKEN_FILE" ] ||
+    { echo "$NAME: SLACK_TOKEN_FILE is not a readable, non-empty file" >&2; exit 2; }
+  [[ "$SLACK_CHANNEL" =~ ^[CG][A-Z0-9]{8,}$ ]] ||
+    { echo "$NAME: SLACK_CHANNEL is not a channel ID (C or G, then at least 8 capitals or digits)" >&2; exit 2; }
+  SLACK_REAL=1
+fi
+SLACK_SECRET=olorin-slack
+SLACK_SELECTOR="app.kubernetes.io/name=olorin-slack,app.kubernetes.io/instance=$RELEASE"
+SLACK_LEASE=olorin-slack
+# The fake is read through the API server's service proxy, not a second
+# port-forward: lib.sh's cleanup stops only the operator's port-forward.
+SLACK_MESSAGES="/api/v1/namespaces/$DEMO_NAMESPACE/services/demo-slack:http/proxy/messages"
 
 # The Advisor: demo-advisor's recorded answers, or a live server.
 LIVE="${ADVISOR_URL:-}"
@@ -100,11 +137,37 @@ on_keep() {
   printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.meal.github.io\n' "$KUBECONFIG" "$NAMESPACE"
   echo "Print the brief of one with:"
   printf '  KUBECONFIG=%q kubectl -n %q exec deploy/%q -- /olorin brief <incident>\n' "$KUBECONFIG" "$NAMESPACE" "$RELEASE"
+  if [ -z "$SLACK_REAL" ]; then
+    echo "Print the Slack messages demo-slack holds with:"
+    printf '  KUBECONFIG=%q kubectl get --raw %q | jq .\n' "$KUBECONFIG" "$SLACK_MESSAGES"
+  fi
 }
 
+# diagnostics prints the state of the run to stderr; with a real workspace
+# the channel ID is replaced by [channel] wherever it appears.
 diagnostics() {
+  if [ -n "$SLACK_REAL" ]; then
+    diagnostics_all 2>&1 | sed "s/$SLACK_CHANNEL/[channel]/g" >&2
+  else
+    diagnostics_all
+  fi
+}
+
+diagnostics_all() {
   echo "---- diagnostics ----" >&2
   kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
+  echo "-- delivery --" >&2
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json 2>/dev/null |
+    jq -r '.items[] | "\(.metadata.name) \(.status.phase): \(.status.delivery // {} | tojson)"' >&2 || true
+  if [ -z "$SLACK_REAL" ]; then
+    echo "-- demo-slack --" >&2
+    kubectl get --raw "$SLACK_MESSAGES" 2>/dev/null |
+      jq -c '{calls, messages: [.messages[] | {ts, edits, replies, header: .blocks[0].text.text}]}' >&2 || true
+    kubectl -n "$DEMO_NAMESPACE" logs -l app=demo-slack --tail=20 >&2 || true
+  fi
+  echo "-- the Slack process --" >&2
+  kubectl -n "$NAMESPACE" logs -l "$SLACK_SELECTOR" --tail=100 >&2 || true
+  kubectl -n "$NAMESPACE" get lease "$SLACK_LEASE" -o jsonpath='{.spec.holderIdentity}{"\n"}' >&2 || true
   echo "-- advice --" >&2
   kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json 2>/dev/null |
     jq -r '.items[] | "\(.metadata.name): \(.status.investigation.advice // {} | {state, errorClass,
@@ -363,6 +426,170 @@ playbook_read() {
   E_POOL="$(inv '.advice.reads[0].id')"
 }
 
+# --- Slack ---------------------------------------------------------------------
+# Delivery is asynchronous: every check polls. SLACK_MSGS is the number of
+# messages the fake must hold (one per scenario that ran); SLACK_TS is the ts
+# stored for $INC. A predicate that does not hold sets WHY.
+SLACK_MSGS=0
+SLACK_TS=""
+WHY=""
+TEXT=""
+
+delivery_of() {
+  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o json | jq -c '.status.delivery // {}'
+}
+has_delivery() { [ -n "$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o jsonpath='{.status.delivery.state}')" ]; }
+is_closed() { [ "$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o jsonpath='{.status.delivery.closed}')" = true ]; }
+
+# slack_read keeps the fake's GET /messages in $WORK/slack.json.
+slack_read() {
+  kubectl get --raw "$SLACK_MESSAGES" >"$WORK/slack.json" 2>/dev/null &&
+    jq -e '(.calls | type == "number") and (.messages | type == "array")' "$WORK/slack.json" >/dev/null 2>&1
+}
+
+# msg TS FILTER applies FILTER to the fake's message TS (null when none);
+# `text` is the text of its blocks, one line per line.
+msg() {
+  jq -r --arg ts "$1" "def text: [.blocks[]? | (.text.text?, .elements[]?.text?) | strings] | join(\"\\n\");
+    first(.messages[] | select(.ts == \$ts)) // null | $2" "$WORK/slack.json"
+}
+
+# slack_delivered waits for the Slack process to record a delivery for $INC
+# and fails unless it is Delivered with a ts in Slack's format; sets SLACK_TS.
+slack_delivered() {
+  local d
+  wait_for "status.delivery on $INC" 90 has_delivery
+  d="$(delivery_of "$INC")" || fail "cannot read status.delivery of $INC"
+  [ "$(jq -r .state <<<"$d")" = Delivered ] ||
+    fail "scenario $SCEN: want status.delivery.state Delivered, have $(jq -r '"\(.state) (errorClass \(.errorClass // "none"), attempts \(.attempts // 0))"' <<<"$d")"
+  SLACK_TS="$(jq -r '.ts // ""' <<<"$d")"
+  [[ "$SLACK_TS" =~ ^[0-9]{10}\.[0-9]{6}$ ]] || fail "scenario $SCEN: status.delivery.ts '$SLACK_TS' is not in Slack's format"
+}
+
+# has_line ERE / has_exact LINE: a line of the message's blocks ($TEXT).
+has_line() { grep -qE -- "$1" <<<"$TEXT" || { WHY="its blocks have no line matching '$1': $TEXT"; return 1; }; }
+has_exact() { grep -qxF -- "$1" <<<"$TEXT" || { WHY="its blocks have no line '$1': $TEXT"; return 1; }; }
+
+# message_holds PREDICATE: the fake holds $SLACK_MSGS messages, one under
+# $SLACK_TS, and PREDICATE holds for it.
+message_holds() {
+  WHY="GET /messages did not answer"
+  slack_read || return 1
+  local n
+  n="$(jq '.messages | length' "$WORK/slack.json")"
+  [ "$n" = "$SLACK_MSGS" ] || { WHY="the fake holds $n messages, want $SLACK_MSGS"; return 1; }
+  [ "$(msg "$SLACK_TS" .ts)" = "$SLACK_TS" ] || { WHY="the fake holds no message $SLACK_TS"; return 1; }
+  TEXT="$(msg "$SLACK_TS" text)"
+  "$1"
+}
+
+# slack_message DESCRIPTION PREDICATE: checks $INC's delivery and, with the
+# fake, polls until its message is as PREDICATE wants. With a real workspace
+# only status.delivery is checked.
+slack_message() {
+  slack_delivered
+  if [ -n "$SLACK_REAL" ]; then
+    ok "status.delivery of $INC: Delivered, ts $SLACK_TS"
+    return 0
+  fi
+  SLACK_MSGS=$((SLACK_MSGS + 1))
+  local deadline=$((SECONDS + 60))
+  until message_holds "$2"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "scenario $SCEN: timed out after 60s waiting for $1: $WHY"
+    sleep 1
+  done
+  ok "Slack: the fake holds $SLACK_MSGS message(s); $INC's, ts $SLACK_TS (= status.delivery.ts), $1 ($(msg "$SLACK_TS" .edits) edits)"
+}
+
+# slack_closed INCIDENT: once INCIDENT's status.delivery.closed is true, its
+# message says Resolved and its thread holds one reply, the closing one.
+slack_closed() {
+  local ts
+  wait_for "status.delivery.closed on $1" 90 is_closed "$1"
+  if [ -n "$SLACK_REAL" ]; then
+    ok "status.delivery of $1: closed"
+    return 0
+  fi
+  ts="$(delivery_of "$1" | jq -r .ts)"
+  slack_read || fail "GET /messages did not answer"
+  [ "$(msg "$ts" '.blocks[0].text.text // "" | startswith("✅ Resolved · ")')" = true ] ||
+    fail "scenario $SCEN: the message of $1 ($ts) does not say Resolved: $(msg "$ts" '.blocks[0].text.text')"
+  [ "$(msg "$ts" '.replies | length')" = 1 ] && [ "$(msg "$ts" '.replies[0] | startswith("Resolved at ")')" = true ] ||
+    fail "scenario $SCEN: the thread of $1 ($ts) does not hold exactly one reply 'Resolved at …': $(msg "$ts" '.replies | tojson')"
+  ok "Slack: the message of $1 says Resolved and holds one reply: $(msg "$ts" '.replies[0]')"
+}
+
+# The scenarios' messages.
+slack_a() {
+  has_line '^Next step: Proposed change: .* '"$DEMO_NAMESPACE/demo-worker"' ' &&
+    has_exact "Model assessment ($ADV_MODEL; not verified, may be wrong):" || return 1
+  [ "$(msg "$SLACK_TS" .edits)" -ge 1 ] || { WHY="it was never edited (edits 0)"; return 1; }
+}
+slack_b() {
+  has_line '^- Database pool connections by client: (.*, )?reporting 19[, ]' &&
+    has_line '^Next step: Read: Database pool connections by client '
+}
+slack_c() {
+  has_exact 'Missing evidence:' || return 1
+  local rec q class
+  for rec in $PROM_RECORDS; do
+    IFS='|' read -r _ q _ class <<<"$rec"
+    has_line "^- E[0-9]+ ${q//./\\.}: error \\(${class}\\)\$" || return 1
+  done
+}
+slack_d() { has_line '^Model assessment: not available \('; }
+
+# slack_settled: the fake's call count is the same on two polls 5 s apart.
+slack_settled() {
+  local deadline=$((SECONDS + 90)) prev="" cur
+  while :; do
+    slack_read || fail "GET /messages did not answer"
+    cur="$(jq .calls "$WORK/slack.json")"
+    [ "$cur" = "$prev" ] && return 0
+    prev=$cur
+    [ "$SECONDS" -lt "$deadline" ] || fail "the fake's call count did not settle within 90s (last $cur)"
+    sleep 5
+  done
+}
+
+SLACK_POD=""
+# new_slack_pod OLD: a Ready Slack pod other than OLD exists; sets SLACK_POD.
+new_slack_pod() {
+  SLACK_POD="$(kubectl -n "$NAMESPACE" get pods -l "$SLACK_SELECTOR" -o json | jq -r --arg old "$1" '
+    [.items[] | select(.metadata.name != $old and .metadata.deletionTimestamp == null
+      and any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name] | first // ""')"
+  [ -n "$SLACK_POD" ]
+}
+# slack_leads: the Lease names $SLACK_POD (controller-runtime's identity is
+# the pod name, "_" and a UUID).
+slack_leads() {
+  local holder
+  holder="$(kubectl -n "$NAMESPACE" get lease "$SLACK_LEASE" -o jsonpath='{.spec.holderIdentity}')" || return 1
+  [[ "$holder" == "${SLACK_POD}_"* ]]
+}
+
+# slack_restart deletes the Slack pod and checks that its successor, once it
+# leads and the fake's call count has settled, left the messages and their
+# replies as they were.
+slack_restart() {
+  local old before after calls
+  slack_read || fail "GET /messages did not answer"
+  before="$(jq -c '[.messages[] | {ts, replies: (.replies | length)}]' "$WORK/slack.json")"
+  calls="$(jq .calls "$WORK/slack.json")"
+  old="$(kubectl -n "$NAMESPACE" get pods -l "$SLACK_SELECTOR" -o jsonpath='{.items[*].metadata.name}')" ||
+    fail "cannot list the Slack pod"
+  [ -n "$old" ] && [ "${old// /}" = "$old" ] || fail "want one Slack pod, have: '$old'"
+  kubectl -n "$NAMESPACE" delete pod "$old" --timeout=90s
+  wait_for "a new Ready Slack pod" 120 new_slack_pod "$old"
+  wait_for "the Lease $SLACK_LEASE to name $SLACK_POD" 60 slack_leads
+  ok "the Slack pod $old is replaced by $SLACK_POD, which holds the Lease $SLACK_LEASE"
+  slack_settled
+  after="$(jq -c '[.messages[] | {ts, replies: (.replies | length)}]' "$WORK/slack.json")"
+  [ "$after" = "$before" ] ||
+    fail "after the restart the fake's messages and reply counts are $after, want $before"
+  ok "Slack: after the restart still $SLACK_MSGS messages and no new reply (calls $calls before, $(jq .calls "$WORK/slack.json") after)"
+}
+
 # ---------------------------------------------------------------------------
 
 require_tools docker helm kubectl curl go jq
@@ -380,23 +607,49 @@ load_image "$DEMO_IMAGE"
 for ns in "$NAMESPACE" "$DEMO_NAMESPACE" "$MONITORING_NAMESPACE"; do
   kubectl create namespace "$ns"
 done
-if [ "$BREAK" = advice ]; then
+# One List of every object of the manifest (kubectl prints one object each).
+kubectl create --dry-run=client -o json -f "$MANIFESTS/demo.yaml" |
+  jq -s '{apiVersion: "v1", kind: "List", items: [.[] | if .kind == "List" then .items[] else . end]}' >"$WORK/demo.json" ||
+  fail "cannot read the demo manifest"
+# The token demo-slack accepts, from its manifest.
+SLACK_FAKE_TOKEN="$(jq -r '.items[] | select(.kind == "Deployment" and .metadata.name == "demo-slack")
+  | .spec.template.spec.containers[0].args[] | select(startswith("--token=")) | ltrimstr("--token=")' "$WORK/demo.json")" &&
+  [ -n "$SLACK_FAKE_TOKEN" ] || fail "no --token for demo-slack in $MANIFESTS/demo.yaml"
+case "$BREAK" in
+advice)
   # demo-advisor reads an empty directory instead of the recordings: it
   # refuses to start, so the operator cannot reach a model.
   echo "DEMO_E2E_BREAK=advice: demo-advisor gets no recordings; scenario A must fail on the assessment"
-  kubectl create --dry-run=client -o json -f "$MANIFESTS/demo.yaml" |
-    jq 'def broken: if .kind == "Deployment" and .metadata.name == "demo-advisor" then
-          .spec.template.spec |= (.volumes = [{name: "empty", emptyDir: {}}]
-            | .containers[0].args = ["advisor-replay", "--listen=:8080", "--recordings=/empty"]
-            | .containers[0].volumeMounts = [{name: "empty", mountPath: "/empty"}])
-        else . end;
-        if .kind == "List" then .items |= map(broken) else broken end' >"$WORK/demo.json" ||
-    fail "cannot write the broken demo manifest"
-  kubectl apply -f "$WORK/demo.json" -f "$MANIFESTS/prometheus.yaml"
-else
-  kubectl apply -f "$MANIFESTS/demo.yaml" -f "$MANIFESTS/prometheus.yaml"
-fi
+  broken='if .kind == "Deployment" and .metadata.name == "demo-advisor" then
+      .spec.template.spec |= (.volumes = [{name: "empty", emptyDir: {}}]
+        | .containers[0].args = ["advisor-replay", "--listen=:8080", "--recordings=/empty"]
+        | .containers[0].volumeMounts = [{name: "empty", mountPath: "/empty"}])
+    else . end'
+  ;;
+slack)
+  # demo-slack accepts another token than the one in the Slack Secret, so
+  # every call fails with invalid_auth.
+  echo "DEMO_E2E_BREAK=slack: demo-slack accepts another token; scenario A must fail on status.delivery.state"
+  broken='if .kind == "Deployment" and .metadata.name == "demo-slack" then
+      .spec.template.spec.containers[0].args |= map(if startswith("--token=") then . + "-other" else . end)
+    else . end'
+  ;;
+*) broken=. ;;
+esac
+jq ".items |= map($broken)" "$WORK/demo.json" >"$WORK/demo-applied.json" ||
+  fail "cannot write the demo manifest"
+kubectl apply -f "$WORK/demo-applied.json" -f "$MANIFESTS/prometheus.yaml"
 kubectl -n "$NAMESPACE" create secret generic olorin-tokens --from-literal="$SOURCE=$TOKEN"
+# The Slack token: never echoed (kubectl prints only the Secret's name).
+if [ -n "$SLACK_REAL" ]; then
+  kubectl -n "$NAMESPACE" create secret generic "$SLACK_SECRET" --from-file=token="$SLACK_TOKEN_FILE"
+  SLACK_CHANNEL_ID=$SLACK_CHANNEL
+else
+  kubectl -n "$NAMESPACE" create secret generic "$SLACK_SECRET" --from-literal=token="$SLACK_FAKE_TOKEN"
+  SLACK_CHANNEL_ID="$(jq -r '.items[] | select(.kind == "Deployment" and .metadata.name == "demo-slack")
+    | .spec.template.spec.containers[0].args[] | select(startswith("--channel=")) | ltrimstr("--channel=")' "$WORK/demo.json")" &&
+    [ -n "$SLACK_CHANNEL_ID" ] || fail "no --channel for demo-slack in $MANIFESTS/demo.yaml"
+fi
 
 cat >"$WORK/values.yaml" <<VALUES
 image:
@@ -405,6 +658,9 @@ image:
   pullPolicy: Never
 tokens:
   existingSecret: olorin-tokens
+slack:
+  enabled: true
+  existingSecret: $SLACK_SECRET
 config:
   retention: 168h
   maxOpenIncidents: 500
@@ -431,6 +687,13 @@ if [ -n "${ADVISOR_REASONING_READS:-}${ADVISOR_REASONING_HYPOTHESES:-}" ]; then
   [ -z "${ADVISOR_REASONING_HYPOTHESES:-}" ] ||
     echo "      hypotheses: $(jq -n --arg v "$ADVISOR_REASONING_HYPOTHESES" '$v')" >>"$WORK/values.yaml"
 fi
+# config.slack; a real workspace uses the default apiURL.
+{
+  echo "  slack:"
+  echo "    channel: $(jq -n --arg v "$SLACK_CHANNEL_ID" '$v')"
+  echo "    tokenFile: /etc/olorin/slack/token"
+  [ -n "$SLACK_REAL" ] || echo "    apiURL: http://demo-slack.$DEMO_NAMESPACE.svc:8080"
+} >>"$WORK/values.yaml"
 helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
   -f "$WORK/values.yaml" \
   --set-file "knowledge.queries=$KNOWLEDGE/queries.yaml" \
@@ -438,7 +701,7 @@ helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
   --wait --timeout 180s ||
   fail "helm install"
 
-DEMO_DEPLOYMENTS="demo-backend demo-worker demo-producer demo-reporting"
+DEMO_DEPLOYMENTS="demo-backend demo-worker demo-producer demo-reporting demo-slack"
 [ "$BREAK" = advice ] || DEMO_DEPLOYMENTS+=" demo-advisor"
 for d in $DEMO_DEPLOYMENTS; do
   kubectl -n "$DEMO_NAMESPACE" rollout status "deployment/$d" --timeout=180s ||
@@ -449,7 +712,16 @@ kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeou
   fail "the prometheus Deployment did not roll out"
 kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
   fail "the operator did not roll out"
-ok "the operator, the demo workload and Prometheus are running ($((SECONDS - RUN_START))s)"
+kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE-slack" --timeout=120s ||
+  fail "the Slack process did not roll out"
+ok "the operator, the Slack process, the demo workload and Prometheus are running ($((SECONDS - RUN_START))s)"
+if [ -n "$SLACK_REAL" ]; then
+  echo "the Slack process posts to the channel in SLACK_CHANNEL; only status.delivery is checked"
+elif [ "$BREAK" = slack ]; then
+  echo "DEMO_E2E_BREAK=slack: demo-slack refuses the Slack process's token; A must fail on status.delivery.state"
+else
+  ok "the Slack process posts to demo-slack"
+fi
 if [ -n "$LIVE" ]; then
   echo "the Advisor uses the model $ADV_MODEL at the address in ADVISOR_URL"
 elif [ "$BREAK" = advice ]; then
@@ -516,6 +788,8 @@ recorded a-scale
   fail "scenario A: after the assessment the decision is $(inv '.decision | tojson'), want action demo.scale-worker"
 assessment_shown
 ok "the decision is still action demo.scale-worker; the brief shows the model assessment and still proposes the change"
+INC_A=$INC
+slack_message "proposing the change to $DEMO_NAMESPACE/demo-worker, with the model assessment, edited after the post" slack_a
 DUR_A=$((SECONDS - T))
 echo "=== Scenario A passed in ${DUR_A}s ==="
 
@@ -567,6 +841,9 @@ grep -E '^- Database pool connections by client: ' "$WORK/brief.out" | grep -E '
   fail "the brief has no fact of $E_POOL with the reporting row: $(cat "$WORK/brief.out")"
 assessment_shown
 ok "the decision is unchanged; the brief shows the table fact $E_POOL and the model assessment"
+INC_B=$INC
+slack_closed "$INC_A"
+slack_message "with the row reporting 19 and the read of the pool's connections as the next step" slack_b
 DUR_B=$((SECONDS - T))
 echo "=== Scenario B passed in ${DUR_B}s ==="
 
@@ -614,6 +891,9 @@ advice_state Complete NoEvidence
 cited_available
 recorded c-prometheus-down
 ok "advice $(inv '.advice.state'); it rests on no record that is not available"
+INC_C=$INC
+slack_closed "$INC_B"
+slack_message "listing every Prometheus record under Missing evidence" slack_c
 DUR_C=$((SECONDS - T))
 echo "=== Scenario C passed in ${DUR_C}s ==="
 
@@ -655,11 +935,26 @@ else
   brief
   brief_has '^Model assessment: not available \('
   ok "the brief says the model assessment is not available"
+  slack_closed "$INC_C"
+  slack_message "saying the model assessment is not available" slack_d
   DUR_D="$((SECONDS - T))s"
 fi
 echo "=== Scenario D: ${DUR_D} ==="
 
-echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, total $((SECONDS - RUN_START))s)"
+
+# --- the Slack process restarts --------------------------------------------------
+echo "=== The Slack process restarts ==="
+T=$SECONDS
+if [ -n "$SLACK_REAL" ]; then
+  echo "the restart check counts the fake's messages, which a real workspace replaces: skipped"
+  DUR_R=skipped
+else
+  slack_restart
+  DUR_R="$((SECONDS - T))s"
+fi
+echo "=== The Slack process restarts: ${DUR_R} ==="
+
+echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, restart ${DUR_R}, total $((SECONDS - RUN_START))s)"
 
 if [ -n "${DEMO_E2E_THEN:-}" ]; then
   echo "=== $DEMO_E2E_THEN ==="

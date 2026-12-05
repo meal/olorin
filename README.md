@@ -13,7 +13,8 @@ The recording shows real commands against the [demo](#demo) in a kind cluster;
 
 ## Status
 
-**Stage 3: live investigation with an optional model assessment.** Olorin
+**Stage 4: live investigation, an optional model assessment and delivery to
+Slack.** Olorin
 runs in a cluster as an operator. It receives Grafana webhooks and keeps one
 `Incident` object per alert episode, with a phase that follows the alert from
 firing to resolved. Given a
@@ -26,8 +27,10 @@ a line in a brief. The replay below still works from recorded, fully synthetic
 incidents, and the [demo](#demo) runs the same alert against a live workload and
 a real Prometheus inside kind. Optionally, a language model you run adds an
 [assessment](#model-assessment-optional) to each investigation: further reads
-and hypotheses that cite the evidence, never a change to the decision. The
-Slack thread and the supervised staging action come in later stages.
+and hypotheses that cite the evidence, never a change to the decision. Also
+optionally, a second process posts one [Slack](#slack-optional) message per
+investigated incident and keeps it current; it only sends. The supervised
+staging action and its approvals come in later stages.
 
 ## Try the replay
 
@@ -63,8 +66,10 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   temporary kubeconfig, never `~/.kube/config`, and deletes the cluster when
   it ends, also on failure; if that delete fails it prints a warning with the
   command that deletes it, and keeps the kubeconfig that command needs.
-- `make demo-e2e` is the acceptance run of the [demo](#demo). It needs what
-  `make e2e` needs, and `jq`.
+- `make demo-e2e` is the acceptance run of the [demo](#demo): four scenarios
+  against a live workload, Prometheus, recorded model answers and a fake of
+  Slack's API, then a restart of the Slack process. It needs what `make e2e`
+  needs, and `jq`.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
   generated files are current, `make chart-lint`, `make test-envtest`,
   `make replay`, `make e2e` and `make demo-e2e` on every push to `main` and
@@ -119,10 +124,12 @@ The CRD ships in the chart's `crds/` directory. Helm installs it on the first
 `helm install` but never upgrades or deletes it: after an upgrade that changes
 the CRD, apply it yourself with
 `kubectl apply --server-side -f charts/olorin/crds/`. **This release changes
-the CRD** (it adds `status.investigation`): apply it before upgrading the
-chart. With the old CRD the API server silently drops every investigation;
-the operator reads each write back, and when the investigation is missing it
-logs an error naming that command and retries. `helm uninstall` leaves
+the CRD** (it adds `status.delivery`, as the previous one added
+`status.investigation`): apply it before upgrading the chart. With an old CRD
+the API server silently drops the fields it does not know. The operator reads
+each investigation back, and when it is missing logs an error naming that
+command and retries; the Slack process posts nothing at all until the CRD
+stores `status.delivery` (see [Slack](#slack-optional)). `helm uninstall` leaves
 the CRD and every `Incident` in place; to remove them as well, run
 `kubectl delete crd incidents.olorin.meal.github.io`, which deletes all
 `Incident` objects with it.
@@ -476,6 +483,182 @@ default, both steps may not fit the budget. `reads: low` and
 `hypotheses: medium` (about 50 s in the measurement above) are recommended.
 A model that has to be loaded first takes that time out of the budget.
 
+### Slack (optional)
+
+With `slack.enabled` in the chart and a `slack` block in the configuration, a
+second process, `olorin slack`, posts one message per investigated incident
+to one Slack channel and keeps that message current. It only sends: no
+buttons, no commands, and it reads nothing back from Slack.
+
+- **Post:** once an incident's investigation is stored, while the incident is
+  firing, and only if the investigation completed less than one hour ago.
+  Switching delivery on does not fill the channel with a backlog; an incident
+  investigated while the Slack process was down for longer than an hour is
+  not posted. An incident that was never investigated is not posted: Olorin
+  does not replace the alert notification.
+- **Edit:** whenever what the message shows changes, for example when the
+  model assessment arrives, or after a knowledge change while the incident is
+  firing. A repeat delivery of the alert that changes nothing visible makes no
+  call.
+- **Close:** when the incident turns `Resolved` or `Superseded`, the message
+  is edited once more (its headline changes) and one reply is posted in its
+  thread, `Resolved at 10:42 UTC.` or `Superseded by a newer episode.`, not
+  broadcast to the channel. Whether the reply notifies anyone depends on who
+  follows the thread.
+- **A closed message is final.** It is never edited or replied to again: not
+  for an assessment written after the resolution, a knowledge change or an
+  image upgrade. `olorin brief` shows the current state.
+- **A message someone deleted** is not posted again. The next edit fails, and
+  the incident is stored as `Failed`, class `rejected`, with `closed: true`:
+  final, like any closed message.
+
+The message has a header (`🔴 Firing`, `✅ Resolved` or `⚪ Superseded`, the
+alert name, service and environment), then the impact, the facts with their
+evidence IDs, the playbook's hypothesis, the model assessment with its "not
+verified, may be wrong" label (or the "not available" line), the missing
+evidence, the next step, and a line naming the procedure, the incident and
+`olorin brief <incident>` for the full brief. The notification text is one
+line: phase, alert name and service.
+
+Set-up, in Slack: create an app from a manifest, install it in the workspace
+and invite its bot to the channel (`/invite @olorin`); with only `chat:write`
+the bot can post only where it is a member. The token to use is the app's
+Bot User OAuth Token (`xoxb-…`); the channel is given by its ID (in the
+channel's details), not its name.
+
+```yaml
+display_information:
+  name: Olorin
+features:
+  bot_user:
+    display_name: olorin
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+```
+
+In the configuration:
+
+```yaml
+slack:
+  channel: C0123456789                # channel ID: C or G, then 8+ capitals or digits
+  tokenFile: /etc/olorin/slack/token  # must lie under /etc/olorin/slack/
+  apiURL: https://slack.com/api       # optional; the default
+```
+
+With the chart, set it as `config.slack` and put the token in a Secret of its
+own, key `token`; the chart mounts that one key at `/etc/olorin/slack/token`,
+so `tokenFile` must be exactly that path:
+
+```sh
+kubectl -n olorin-system create secret generic olorin-slack --from-file=token=./slack-bot-token
+helm upgrade olorin charts/olorin --namespace olorin-system --reuse-values \
+  --set slack.enabled=true --set slack.existingSecret=olorin-slack \
+  --set config.slack.channel=C0123456789 --set config.slack.tokenFile=/etc/olorin/slack/token
+```
+
+`slack.enabled` needs the knowledge (the Slack process renders each brief
+with it) and `config.slack`; without them `helm template` fails with a
+message. The Slack process runs as a Deployment of its own, one replica with
+leader election (Lease `olorin-slack`), under its own ServiceAccount. Its Role
+lets it read Incidents and patch their status in the release namespace,
+record events and hold its Lease; it has no access to the service namespaces,
+does not mount the tokens Secret, and never talks to Prometheus or the model.
+The operator validates the `slack` block but never opens the token file and
+never calls Slack. The token is read on every call, so a rotated Secret is
+picked up without a restart.
+
+**What is sent.** To the configured API address, with every call: the bot
+token (in the request body's form field `token`, as the slack-go library sends
+it), the channel ID, and the message: its blocks and notification text, with
+the message's `ts` for an edit, or, for the closing reply, the reply text and
+the message's `ts`. The message
+holds the alert name, service and environment, the impact, the facts with
+their measured values, the hypotheses of the playbook and the model, the IDs,
+query names and states of missing evidence, the next step (for a proposed
+change, its target Deployment and replica counts), the procedure's name and
+version and the incident's name. Not sent: the timeline (event text), the
+evidence table with its source references, the alert's labels and
+annotations, any address (Prometheus, the model), any other token, and error
+text. Every text object is `plain_text`, never `mrkdwn`; in text that comes
+from outside (alert name, service, environment, the playbook's and the
+model's hypotheses) `<` and `>` become `‹` and `›`, so no mention, link or
+command Slack would parse can occur, and the notification text also has `&`
+escaped. Link and media unfurling are off. A header is cut at 150
+characters, a section at 2,900 with `… (cut; see olorin brief)`, a message
+at 45 blocks.
+
+**Slack stores what it receives.** A posted message stays in the workspace
+under its retention settings, and anyone who can read the channel can read
+it; deleting an `Incident` or uninstalling Olorin does not delete it.
+
+The result is stored in `status.delivery`:
+
+```yaml
+delivery:
+  channel: C0123456789
+  ts: "1733400000.000100"   # the message's Slack timestamp
+  hash: sha256:…            # of what the message last showed
+  deliveredAt: <time>
+  closed: true              # final: the closing reply was sent, or the message is gone
+  state: Delivered          # or Failed
+  errorClass: …             # when Failed
+  attempts: 3               # consecutive failures, reset on success
+```
+
+Failures never delay or change an investigation or an assessment. Each call
+times out after 10 s. `unreachable` (no connection, a 5xx, an answer that is
+not Slack's) and `timeout` are retried with a backoff from 5 s to 5 min;
+`rate_limited` (HTTP 429) after Slack's `Retry-After`, and calls to the
+channel are at least one second apart, so a burst of incidents drains at
+Slack's pace. `auth` (`invalid_auth`, `not_authed`, `token_revoked`,
+`token_expired`, `account_inactive`, `missing_scope`), `channel`
+(`channel_not_found`, `not_in_channel`, `is_archived`) and `rejected` (any
+other error) are retried every 5 min: they need a person. Slack's error text
+is logged, cleaned and cut to 200 characters, and never stored. The process
+serves `olorin_slack_posts_total`, `olorin_slack_edits_total`,
+`olorin_slack_closes_total` and `olorin_slack_failures_total{class}`.
+
+The stored record does not steer the bot, since anyone who may patch an
+Incident's status can change it: a `ts` not in Slack's format, a `channel`
+other than the configured one, or a `ts` that two Incidents hold means no
+call at all for that incident. After the configured channel changes, the
+messages in the old channel are no longer edited; new incidents go to the
+new one.
+
+**The duplicate window.** The order is post, then store the `ts`, and before
+every post the Incident is read from the API server, so a restart or a new
+leader does not post again what was stored. A second message for one incident
+can still appear in two ways: the process dies between Slack's answer and
+the status write; or a post times out or gets a 5xx although Slack accepted
+it, and is retried. Closing that window would need the bot to read the
+channel's history, which it may not.
+
+**An old CRD.** After an upgrade whose CRD was not applied, the API server
+would drop `status.delivery`, and every restart would post every firing
+incident again. So before its first post, and every 5 minutes while the
+answer is no, the Slack process checks with a server-side dry run that the
+field is stored; until it is, nothing is posted and it logs an error naming
+the chart's `crds/` directory.
+
+**Verified against a fake only.** This stage was tested against a fake of
+Slack's API (`internal/slack/fake`, also run by the demo as `demo-slack`),
+written from Slack's documentation, not against a real workspace. The fake is
+stricter than Slack on one point: it rejects any `<` in text. Check on a
+first real post:
+
+- that hostile text stays literal: an alert named `<!channel> <@U123>` must
+  show as `‹!channel› ‹@U123›` and notify no one;
+- how the message looks: the header, the emoji, line breaks in the sections,
+  the context line;
+- who the closing thread reply notifies;
+- that Slack's error names for a missing scope, a channel the bot is not in
+  and a deleted message are the ones above, since they decide the class.
+
+The [demo](#demo) can post to a real channel for this
+(`SLACK_TOKEN_FILE` and `SLACK_CHANNEL`).
+
 ### Known limits
 
 - One investigation per episode, with no re-run. A source that is down at alert
@@ -593,14 +776,17 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
   `demo-producer` (14 messages per second: more than the two workers' 10,
   less than the 15 that three would manage, so the proposed change would
   keep up); `demo-reporting`, off by default, which holds 19 of the 20
-  connections when scaled to one replica; and `demo-advisor`, which answers
+  connections when scaled to one replica; `demo-advisor`, which answers
   the operator's model requests with recorded answers of a real model (see
-  below);
+  below); and `demo-slack`, the fake of Slack's API (see
+  [Slack](#slack-optional)) for a synthetic token and the channel
+  `C0123456789`, which keeps the messages it receives in memory;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
 It installs the chart with the demo knowledge (`examples/demo/knowledge/`),
 `evidence.prometheus.url` pointing at that Prometheus and the Advisor
-pointing at `demo-advisor` (model name `recorded`), then posts
+pointing at `demo-advisor` (model name `recorded`) and the Slack process
+pointing at `demo-slack`, then posts
 `OldestMessageAgeHigh` for `demo-worker` four times, each a new episode
 after the previous one was resolved:
 
@@ -623,6 +809,19 @@ decisions, evidence states, the assessment's state, reads and cited records,
 and brief lines, never on a measured value. With the recorded answers it also
 checks that the stored hypotheses are exactly the recorded ones.
 
+Then, polling `demo-slack`'s `GET /messages` (delivery is asynchronous), it
+checks each scenario's Slack message: the fake holds one message per
+scenario so far, the new one under the `ts` stored in `status.delivery`
+(state `Delivered`); A's proposes the change, shows the model assessment and
+was edited after the post; B's shows the row `reporting 19` (the connections
+the reporting job is configured to hold) and the read as the next step; C's
+lists the missing evidence; D's says the assessment is not available. Once
+the next episode resolves an incident, its message says Resolved and holds
+exactly one thread reply. After the last scenario the script deletes the
+Slack pod, waits until the new one is ready and holds the Lease and the
+fake's call count has stopped changing, and checks that no message and no
+reply was added.
+
 `demo-advisor` is the demo binary's `advisor-replay` role. It serves
 `/chat/completions` from `testdata/advisor/recordings/`: unedited requests
 and answers of a real model (Qwen3.8 27B, reasoning `low` and `medium`),
@@ -644,16 +843,19 @@ What is simulated:
   configured ones, because its fifteen-minute window includes the start-up.
 - No model runs in the default demo: `demo-advisor` replays recorded answers
   of a real model. The operator's requests, checks and storage are real.
+- No Slack workspace is used by default: `demo-slack` is the fake of Slack's
+  API that the tests use. The Slack process, its calls and `status.delivery`
+  are real.
 
 ```sh
 make demo-e2e                  # builds both images, runs all four scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 
-Once the images are built, a run of all four scenarios, D included, takes
-about two and a half to three minutes on a laptop, most of it waiting for
-scenario A's symptom; the first run also downloads the kind node image and
-Prometheus.
+Once the images are built, a run of all four scenarios, D included, and the
+restart of the Slack process takes about three to three and a half minutes
+on a laptop, most of it waiting for scenario A's symptom; the first run also
+downloads the kind node image and Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
 then scales Prometheus and `demo-advisor` back to one replica and
@@ -668,7 +870,9 @@ the run ends, also on failure and on Ctrl-C. Like `make e2e` it never reads
 or writes `~/.kube/config`. `DEMO_E2E_BREAK=action` turns the reporting job
 on before scenario A, so A must fail: it shows the checks can fail.
 `DEMO_E2E_BREAK=advice` starts `demo-advisor` with no recordings, so it does
-not start and A must fail on the assessment.
+not start and A must fail on the assessment. `DEMO_E2E_BREAK=slack` starts
+`demo-slack` with another token than the Slack process holds, so A must fail
+on `status.delivery.state` (`Failed`, class `auth`).
 
 To run the demo against a live model instead of the recordings:
 
@@ -699,12 +903,28 @@ go run ./cmd/demo advisor-capture --url http://model.internal:11434/v1 --model q
 
 and commit them unedited; `make demo-image` bakes them into the image.
 
+To post to a real Slack channel instead of `demo-slack` (the bot invited to
+it, see [Slack](#slack-optional)):
+
+```sh
+SLACK_TOKEN_FILE=./slack-bot-token SLACK_CHANNEL=C0123456789 make demo-e2e
+```
+
+Both must be set, or neither. The token goes into the cluster as a Secret
+created from the file and is never printed; the channel ID is not printed
+either, and is replaced by `[channel]` in the diagnostics of a failed run.
+The kind node must reach Slack. Then only `status.delivery` is asserted
+(`Delivered`, a `ts` in Slack's format, `closed` once resolved), and the
+restart check, which counts the fake's messages, is skipped. It cannot be
+combined with `DEMO_E2E_BREAK=slack`. Four messages are posted to the
+channel, each closed by a reply except the last.
+
 ## Layout
 
 ```
 api/v1alpha1/                 Incident resource types
 charts/olorin/                Helm chart (CRD, Deployment, Roles, knowledge ConfigMap, Service)
-cmd/olorin/                   operator binary (receiver and controller)
+cmd/olorin/                   operator binary (receiver, controller, brief, slack)
 cmd/replay/                   command-line entry point
 cmd/demo/                     demo workload binary (backend, worker, producer, reporting)
 Dockerfile                    operator image
@@ -725,6 +945,8 @@ internal/investigate/         investigation controller, stored brief
 internal/playbook/            playbook loading, matching, fail-closed decision
 internal/brief/               brief model, validation, text renderer
 internal/advisor/             model client, prompts, answer checks, replay
+internal/slack/               Slack message, client and delivery controller
+internal/slack/fake/          strict fake of Slack's chat.postMessage and chat.update
 internal/replay/              scenario loading and the pipeline
 internal/demo/                demo backend and its clients
 examples/demo/knowledge/      query catalogue and the demo playbook

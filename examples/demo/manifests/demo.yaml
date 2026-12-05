@@ -4,9 +4,11 @@
 # a producer faster than the two workers but slower than three (14 messages
 # per second; each worker manages 5), so the proposed 2 -> 3 would keep up,
 # a reporting job, off by default, that holds 19 of the 20 connections
-# when scaled to one replica, and demo-advisor, which answers the operator's
+# when scaled to one replica, demo-advisor, which answers the operator's
 # model requests with the recorded answers of a real model baked into the
-# image at /recordings.
+# image at /recordings, and demo-slack, a fake of Slack's chat.postMessage
+# and chat.update for one synthetic token and channel, which keeps the
+# messages it receives in memory and serves them at GET /messages.
 # Namespace staging-demo must exist; hack/demo-e2e.sh creates it.
 apiVersion: v1
 kind: Service
@@ -208,6 +210,61 @@ spec:
               containerPort: 8080
           readinessProbe:
             httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-slack
+  namespace: staging-demo
+  labels: {app: demo-slack}
+spec:
+  selector: {app: demo-slack}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-slack
+  namespace: staging-demo
+  labels: {app: demo-slack}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: demo-slack}
+  template:
+    metadata:
+      labels: {app: demo-slack}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: slack
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          # Synthetic: hack/demo-e2e.sh reads the token from here and puts it
+          # in the Slack Secret.
+          args: [slack-fake, --listen=:8080, --token=demo-slack-token, --channel=C0123456789]
+          ports:
+            - name: http
+              containerPort: 8080
+          # GET /messages is not an API call: it does not count towards calls.
+          readinessProbe:
+            httpGet: {path: /messages, port: http}
             periodSeconds: 2
           securityContext:
             allowPrivilegeEscalation: false
