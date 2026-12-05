@@ -5,11 +5,18 @@ alert, the on-call engineer gets one brief with the service impact, the
 measurements behind it, the right procedure and a single next step. Every
 number in a brief points to the evidence it came from.
 
+![Terminal recording of the demo: one alert, four episodes, the next step of two of them, the facts of a brief with their evidence records, and the model assessment](docs/demo.gif)
+
+The recording shows real commands against the [demo](#demo) in a kind cluster;
+`make demo-video` records it again (it needs what `make demo-e2e` needs, and
+[vhs](https://github.com/charmbracelet/vhs)).
+
 ## Status
 
-**Stage 2: live investigation.** Olorin runs in a cluster as an
-operator. It receives Grafana webhooks and keeps one `Incident` object per alert
-episode, with a phase that follows the alert from firing to resolved. Given a
+**Stage 3: live investigation with an optional model assessment.** Olorin
+runs in a cluster as an operator. It receives Grafana webhooks and keeps one
+`Incident` object per alert episode, with a phase that follows the alert from
+firing to resolved. Given a
 query catalogue and playbooks (the *knowledge*), it also investigates each
 firing incident once: it reads a fixed set of measurements from Prometheus and
 from the Kubernetes API, decides the next step with the playbook, and stores

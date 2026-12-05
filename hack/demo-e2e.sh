@@ -27,6 +27,9 @@
 # DEMO_E2E_BREAK=action turns the reporting job on before scenario A, so A
 # must fail; DEMO_E2E_BREAK=advice starts demo-advisor with no recordings, so
 # A must fail on the assessment (both prove the checks can fail).
+# DEMO_E2E_THEN names a program that is run once every scenario has passed,
+# with the cluster's kubeconfig and before the cluster is deleted
+# (`make demo-video` records the README's terminal recording with it).
 # ~/.kube/config is never read or written.
 set -euo pipefail
 
@@ -657,3 +660,8 @@ fi
 echo "=== Scenario D: ${DUR_D} ==="
 
 echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, total $((SECONDS - RUN_START))s)"
+
+if [ -n "${DEMO_E2E_THEN:-}" ]; then
+  echo "=== $DEMO_E2E_THEN ==="
+  "$DEMO_E2E_THEN" || fail "$DEMO_E2E_THEN failed"
+fi
