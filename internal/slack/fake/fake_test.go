@@ -110,11 +110,28 @@ func blocksJSON(t *testing.T, blocks ...map[string]any) string {
 
 // postValues is a valid chat.postMessage form with the token in the body.
 func postValues(t *testing.T, text string, blocks ...map[string]any) url.Values {
-	v := url.Values{"token": {token}, "channel": {channel}, "text": {text}}
+	v := url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "text": {text}}
 	if blocks != nil {
 		v.Set("blocks", blocksJSON(t, blocks...))
 	}
 	return v
+}
+
+// with returns a copy of v with key set to value.
+func with(v url.Values, key, value string) url.Values {
+	c := url.Values{}
+	for k, vs := range v {
+		c[k] = append([]string(nil), vs...)
+	}
+	c.Set(key, value)
+	return c
+}
+
+// without returns a copy of v without key.
+func without(v url.Values, key string) url.Values {
+	c := with(v, key, "")
+	c.Del(key)
+	return c
 }
 
 func TestRejections(t *testing.T) {
@@ -148,11 +165,17 @@ func TestRejections(t *testing.T) {
 		{"< in a context element", postValues(t, "hi", contextAngle), "", "chat.postMessage", "invalid_blocks"},
 		{"< in text", postValues(t, "<@U123> hi"), "", "chat.postMessage", "invalid_blocks"},
 		{"a block that is not a text block", postValues(t, "hi", richText), "", "chat.postMessage", "invalid_blocks"},
-		{"blocks that are not a list", url.Values{"token": {token}, "channel": {channel}, "text": {"hi"}, "blocks": {`{"type":"divider"}`}}, "", "chat.postMessage", "invalid_blocks"},
-		{"update of an unknown ts", url.Values{"token": {token}, "channel": {channel}, "ts": {"1733400000.999900"}, "text": {"hi"}}, "", "chat.update", "message_not_found"},
-		{"reply to an unknown ts", url.Values{"token": {token}, "channel": {channel}, "thread_ts": {"1733400000.999900"}, "text": {"hi"}}, "", "chat.postMessage", "message_not_found"},
-		{"no text and no blocks", url.Values{"token": {token}, "channel": {channel}}, "", "chat.postMessage", "no_text"},
-		{"no text and empty blocks", url.Values{"token": {token}, "channel": {channel}, "blocks": {"[]"}}, "", "chat.postMessage", "no_text"},
+		{"blocks that are not a list", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "text": {"hi"}, "blocks": {`{"type":"divider"}`}}, "", "chat.postMessage", "invalid_blocks"},
+		{"update of an unknown ts", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "ts": {"1733400000.999900"}, "text": {"hi"}}, "", "chat.update", "message_not_found"},
+		{"reply to an unknown ts", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "thread_ts": {"1733400000.999900"}, "text": {"hi"}}, "", "chat.postMessage", "message_not_found"},
+		{"no text and no blocks", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}}, "", "chat.postMessage", "no_text"},
+		{"no text and empty blocks", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "blocks": {"[]"}}, "", "chat.postMessage", "no_text"},
+		{"a post without mrkdwn=false", without(postValues(t, "hi"), "mrkdwn"), "", "chat.postMessage", "invalid_arguments"},
+		{"a post with mrkdwn=true", with(postValues(t, "hi"), "mrkdwn", "true"), "", "chat.postMessage", "invalid_arguments"},
+		{"a reply without mrkdwn=false", url.Values{"token": {token}, "channel": {channel}, "thread_ts": {"1733400000.000100"}, "text": {"hi"}}, "", "chat.postMessage", "invalid_arguments"},
+		{"an update without mrkdwn=false", url.Values{"token": {token}, "channel": {channel}, "ts": {"1733400000.000100"}, "text": {"hi"}}, "", "chat.update", "invalid_arguments"},
+		{"a post with parse", with(postValues(t, "hi"), "parse", "none"), "", "chat.postMessage", "invalid_arguments"},
+		{"a post with an empty parse", with(postValues(t, "hi"), "parse", ""), "", "chat.postMessage", "invalid_arguments"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -193,22 +216,22 @@ func TestLimitsAccepted(t *testing.T) {
 func TestRoundTrip(t *testing.T) {
 	f, srv := start(t)
 	first := blocksJSON(t, header("first"))
-	_, a := form(t, srv, "chat.postMessage", url.Values{"token": {token}, "channel": {channel}, "text": {"one"}, "blocks": {first}}, "")
+	_, a := form(t, srv, "chat.postMessage", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "text": {"one"}, "blocks": {first}}, "")
 	if !a.OK {
 		t.Fatalf("post: %+v", a)
 	}
 	ts := a.TS
-	_, b := form(t, srv, "chat.postMessage", url.Values{"token": {token}, "channel": {channel}, "text": {"two"}}, "")
+	_, b := form(t, srv, "chat.postMessage", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "text": {"two"}}, "")
 	if !b.OK || b.TS <= ts {
 		t.Fatalf("second post: %+v, after %s", b, ts)
 	}
 
 	second := blocksJSON(t, header("edited"), section("body"))
-	_, u := form(t, srv, "chat.update", url.Values{"token": {token}, "channel": {channel}, "ts": {ts}, "text": {"one, edited"}, "blocks": {second}}, "")
+	_, u := form(t, srv, "chat.update", url.Values{"token": {token}, "channel": {channel}, "mrkdwn": {"false"}, "ts": {ts}, "text": {"one, edited"}, "blocks": {second}}, "")
 	if !u.OK || u.TS != ts {
 		t.Fatalf("update: %+v", u)
 	}
-	_, r := jsonPost(t, srv, "chat.postMessage", map[string]any{"channel": channel, "thread_ts": ts, "text": "Resolved."}, token)
+	_, r := jsonPost(t, srv, "chat.postMessage", map[string]any{"channel": channel, "thread_ts": ts, "text": "Resolved.", "mrkdwn": false}, token)
 	if !r.OK || r.TS <= b.TS {
 		t.Fatalf("reply: %+v", r)
 	}
@@ -478,13 +501,34 @@ func TestGoldensAccepted(t *testing.T) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			t.Fatal(err)
 		}
-		body := map[string]any{"channel": channel, "text": m.Text, "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false}
+		body := map[string]any{"channel": channel, "text": m.Text, "blocks": m.Blocks, "unfurl_links": false, "unfurl_media": false, "mrkdwn": false}
 		if _, a := jsonPost(t, srv, "chat.postMessage", body, token); !a.OK {
 			t.Errorf("%s: %+v", filepath.Base(file), a)
 		}
 	}
 	if n := len(f.Messages()); n != len(files) {
 		t.Errorf("the fake holds %d messages, want %d", n, len(files))
+	}
+}
+
+// TestJSONBodyNeedsMrkdwnFalse: a JSON body is held to the same rule as a
+// form: the text is sent with formatting off, and no parse mode.
+func TestJSONBodyNeedsMrkdwnFalse(t *testing.T) {
+	f, srv := start(t)
+	for name, body := range map[string]map[string]any{
+		"no mrkdwn":   {"channel": channel, "text": "hi"},
+		"mrkdwn true": {"channel": channel, "text": "hi", "mrkdwn": true},
+		"parse":       {"channel": channel, "text": "hi", "mrkdwn": false, "parse": "none"},
+	} {
+		if _, a := jsonPost(t, srv, "chat.postMessage", body, token); a.OK || a.Error != "invalid_arguments" {
+			t.Errorf("%s: %+v, want invalid_arguments", name, a)
+		}
+	}
+	if _, a := jsonPost(t, srv, "chat.postMessage", map[string]any{"channel": channel, "text": "hi", "mrkdwn": false}, token); !a.OK {
+		t.Errorf("mrkdwn false: %+v", a)
+	}
+	if n := len(f.Messages()); n != 1 {
+		t.Errorf("the fake holds %d messages, want 1", n)
 	}
 }
 

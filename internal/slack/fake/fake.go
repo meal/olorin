@@ -2,9 +2,11 @@
 // that olorin calls, chat.postMessage and chat.update, for tests and the
 // demo. It accepts what Slack accepts for one bot token and one channel, and
 // rejects, with Slack's error names, what Slack's documentation says Slack
-// rejects. It is stricter than Slack on one point on purpose: any "<" in a
+// rejects. It is stricter than Slack on two points on purpose: any "<" in a
 // text object or in the fallback text is rejected, so that an unescaped
-// mention, link or command fails a test.
+// mention, link or command fails a test; and a call that does not send
+// mrkdwn=false, or sends parse, is rejected with invalid_arguments, so that
+// a fallback text Slack would format or link fails a test.
 //
 // Requests may be form-encoded, as slack-go sends them (the token in the
 // "token" field or an Authorization header, blocks as a JSON string), or a
@@ -145,6 +147,8 @@ func mustKind(n int, kind string) {
 type request struct {
 	token, channel, text, ts, threadTS string
 	blocks                             json.RawMessage
+	// plain is true when the call sends mrkdwn=false and no parse.
+	plain bool
 }
 
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +176,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.channel != s.channel {
 		slackError(w, "channel_not_found")
+		return
+	}
+	if !req.plain {
+		slackError(w, "invalid_arguments")
 		return
 	}
 	if req.text == "" && (len(req.blocks) == 0 || isEmptyList(req.blocks)) {
@@ -243,13 +251,16 @@ func parse(w http.ResponseWriter, r *http.Request) (req request, bad string) {
 			TS       string          `json:"ts"`
 			ThreadTS string          `json:"thread_ts"`
 			Blocks   json.RawMessage `json:"blocks"`
+			Mrkdwn   *bool           `json:"mrkdwn"`
+			Parse    *string         `json:"parse"`
 		}
 		raw, err := io.ReadAll(r.Body)
 		if err != nil || json.Unmarshal(raw, &body) != nil {
 			return request{}, "invalid_json"
 		}
 		// A JSON body is authorised only by its header.
-		req = request{channel: body.Channel, text: body.Text, ts: body.TS, threadTS: body.ThreadTS, blocks: body.Blocks}
+		req = request{channel: body.Channel, text: body.Text, ts: body.TS, threadTS: body.ThreadTS, blocks: body.Blocks,
+			plain: body.Mrkdwn != nil && !*body.Mrkdwn && body.Parse == nil}
 		if hasBearer {
 			req.token = bearer
 		}
@@ -262,7 +273,8 @@ func parse(w http.ResponseWriter, r *http.Request) (req request, bad string) {
 		return request{}, "invalid_form_data"
 	}
 	f := r.PostForm
-	req = request{token: f.Get("token"), channel: f.Get("channel"), text: f.Get("text"), ts: f.Get("ts"), threadTS: f.Get("thread_ts")}
+	req = request{token: f.Get("token"), channel: f.Get("channel"), text: f.Get("text"), ts: f.Get("ts"), threadTS: f.Get("thread_ts"),
+		plain: f.Get("mrkdwn") == "false" && !f.Has("parse")}
 	if hasBearer {
 		req.token = bearer
 	}

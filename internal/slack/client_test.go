@@ -313,6 +313,10 @@ func TestClientSendsNoUnfurl(t *testing.T) {
 		if v.Has("reply_broadcast") {
 			t.Errorf("call %d sends reply_broadcast", i)
 		}
+		// The notification text is shown as sent: no formatting, no links.
+		if v.Get("mrkdwn") != "false" || v.Has("parse") {
+			t.Errorf("call %d: mrkdwn=%q, parse sent %v; want mrkdwn=false and no parse", i, v.Get("mrkdwn"), v.Has("parse"))
+		}
 	}
 	if r := received[2]; r.Get("thread_ts") != ts || !strings.Contains(r.Get("blocks"), `"type":"plain_text"`) {
 		t.Errorf("the reply sent thread_ts %q and blocks %s", r.Get("thread_ts"), r.Get("blocks"))

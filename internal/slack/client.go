@@ -86,12 +86,14 @@ func (c *Client) Reply(ctx context.Context, channel, ts, text string) error {
 	return err
 }
 
-// content is m's text and blocks, with link and media unfurling off. The
+// content is m's text and blocks, with formatting of the text off
+// (mrkdwn=false: no bold, no links) and link and media unfurling off. The
 // text is sent as it is: Render has escaped it.
 func content(m Message) slackapi.MsgOption {
 	return slackapi.MsgOptionCompose(
 		slackapi.MsgOptionText(m.Text, false),
 		slackapi.MsgOptionBlocks(m.Blocks...),
+		slackapi.MsgOptionDisableMarkdown(),
 		slackapi.MsgOptionDisableLinkUnfurl(),
 		slackapi.MsgOptionDisableMediaUnfurl(),
 	)
