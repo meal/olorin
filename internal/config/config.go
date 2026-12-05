@@ -292,20 +292,26 @@ func (f *advisorFile) validate() (*Advisor, error) {
 	return a, nil
 }
 
-// slackBlock decodes the slack block strictly: a mapping of known keys with
-// string values. The error names the key and its line.
+// slackBlock decodes the slack block strictly: a mapping of known keys,
+// each given once, with string values. The error names the key and its
+// line.
 func slackBlock(n *yaml.Node) (*slackFile, error) {
 	if n.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("slack: line %d: must be a mapping with channel, tokenFile and apiURL", n.Line)
 	}
 	sf := &slackFile{}
 	fields := map[string]*string{"channel": &sf.Channel, "tokenFile": &sf.TokenFile, "apiURL": &sf.APIURL}
+	seen := map[string]int{} // key → line
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
 		field, known := fields[k.Value]
 		if !known || k.Kind != yaml.ScalarNode {
 			return nil, fmt.Errorf("slack.%s: line %d: unknown key; the keys are channel, tokenFile and apiURL", k.Value, k.Line)
 		}
+		if first, dup := seen[k.Value]; dup {
+			return nil, fmt.Errorf("slack.%s: lines %d and %d: key given twice", k.Value, first, k.Line)
+		}
+		seen[k.Value] = k.Line
 		if v.Kind != yaml.ScalarNode || (v.Tag != "!!str" && v.Tag != "!!null") {
 			return nil, fmt.Errorf("slack.%s: line %d: must be a string", k.Value, v.Line)
 		}

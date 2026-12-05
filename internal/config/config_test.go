@@ -360,6 +360,8 @@ func TestSlackBlockShapeErrors(t *testing.T) {
 		"unknown key in the block": {"slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n", "chanel"},
 		"block not a mapping":      {"slack: true\n", "slack"},
 		"block a list":             {"slack:\n  - C0123456789\n", "slack"},
+		"channel twice":            {"slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  channel: C9999999999\n", "slack.channel"},
+		"tokenFile twice":          {"slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  tokenFile: /etc/olorin/slack/other\n", "slack.tokenFile"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := withBlock(t, "\n"+tc.block)
@@ -380,6 +382,17 @@ func TestSlackBlockShapeErrors(t *testing.T) {
 	}
 }
 
+// TestSlackBlockDuplicateKey: the error names both lines of the key.
+func TestSlackBlockDuplicateKey(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n  channel: C9999999999\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), "slack.channel: lines 23 and 25: key given twice") {
+		t.Errorf("SlackErr = %v, want slack.channel with lines 23 and 25", cfg.SlackErr)
+	}
+}
+
 // TestSlackBlockEmpty: "slack:" with no value is no block, as before.
 func TestSlackBlockEmpty(t *testing.T) {
 	cfg, err := Load(withBlock(t, "\nslack:\n"))
@@ -396,6 +409,8 @@ func TestFileErrorsStayFatal(t *testing.T) {
 		"unknown top-level key":       "slak:\n  channel: C0123456789\n",
 		"unknown key in advisor":      "advisor:\n  url: http://model.example.invalid/v1\n  model: m\n  modle: m\n",
 		"YAML syntax inside slack":    "slack:\n  channel: [C0123456789\n",
+		"slack twice":                 "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\nslack:\n  channel: C9999999999\n  tokenFile: /etc/olorin/slack/token\n",
+		"advisor key twice":           "advisor:\n  url: http://model.example.invalid/v1\n  model: m\n  model: n\n",
 		"valid slack, unknown at top": "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\nextra: 1\n",
 	} {
 		t.Run(name, func(t *testing.T) {

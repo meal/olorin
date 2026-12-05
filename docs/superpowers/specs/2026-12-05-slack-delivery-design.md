@@ -107,11 +107,12 @@ slack:
   (http or https, no credentials, no query).
 - The operator parses the block but never opens the token file and makes no
   call to Slack. Nothing wrong inside the block stops the operator: a value
-  that fails the checks above, an unknown key, or a `slack` value that is not
-  a mapping is logged once at start and the operator runs as without the
-  block, while `olorin slack` refuses to start with that error. The rest of
-  the file is as strict as before (an unknown key elsewhere fails the load),
-  and so is YAML syntax anywhere in the file.
+  that fails the checks above, an unknown key, a key given twice, or a
+  `slack` value that is not a mapping is logged once at start and the
+  operator runs as without the block, while `olorin slack` refuses to start
+  with that error. The rest of the file is as strict as before (an unknown
+  or repeated key elsewhere fails the load), and so is YAML syntax anywhere
+  in the file.
 - `olorin slack` refuses to start without the block or without `--knowledge`.
 - The token is read from the file on every call, as the other tokens are, so
   a rotated Secret is picked up without a restart.
