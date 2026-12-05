@@ -45,3 +45,13 @@ The distinct namespaces of the configured services, sorted, as a JSON array.
 {{- end -}}
 {{- $spaces | uniq | sortAlpha | toJson -}}
 {{- end -}}
+
+{{/*
+The Slack pods' selector labels. The name differs from the operator's, so
+neither Deployment selects the other's pods and the webhook Service never
+sends to the Slack pod.
+*/}}
+{{- define "olorin.slackSelectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}-slack
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}

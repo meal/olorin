@@ -23,14 +23,18 @@ import (
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/operator"
+	"github.com/meal/olorin/internal/slack"
 )
 
 const usage = `usage: olorin controller --config <file> [flags]
        olorin brief <incident> [flags]
+       olorin slack --config <file> --knowledge <dir> [flags]
 
 commands:
   controller   run the webhook receiver and the Incident controller
   brief        print the brief of an investigated Incident
+  slack        post one Slack message per investigated incident and keep it
+               current
 
 flags of controller:
   --config <file>        operator configuration (required)
@@ -48,6 +52,15 @@ flags of brief:
   --knowledge <dir>      query catalogue and playbooks (default $OLORIN_KNOWLEDGE)
   --kubeconfig <file>    client configuration (default: in-cluster, else the
                          default kubeconfig)
+
+flags of slack:
+  --config <file>        operator configuration with a slack block (required)
+  --namespace <name>     namespace to serve (default $POD_NAMESPACE)
+  --knowledge <dir>      query catalogue and playbooks (default
+                         $OLORIN_KNOWLEDGE; required)
+  --metrics-addr <addr>  metrics listen address, "0" disables (default :8081)
+  --health-addr <addr>   health probe listen address, "" disables (default :8082)
+  --leader-elect         elect one active process among replicas
 `
 
 func main() {
@@ -60,6 +73,9 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "brief" {
 		return runBrief(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "slack" {
+		return runSlackCommand(args[1:], stderr)
 	}
 	if len(args) == 0 || args[0] != "controller" {
 		_, _ = fmt.Fprint(stderr, usage)
@@ -223,6 +239,73 @@ func runController(configPath, knowledgeDir string, opts operator.Options) error
 		return fmt.Errorf("load Kubernetes client configuration: %w", err)
 	}
 	mgr, err := operator.New(restCfg, opts)
+	if err != nil {
+		return err
+	}
+	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+// runSlackCommand parses the flags of slack and runs the Slack process.
+func runSlackCommand(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("slack", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		configPath  = fs.String("config", "", "operator configuration file")
+		namespace   = fs.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace to serve")
+		metricsAddr = fs.String("metrics-addr", ":8081", "metrics listen address")
+		healthAddr  = fs.String("health-addr", ":8082", "health probe listen address")
+		leaderElect = fs.Bool("leader-elect", false, "elect one active process")
+		knowledge   = fs.String("knowledge", os.Getenv("OLORIN_KNOWLEDGE"), "knowledge directory")
+	)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected argument %q\n%s", fs.Arg(0), usage)
+		return 2
+	}
+	opts := slack.Options{
+		Namespace: *namespace, MetricsAddr: *metricsAddr, HealthAddr: *healthAddr, LeaderElect: *leaderElect,
+	}
+	if err := runSlack(*configPath, *knowledge, opts); err != nil {
+		_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// runSlack loads the configuration and the knowledge, refuses to start
+// without a slack block or without knowledge, then runs the Slack process
+// until a signal stops it. The token file is not opened here: it is read on
+// every call to Slack.
+func runSlack(configPath, knowledgeDir string, opts slack.Options) error {
+	if configPath == "" {
+		return errors.New("--config is required")
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Slack == nil {
+		return slack.ErrNoSlackConfig
+	}
+	if knowledgeDir == "" {
+		return slack.ErrNoKnowledge
+	}
+	opts.Config = cfg
+	if opts.Knowledge, err = investigate.LoadKnowledge(knowledgeDir); err != nil {
+		return err
+	}
+	if opts.Namespace == "" {
+		return errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
+	}
+	ctrl.SetLogger(logr.FromSlogHandler(slog.NewJSONHandler(os.Stderr, nil)))
+
+	restCfg, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("load Kubernetes client configuration: %w", err)
+	}
+	mgr, err := slack.NewManager(restCfg, opts)
 	if err != nil {
 		return err
 	}

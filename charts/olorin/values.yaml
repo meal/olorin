@@ -32,6 +32,13 @@ config:
   #   reasoning:
   #     reads: low
   #     hypotheses: medium
+  # Optional: where the Slack process posts one message per incident (see
+  # slack below). Absent by default. channel is a channel ID, not a name.
+  # tokenFile must be /etc/olorin/slack/token, where the Slack Secret's token
+  # is mounted; the operator never opens it.
+  # slack:
+  #   channel: C0123456789
+  #   tokenFile: /etc/olorin/slack/token
 
 # The knowledge the operator investigates with: the query catalogue and the
 # playbooks, as the text of the files, byte for byte (the operator and
@@ -48,6 +55,25 @@ tokens:
   # Name of an existing Secret holding one key per source token file.
   # The chart never creates a Secret. Required.
   existingSecret: ""
+
+# The Slack process: a second Deployment, with its own ServiceAccount, that
+# posts one message per investigated incident to config.slack.channel and
+# keeps it current. It may read Incidents and write their status.delivery in
+# the release namespace, record events and hold its own leader-election
+# Lease, and nothing else: it reads no service namespace and does not mount
+# the tokens Secret. Enabling it needs config.slack and the knowledge above.
+slack:
+  enabled: false
+  # Name of an existing Secret whose key "token" holds the Slack bot token
+  # (xoxb-...), mounted at /etc/olorin/slack/token. The chart never creates
+  # a Secret. Required when enabled.
+  existingSecret: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
 
 resources:
   requests:
