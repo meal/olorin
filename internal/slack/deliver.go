@@ -225,7 +225,8 @@ func (r *Reconciler) post(ctx context.Context, key types.NamespacedName, inc *v1
 }
 
 // update edits the incident's message when what it shows changed, and
-// closes it once the incident is resolved or superseded.
+// closes it once the incident is resolved or superseded: an edit, then a
+// reply in its thread.
 func (r *Reconciler) update(ctx context.Context, key types.NamespacedName, inc *v1alpha1.Incident) (ctrl.Result, error) {
 	stored := *inc.Status.Delivery
 	why, err := r.untrusted(ctx, inc)
@@ -274,7 +275,11 @@ func (r *Reconciler) update(ctx context.Context, key types.NamespacedName, inc *
 
 	log := ctrl.LoggerFrom(ctx)
 	d := stored
-	if hash != stored.Hash {
+	// A close always edits first, even when the message is unchanged: the
+	// edit is idempotent, and Slack refuses it for a message that is gone or
+	// not the bot's own, so no reply follows unless the edit of that ts
+	// succeeded in this reconcile.
+	if hash != stored.Hash || closing != "" {
 		err := r.call(ctx, func(ctx context.Context) error { return r.Slack.Update(ctx, stored.Channel, stored.TS, m) })
 		if err != nil {
 			return r.failed(ctx, key, inc, d, err)

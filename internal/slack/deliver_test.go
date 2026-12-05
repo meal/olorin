@@ -518,6 +518,94 @@ func TestDeliverCloses(t *testing.T) {
 	})
 }
 
+// methods lists the method and outcome of each call from the n-th on.
+func (r *rig) methods(from int) []string {
+	var out []string
+	for _, c := range r.sent()[from:] {
+		out = append(out, fmt.Sprintf("%s %v", c.method, c.ok))
+	}
+	return out
+}
+
+// TestDeliverCloseEditsFirst pins that a closing reply is sent only after
+// an edit of the same ts succeeded in the same reconcile, so that a stored
+// record changed by hand cannot make the bot reply under a message it
+// cannot edit (one that is gone, or not its own).
+func TestDeliverCloseEditsFirst(t *testing.T) {
+	// closed is a resolved incident whose message was closed, with closed
+	// then patched back to false (constructed: a hand edit of the status).
+	closed := func(t *testing.T) (*rig, *Reconciler) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		r.create(r.advised("inc-b"))
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", resolve)
+		r.deliver(rec, "inc-b")
+		r.wantCalls(3)
+		r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Delivery.Closed = false })
+		return r, rec
+	}
+
+	t.Run("closed patched back to false", func(t *testing.T) {
+		r, rec := closed(t)
+		r.deliver(rec, "inc-b")
+		if got := r.methods(3); !slices.Equal(got, []string{"chat.update true", "chat.postMessage true"}) {
+			t.Errorf("calls after the patch = %q, want an edit, then the reply", got)
+		}
+		if d := r.wantDelivered("inc-b"); !d.Closed {
+			t.Errorf("delivery = %+v, want closed", d)
+		}
+		r.deliver(rec, "inc-b")
+		r.wantCalls(5)
+	})
+
+	t.Run("closed patched back, the edit refused", func(t *testing.T) {
+		r, rec := closed(t)
+		// The answer Slack gives for a message the bot did not post.
+		r.fake.FailNext(1, "cant_update_message")
+		r.deliver(rec, "inc-b")
+		if got := r.methods(3); !slices.Equal(got, []string{"chat.update false"}) {
+			t.Errorf("calls after the patch = %q, want one refused edit and no reply", got)
+		}
+		if m := r.fake.Messages()[0]; len(m.Replies) != 1 {
+			t.Errorf("replies = %q, want only the first", m.Replies)
+		}
+		if d := r.get("inc-b").Status.Delivery; !d.Closed || d.State != v1alpha1.DeliveryFailed || d.ErrorClass != ClassRejected {
+			t.Errorf("delivery = %+v, want closed, Failed/rejected", d)
+		}
+		r.clock.Advance(10 * time.Minute)
+		r.deliver(rec, "inc-b")
+		r.wantCalls(4)
+	})
+
+	t.Run("a ts the bot did not post", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		r.create(r.advised("inc-b"))
+		r.deliver(rec, "inc-b")
+		// Constructed: the ts is pointed at a message the fake does not
+		// hold, and the hash is that of the resolved message, so nothing
+		// but the close is due.
+		r.change("inc-b", resolve)
+		r.change("inc-b", func(inc *v1alpha1.Incident) {
+			inc.Status.Delivery.TS = "1733400000.999900"
+			inc.Status.Delivery.Hash = render(t, inc, r.know).Hash()
+		})
+		r.deliver(rec, "inc-b")
+		if got := r.methods(1); !slices.Equal(got, []string{"chat.update false"}) {
+			t.Errorf("calls = %q, want one failed edit and no reply", got)
+		}
+		if d := r.get("inc-b").Status.Delivery; !d.Closed || d.ErrorClass != ClassRejected {
+			t.Errorf("delivery = %+v, want closed, rejected", d)
+		}
+		if m := r.fake.Messages()[0]; len(m.Replies) != 0 {
+			t.Errorf("replies = %q, want none", m.Replies)
+		}
+		r.deliver(rec, "inc-b")
+		r.wantCalls(2)
+	})
+}
+
 func TestDeliverSkips(t *testing.T) {
 	cases := []struct {
 		name  string

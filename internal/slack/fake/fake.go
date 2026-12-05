@@ -47,7 +47,7 @@ type Message struct {
 	Text string `json:"text"`
 	// Blocks is the blocks as last sent; nil when the message has none.
 	Blocks json.RawMessage `json:"blocks"`
-	// Edits counts the chat.update calls that changed the message.
+	// Edits counts the chat.update calls of the message the fake accepted.
 	Edits int `json:"edits"`
 	// Replies is the text of each reply in the message's thread, in order.
 	Replies []string `json:"replies"`
