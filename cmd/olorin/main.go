@@ -280,9 +280,9 @@ func runSlackCommand(args []string, stderr io.Writer) int {
 }
 
 // runSlack loads the configuration and the knowledge, refuses to start
-// without a slack block or without knowledge, then runs the Slack process
-// until a signal stops it. The token file is not opened here: it is read on
-// every call to Slack.
+// with an invalid slack block, without one or without knowledge, then runs
+// the Slack process until a signal stops it. The token file is not opened
+// here: it is read on every call to Slack.
 func runSlack(configPath, knowledgeDir string, opts slack.Options) error {
 	if configPath == "" {
 		return errors.New("--config is required")

@@ -503,8 +503,8 @@ buttons, no commands, and it reads nothing back from Slack.
 - **Close:** when the incident turns `Resolved` or `Superseded`, the message
   is edited once more (its headline changes) and, once that edit succeeded,
   one reply is posted in its thread, `Resolved at 10:42 UTC.` or
-  `Superseded by a newer episode.`, not broadcast to the channel. Whether the reply notifies anyone depends on who
-  follows the thread.
+  `Superseded by a newer episode.`, not broadcast to the channel. Whether the
+  reply notifies anyone depends on who follows the thread.
 - **A closed message is final.** It is never edited or replied to again: not
   for an assessment written after the resolution, a knowledge change or an
   image upgrade. `olorin brief` shows the current state.
@@ -638,7 +638,8 @@ is gone or not the bot's, so no reply lands under anyone else's message.
 If another writer removes `status.delivery` (an older operator binary
 during an upgrade), the Slack process writes back the record it last stored,
 without calling Slack; after a restart of the Slack process that record is
-no longer known.
+no longer known, and a firing incident investigated less than an hour ago
+is posted again.
 
 **The duplicate window.** The order is post, then store the `ts`, and before
 every post the Incident is read from the API server, so a restart or a new
