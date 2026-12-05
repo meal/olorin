@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -118,6 +119,9 @@ type rig struct {
 	mu     sync.Mutex
 	calls  []call
 	onCall func() // run as a call arrives, before the fake answers it
+	// onAnswer is run once the client has received a call's whole answer,
+	// before slack-go reads it.
+	onAnswer func()
 	// deadlines holds, for each request the client sent, the real time
 	// left before its context's deadline.
 	deadlines []deadlineSeen
@@ -166,8 +170,20 @@ func rigOn(t *testing.T, cfg *rest.Config, c client.Client) *rig {
 			deadline, ok := req.Context().Deadline()
 			r.mu.Lock()
 			r.deadlines = append(r.deadlines, deadlineSeen{left: time.Until(deadline), ok: ok})
+			hook := r.onAnswer
 			r.mu.Unlock()
-			return transport.RoundTrip(req)
+			resp, err := transport.RoundTrip(req)
+			if err != nil || hook == nil {
+				return resp, err
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			hook()
+			return resp, nil
 		}),
 	}}
 	r.cfg = &config.Config{Slack: &config.Slack{Channel: testChannel, TokenFile: tokens, APIURL: srv.URL}}
@@ -1018,6 +1034,51 @@ func TestDeliverFailures(t *testing.T) {
 		r.deliver(rec, "inc-p")
 		r.wantDelivered("inc-e")
 		r.wantDelivered("inc-p")
+	})
+
+	t.Run("stopped after Slack accepted", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		inc, adv := r.unadvised("inc-b")
+		r.create(inc)
+
+		// Shutdown or lost leadership just after Slack answered: the
+		// reconcile's context is cancelled once the answer is in, and the
+		// result must still be stored.
+		stopped := func(mutate func()) {
+			t.Helper()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r.mu.Lock()
+			r.onAnswer = cancel
+			r.mu.Unlock()
+			mutate()
+			_, err := r.reconcileCtx(ctx, rec, "inc-b")
+			r.mu.Lock()
+			r.onAnswer = nil
+			r.mu.Unlock()
+			if err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("test setup: the context was not cancelled")
+			}
+		}
+		stopped(func() {})
+		r.wantCalls(1)
+		posted := r.wantDelivered("inc-b")
+
+		stopped(func() {
+			r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Advice = adv })
+		})
+		r.wantCalls(2)
+		if d := r.wantDelivered("inc-b"); d.TS != posted.TS || d.Hash == posted.Hash {
+			t.Errorf("delivery after the edit = %+v, want ts %s and a new hash", d, posted.TS)
+		}
+
+		// A new process changes nothing.
+		r.deliver(r.reconciler(r.c), "inc-b")
+		r.wantCalls(2)
 	})
 
 	t.Run("rate limited", func(t *testing.T) {

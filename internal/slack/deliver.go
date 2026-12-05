@@ -40,6 +40,8 @@ const (
 	personRetry = 5 * time.Minute
 	// probeEvery is the least time between two probes of an old CRD.
 	probeEvery = 5 * time.Minute
+	// storeTimeout bounds the write of a result Slack has accepted.
+	storeTimeout = 5 * time.Second
 )
 
 // ErrOldCRD means the API server does not store status.delivery.
@@ -219,7 +221,7 @@ func (r *Reconciler) post(ctx context.Context, key types.NamespacedName, inc *v1
 	ctrl.LoggerFrom(ctx).Info("message posted", "ts", ts)
 	d = v1alpha1.Delivery{Channel: channel, TS: ts, Hash: m.Hash()}
 	r.succeeded(key, fresh.UID, &d)
-	return r.store(ctx, key, fresh.UID, d)
+	return r.storeAccepted(ctx, key, fresh.UID, d)
 }
 
 // update edits the incident's message when what it shows changed, and
@@ -292,7 +294,7 @@ func (r *Reconciler) update(ctx context.Context, key types.NamespacedName, inc *
 		d.Closed = true
 		r.succeeded(key, inc.UID, &d)
 	}
-	return r.store(ctx, key, inc.UID, d)
+	return r.storeAccepted(ctx, key, inc.UID, d)
 }
 
 // untrusted returns why the stored record of inc must not steer a call, or
@@ -451,6 +453,15 @@ func retryDelay(e *Error, attempts int32) time.Duration {
 		return min(d, maxBackoff)
 	}
 	return personRetry
+}
+
+// storeAccepted stores d, the result of calls Slack accepted, even when ctx
+// ends meanwhile (the process is stopping): a ts lost here would be posted
+// again by the next process.
+func (r *Reconciler) storeAccepted(ctx context.Context, key types.NamespacedName, uid types.UID, d v1alpha1.Delivery) (ctrl.Result, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
+	defer cancel()
+	return r.store(ctx, key, uid, d)
 }
 
 // store writes d into status.delivery of the stored Incident uid, touching
