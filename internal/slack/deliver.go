@@ -436,11 +436,13 @@ func (r *Reconciler) failed(ctx context.Context, key types.NamespacedName, inc *
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
-// retryDelay is the wait after the attempts-th consecutive failure e.
+// retryDelay is the wait after the attempts-th consecutive failure e. A
+// Retry-After is honoured up to maxBackoff: the channel waits it out for
+// every incident.
 func retryDelay(e *Error, attempts int32) time.Duration {
 	switch e.Class {
 	case ClassRateLimited:
-		return max(e.RetryAfter, time.Second)
+		return min(max(e.RetryAfter, time.Second), maxBackoff)
 	case ClassUnreachable, ClassTimeout:
 		d := minBackoff
 		for i := int32(1); i < attempts && d < maxBackoff; i++ {

@@ -1037,6 +1037,29 @@ func TestDeliverFailures(t *testing.T) {
 		r.wantDelivered("inc-b")
 	})
 
+	t.Run("a Retry-After over 5m waits 5m", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		r.create(r.advised("inc-1"))
+		r.create(r.advised("inc-2"))
+		r.fake.FailNext(1, "429:3600")
+		res, err := r.reconcile(rec, "inc-1")
+		if err != nil || res.RequeueAfter != 5*time.Minute {
+			t.Fatalf("%+v, %v; want a requeue after 5m", res, err)
+		}
+		limited := r.clock.Now()
+		// The pause of the channel is capped as well: the next incident's
+		// call waits 5m, not an hour.
+		r.deliver(rec, "inc-2")
+		r.wantDelivered("inc-2")
+		sent := r.sent()
+		if len(sent) != 2 || sent[1].at.Sub(limited) != 5*time.Minute {
+			t.Fatalf("calls = %+v, want the 429 and a post 5m later", sent)
+		}
+		r.deliver(rec, "inc-1")
+		r.wantDelivered("inc-1")
+	})
+
 	t.Run("auth", func(t *testing.T) {
 		r := newRig(t)
 		rec := r.reconciler(r.c)
