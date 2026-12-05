@@ -438,7 +438,6 @@ TEXT=""
 delivery_of() {
   kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o json | jq -c '.status.delivery // {}'
 }
-has_delivery() { [ -n "$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o jsonpath='{.status.delivery.state}')" ]; }
 is_closed() { [ "$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o jsonpath='{.status.delivery.closed}')" = true ]; }
 
 # slack_read keeps the fake's GET /messages in $WORK/slack.json.
@@ -454,6 +453,12 @@ slack_read() {
 # it (no spaces; <, >, &, U+2028 and U+2029 escaped).
 msg() {
   if [ "$2" = message_hash ]; then
+    # Recomputing Go's hash with jq relies on three things: the fake stores
+    # the blocks verbatim, keys in the order Go wrote them; Clean has made
+    # every text printable valid UTF-8, so apart from the newlines between
+    # lines (\n for both) the only characters jq and Go encode differently
+    # are the ones escaped here; and the blocks hold no numbers, whose form
+    # jq might change.
     local json
     json="$(msg "$1" '{text, blocks} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e") | gsub("&"; "\\u0026")
       | gsub("\u2028"; "\\u2028") | gsub("\u2029"; "\\u2029")')" || return 1
@@ -465,14 +470,25 @@ msg() {
 }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
 
-# slack_delivered waits for the Slack process to record a delivery for $INC
-# and fails unless it is Delivered with a ts in Slack's format; sets SLACK_TS.
+# slack_delivered polls until the Slack process records $INC as Delivered,
+# and fails unless its ts is in Slack's format; sets SLACK_TS. A failure
+# that needs a person (class auth, channel or rejected) fails at once; a
+# transient one (unreachable, timeout, rate_limited) is waited out for up to
+# 90 s.
 slack_delivered() {
-  local d
-  wait_for "status.delivery on $INC" 90 has_delivery
-  d="$(delivery_of "$INC")" || fail "cannot read status.delivery of $INC"
-  [ "$(jq -r .state <<<"$d")" = Delivered ] ||
-    fail "scenario $SCEN: want status.delivery.state Delivered, have $(jq -r '"\(.state) (errorClass \(.errorClass // "none"), attempts \(.attempts // 0))"' <<<"$d")"
+  local d state have deadline=$((SECONDS + 90))
+  while :; do
+    d="$(delivery_of "$INC")" || fail "cannot read status.delivery of $INC"
+    state="$(jq -r '.state // ""' <<<"$d")"
+    [ "$state" != Delivered ] || break
+    have="$(jq -r 'if .state then "\(.state) (errorClass \(.errorClass // "none"), attempts \(.attempts // 0))" else "none" end' <<<"$d")"
+    case "$(jq -r '.errorClass // ""' <<<"$d")" in
+    auth | channel | rejected) fail "scenario $SCEN: want status.delivery.state Delivered, have $have" ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "scenario $SCEN: timed out after 90s waiting for status.delivery.state Delivered, have $have"
+    sleep 1
+  done
   SLACK_TS="$(jq -r '.ts // ""' <<<"$d")"
   [[ "$SLACK_TS" =~ ^[0-9]{10}\.[0-9]{6}$ ]] || fail "scenario $SCEN: status.delivery.ts '$SLACK_TS' is not in Slack's format"
 }
@@ -586,13 +602,12 @@ slack_leads() {
 }
 
 # slack_restart deletes the Slack pod and checks that its successor, once it
-# leads and the fake's call count has settled, left the messages and their
-# replies as they were.
+# leads and the fake's call count has settled, made no call: the call count,
+# the messages, their edits and their replies are as they were.
 slack_restart() {
-  local old before after calls
-  slack_read || fail "GET /messages did not answer"
-  before="$(jq -c '[.messages[] | {ts, replies: (.replies | length)}]' "$WORK/slack.json")"
-  calls="$(jq .calls "$WORK/slack.json")"
+  local old before after
+  slack_settled
+  before="$(jq -c '{calls, messages: [.messages[] | {ts, edits, replies: (.replies | length)}]}' "$WORK/slack.json")"
   old="$(kubectl -n "$NAMESPACE" get pods -l "$SLACK_SELECTOR" -o jsonpath='{.items[*].metadata.name}')" ||
     fail "cannot list the Slack pod"
   [ -n "$old" ] && [ "${old// /}" = "$old" ] || fail "want one Slack pod, have: '$old'"
@@ -601,10 +616,10 @@ slack_restart() {
   wait_for "the Lease $SLACK_LEASE to name $SLACK_POD" 60 slack_leads
   ok "the Slack pod $old is replaced by $SLACK_POD, which holds the Lease $SLACK_LEASE"
   slack_settled
-  after="$(jq -c '[.messages[] | {ts, replies: (.replies | length)}]' "$WORK/slack.json")"
+  after="$(jq -c '{calls, messages: [.messages[] | {ts, edits, replies: (.replies | length)}]}' "$WORK/slack.json")"
   [ "$after" = "$before" ] ||
-    fail "after the restart the fake's messages and reply counts are $after, want $before"
-  ok "Slack: after the restart still $SLACK_MSGS messages and no new reply (calls $calls before, $(jq .calls "$WORK/slack.json") after)"
+    fail "after the restart the fake's call count, messages, edits and replies are $after, want $before"
+  ok "Slack: after the restart no call was made: still $(jq .calls <<<"$after") calls, $SLACK_MSGS messages, no new edit or reply"
 }
 
 # ---------------------------------------------------------------------------
