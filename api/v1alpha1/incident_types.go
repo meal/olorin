@@ -105,6 +105,54 @@ type IncidentStatus struct {
 	// firing episode. The lifecycle controller never sets it.
 	// +optional
 	Investigation *Investigation `json:"investigation,omitempty"`
+	// Delivery records the Slack message for this incident. Only the Slack
+	// process writes it.
+	// +optional
+	Delivery *Delivery `json:"delivery,omitempty"`
+}
+
+// DeliveryState says whether the last delivery attempt succeeded.
+// +kubebuilder:validation:Enum=Delivered;Failed
+type DeliveryState string
+
+const (
+	// DeliveryDelivered means the message was posted or edited.
+	DeliveryDelivered DeliveryState = "Delivered"
+	// DeliveryFailed means the last attempt failed; ErrorClass says how.
+	DeliveryFailed DeliveryState = "Failed"
+)
+
+// Delivery is where an incident's Slack message is and how delivery went.
+// Slack's error text is never stored.
+type Delivery struct {
+	// Channel is the channel the message was posted to.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	Channel string `json:"channel,omitempty"`
+	// TS is the message's timestamp, Slack's identifier for it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	TS string `json:"ts,omitempty"`
+	// Hash identifies the content last delivered.
+	// +optional
+	// +kubebuilder:validation:MaxLength=80
+	Hash string `json:"hash,omitempty"`
+	// DeliveredAt is when the last successful call completed.
+	// +optional
+	DeliveredAt *metav1.Time `json:"deliveredAt,omitempty"`
+	// Closed is set once the message is final; it is never edited again.
+	// +optional
+	Closed bool `json:"closed,omitempty"`
+	// +optional
+	State DeliveryState `json:"state,omitempty"`
+	// ErrorClass is set only when State is Failed.
+	// +optional
+	// +kubebuilder:validation:Enum=unreachable;timeout;rate_limited;auth;channel;rejected;""
+	ErrorClass string `json:"errorClass,omitempty"`
+	// Attempts counts consecutive failed attempts.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	Attempts int32 `json:"attempts,omitempty"`
 }
 
 // Limits of the stored investigation.
