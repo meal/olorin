@@ -20,6 +20,7 @@ import (
 
 	"github.com/meal/olorin/internal/advisor"
 	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/slack"
 )
 
 func TestRunUsageErrors(t *testing.T) {
@@ -54,6 +55,9 @@ func TestRunUsageErrors(t *testing.T) {
 		{"flag of replay on backend", []string{"backend", "--recordings", "r"}, "flag provided but not defined: -recordings"},
 		{"flag of capture on replay", []string{"advisor-replay", "--model", "m"}, "flag provided but not defined: -model"},
 		{"flag of capture on backend", []string{"backend", "--model", "m"}, "flag provided but not defined: -model"},
+		{"slack fake without token", []string{"slack-fake", "--channel", "C0123456789"}, "--token and --channel are required"},
+		{"slack fake without channel", []string{"slack-fake", "--token", "t"}, "--token and --channel are required"},
+		{"flag of replay on slack fake", []string{"slack-fake", "--recordings", "r"}, "flag provided but not defined: -recordings"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -324,6 +328,87 @@ func TestAdvisorReplayFails(t *testing.T) {
 	defer func() { _ = held.Close() }()
 	code = runContext(context.Background(), []string{"advisor-replay", "--listen", held.Addr().String(), "--recordings", "../../testdata/advisor/recordings"}, &stderr)
 	if code != 1 {
+		t.Errorf("a bad listen address: exit code %d, want 1; stderr:\n%s", code, stderr.String())
+	}
+}
+
+// TestSlackFake starts the slack-fake role on port 0, posts to it with the
+// real client and reads the message back from /messages.
+func TestSlackFake(t *testing.T) {
+	const token = "xoxb-demo-token"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &lineSignal{ready: make(chan struct{})}
+	code := make(chan int, 1)
+	go func() {
+		code <- runContext(ctx, []string{"slack-fake", "--listen", "127.0.0.1:0", "--token", token, "--channel", "C0123456789"}, stderr)
+	}()
+	select {
+	case <-stderr.ready:
+	case c := <-code:
+		t.Fatalf("the role ended with exit code %d; stderr:\n%s", c, stderr.String())
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the role did not start; stderr:\n%s", stderr.String())
+	}
+	m := regexp.MustCompile(`slack-fake listening on (\S+) for channel C0123456789\n`).FindStringSubmatch(stderr.String())
+	if m == nil {
+		t.Fatalf("stderr does not name the address and the channel:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), token) {
+		t.Error("stderr holds the token")
+	}
+	base := "http://" + m[1]
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &slack.Client{APIURL: base, TokenFile: tokenFile}
+	ts, err := c.Post(context.Background(), "C0123456789", slack.Message{Text: "Firing: demo"})
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+
+	resp, err := http.Get(base + "/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Calls    int `json:"calls"`
+		Messages []struct {
+			TS   string `json:"ts"`
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&got)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Calls != 1 || len(got.Messages) != 1 || got.Messages[0].TS != ts || got.Messages[0].Text != "Firing: demo" {
+		t.Errorf("/messages = %+v", got)
+	}
+
+	cancel()
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Errorf("exit code %d, want 0; stderr:\n%s", c, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the role did not stop")
+	}
+}
+
+func TestSlackFakeFails(t *testing.T) {
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"slack-fake", "--listen", held.Addr().String(), "--token", "t", "--channel", "C0123456789"}, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "demo: slack-fake: ") {
 		t.Errorf("a bad listen address: exit code %d, want 1; stderr:\n%s", code, stderr.String())
 	}
 }
