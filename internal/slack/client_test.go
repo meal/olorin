@@ -330,6 +330,9 @@ func TestClientLogsNoToken(t *testing.T) {
 		"error name": func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, `{"ok":false,"error":"bad token `+testToken+`"}`)
 		},
+		"response metadata": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"ok":false,"error":"invalid_blocks","response_metadata":{"messages":["bad token `+testToken+`"]}}`)
+		},
 		"status": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Token", testToken)
 			w.WriteHeader(http.StatusBadGateway)
@@ -357,6 +360,35 @@ func TestClientLogsNoToken(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	checkDetail(t, e)
+}
+
+// TestClientDetailHasReason: Slack's reason for refusing a message, in
+// response_metadata.messages, is in the error's detail after its name.
+func TestClientDetailHasReason(t *testing.T) {
+	_, _, c := startFake(t)
+	_, err := c.Post(context.Background(), testChannel, Message{Text: "x", Blocks: []slackapi.Block{section("<!channel>")}})
+	var e *Error
+	if !errors.As(err, &e) || e.Class != ClassRejected {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.HasPrefix(e.Detail, "invalid_blocks: [ERROR] ") || !strings.Contains(e.Detail, "[json-pointer:/blocks/0]") {
+		t.Errorf("Detail = %q, want invalid_blocks and the fake's reason", e.Detail)
+	}
+	checkDetail(t, e)
+
+	// Constructed: several messages, together over the limit and holding
+	// a control character.
+	c = constructed(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":false,"error":"invalid_blocks","response_metadata":{"messages":["[ERROR] one\u0007","`+strings.Repeat("é", 300)+`"]}}`)
+	})
+	_, err = c.Post(context.Background(), testChannel, testMessage("x"))
+	if !errors.As(err, &e) || e.Class != ClassRejected {
+		t.Fatalf("err = %v", err)
+	}
+	n := len([]rune(e.Detail))
+	if n != 200 || !strings.HasPrefix(e.Detail, "invalid_blocks: [ERROR] one") || !strings.Contains(e.Detail, "; éé") || strings.Contains(e.Detail, "\a") {
+		t.Errorf("Detail has %d characters: %q", n, e.Detail)
+	}
 }
 
 func TestClientDetailCut(t *testing.T) {

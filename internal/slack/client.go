@@ -30,9 +30,10 @@ const maxDetail = 200
 // Error is a failed Slack call.
 type Error struct {
 	Class string
-	// Detail is Slack's error name or the transport's error, printable and
-	// at most 200 characters. It is meant for the log and never holds the
-	// token.
+	// Detail is Slack's error name, with the reasons of its
+	// response_metadata.messages if any, or the transport's error;
+	// printable and at most 200 characters. It is meant for the log and
+	// never holds the token.
 	Detail string
 	// RetryAfter is Slack's Retry-After for ClassRateLimited, else 0.
 	RetryAfter time.Duration
@@ -152,7 +153,13 @@ func classify(err error, token string) *Error {
 		// 5xx, and any other status: a redirect or a 404 is no Slack API.
 		return &Error{Class: ClassUnreachable, Detail: detail(err.Error(), token)}
 	case errors.As(err, &answer):
-		return &Error{Class: answerClass(answer.Err), Detail: detail(answer.Err, token), name: answer.Err}
+		// Slack's reason, if any, follows the error name: for invalid_blocks
+		// it names the block at fault.
+		text := answer.Err
+		if msgs := answer.ResponseMetadata.Messages; len(msgs) > 0 {
+			text += ": " + strings.Join(msgs, "; ")
+		}
+		return &Error{Class: answerClass(answer.Err), Detail: detail(text, token), name: answer.Err}
 	}
 	// No connection, or an answer that is not Slack's JSON.
 	return &Error{Class: ClassUnreachable, Detail: detail(err.Error(), token)}

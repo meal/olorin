@@ -28,10 +28,13 @@ var tsPattern = regexp.MustCompile(`^[0-9]{10}\.[0-9]{6}$`)
 
 // answer is Slack's JSON answer.
 type answer struct {
-	OK      bool   `json:"ok"`
-	Error   string `json:"error"`
-	Channel string `json:"channel"`
-	TS      string `json:"ts"`
+	OK               bool   `json:"ok"`
+	Error            string `json:"error"`
+	Channel          string `json:"channel"`
+	TS               string `json:"ts"`
+	ResponseMetadata struct {
+		Messages []string `json:"messages"`
+	} `json:"response_metadata"`
 }
 
 func start(t *testing.T) (*fake.Server, *httptest.Server) {
@@ -189,6 +192,38 @@ func TestRejections(t *testing.T) {
 			}
 			if n := f.Calls(); n != 1 {
 				t.Errorf("Calls() = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// TestInvalidBlocksReason: an invalid_blocks answer says why in
+// response_metadata.messages, as Slack's does, naming the place with a JSON
+// pointer.
+func TestInvalidBlocksReason(t *testing.T) {
+	many := make([]map[string]any, 51)
+	for i := range many {
+		many[i] = section("x")
+	}
+	cases := []struct {
+		name   string
+		values url.Values
+		want   string
+	}{
+		{"51 blocks", postValues(t, "hi", many...), "[json-pointer:/blocks]"},
+		{"section of 3001", postValues(t, "hi", header("h"), section(strings.Repeat("x", 3001))), "[json-pointer:/blocks/1/text]"},
+		{"header of 151", postValues(t, "hi", header(strings.Repeat("x", 151))), "[json-pointer:/blocks/0/text]"},
+		{"< in a block", postValues(t, "hi", section("ok"), section("<!channel>")), "[json-pointer:/blocks/1]"},
+		{"< in text", postValues(t, "<@U123> hi"), "[json-pointer:/text]"},
+		{"blocks that are not a list", with(postValues(t, "hi"), "blocks", `{"type":"divider"}`), "[json-pointer:/blocks]"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, srv := start(t)
+			_, a := form(t, srv, "chat.postMessage", c.values, "")
+			msgs := a.ResponseMetadata.Messages
+			if a.Error != "invalid_blocks" || len(msgs) != 1 || !strings.HasPrefix(msgs[0], "[ERROR] ") || !strings.HasSuffix(msgs[0], c.want) {
+				t.Errorf("answer = %+v, want invalid_blocks with one message \"[ERROR] … %s\"", a, c.want)
 			}
 		})
 	}

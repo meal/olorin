@@ -186,8 +186,15 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		slackError(w, "no_text")
 		return
 	}
-	if strings.Contains(req.text, "<") || (req.blocks != nil && !validBlocks(req.blocks)) {
-		slackError(w, "invalid_blocks")
+	reason := ""
+	if strings.Contains(req.text, "<") {
+		reason = `"<" is refused in text [json-pointer:/text]`
+	} else if req.blocks != nil {
+		reason = blocksProblem(req.blocks)
+	}
+	if reason != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "invalid_blocks",
+			"response_metadata": map[string]any{"messages": []string{"[ERROR] " + reason}}})
 		return
 	}
 	switch {
@@ -289,36 +296,42 @@ func isEmptyList(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &l) == nil && len(l) == 0
 }
 
-// validBlocks checks blocks against Slack's limits and the fake's rule that
-// every text is plain_text without "<". Only the block types that carry
-// text in text objects, and dividers, are accepted.
-func validBlocks(raw json.RawMessage) bool {
+// blocksProblem checks blocks against Slack's limits and the fake's rule
+// that every text is plain_text without "<", and returns what is wrong, as
+// Slack words it in response_metadata.messages (the place as a JSON
+// pointer), or "". Only the block types that carry text in text objects,
+// and dividers, are accepted.
+func blocksProblem(raw json.RawMessage) string {
 	var blocks []map[string]any
-	if json.Unmarshal(raw, &blocks) != nil || len(blocks) > maxBlocks {
-		return false
+	if json.Unmarshal(raw, &blocks) != nil {
+		return "must be a list of block objects [json-pointer:/blocks]"
 	}
-	for _, b := range blocks {
+	if len(blocks) > maxBlocks {
+		return fmt.Sprintf("no more than %d items allowed [json-pointer:/blocks]", maxBlocks)
+	}
+	for i, b := range blocks {
+		at := fmt.Sprintf("/blocks/%d", i)
 		if b == nil {
-			return false
+			return "must be an object [json-pointer:" + at + "]"
 		}
 		switch b["type"] {
 		case "header":
 			if !textObject(b["text"], maxHeader) {
-				return false
+				return fmt.Sprintf("must be a plain_text object of 1 to %d characters [json-pointer:%s/text]", maxHeader, at)
 			}
 		case "section":
 			if t, has := b["text"]; has && !textObject(t, maxSection) {
-				return false
+				return fmt.Sprintf("must be a plain_text object of 1 to %d characters [json-pointer:%s/text]", maxSection, at)
 			}
 		case "context", "divider":
 		default:
-			return false
+			return "unsupported type [json-pointer:" + at + "/type]"
 		}
 		if !textsPlain(b) {
-			return false
+			return `every text must be plain_text without "<" [json-pointer:` + at + "]"
 		}
 	}
-	return true
+	return ""
 }
 
 // textObject reports whether v is a plain_text object of at most max
