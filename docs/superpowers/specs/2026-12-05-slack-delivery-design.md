@@ -106,10 +106,12 @@ slack:
   lie under `/etc/olorin/slack/`. `apiURL` is checked like the Advisor's URL
   (http or https, no credentials, no query).
 - The operator parses the block but never opens the token file and makes no
-  call to Slack. An invalid block (a value that fails the checks above) does
-  not stop the operator: it logs the error once at start and runs as without
-  the block, and `olorin slack` refuses to start with that error. An unknown
-  key or a YAML error fails the load of the whole file, as for any block.
+  call to Slack. Nothing wrong inside the block stops the operator: a value
+  that fails the checks above, an unknown key, or a `slack` value that is not
+  a mapping is logged once at start and the operator runs as without the
+  block, while `olorin slack` refuses to start with that error. The rest of
+  the file is as strict as before (an unknown key elsewhere fails the load),
+  and so is YAML syntax anywhere in the file.
 - `olorin slack` refuses to start without the block or without `--knowledge`.
 - The token is read from the file on every call, as the other tokens are, so
   a rotated Secret is picked up without a restart.

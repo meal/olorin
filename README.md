@@ -567,11 +567,12 @@ leader election (Lease `olorin-slack`), under its own ServiceAccount. Its Role
 lets it read Incidents and patch their status in the release namespace,
 record events and hold its Lease; it has no access to the service namespaces,
 does not mount the tokens Secret, and never talks to Prometheus or the model.
-The operator never opens the token file and never calls Slack. A `slack`
-block with an invalid value does not stop it: it logs the error once at
-start and runs as without the block, while `olorin slack` refuses to start
-with the same error; an unknown key or a YAML error fails the whole file,
-as in any block. The token is read on every call, so a rotated Secret is
+The operator never opens the token file and never calls Slack. Nothing
+wrong inside the `slack` block stops it (an invalid value, an unknown key, a
+block that is not a mapping): it logs the error once at start and runs as
+without the block, while `olorin slack` refuses to start with the same
+error. An unknown key elsewhere in the file, or a YAML syntax error
+anywhere, still fails the whole file. The token is read on every call, so a rotated Secret is
 picked up without a restart.
 
 **What is sent.** To the configured API address, with every call: the bot

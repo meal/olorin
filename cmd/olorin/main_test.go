@@ -77,6 +77,12 @@ func TestRun(t *testing.T) {
 	if err := os.WriteFile(badSlackCfg, append(base, badSlackBlock...), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A slack block with a misspelled key: also only the Slack process
+	// refuses it.
+	typoSlackCfg := filepath.Join(t.TempDir(), "typo-slack.yaml")
+	if err := os.WriteFile(typoSlackCfg, append(base, "slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat("/etc/olorin/slack/token"); err == nil {
 		t.Fatal("test setup: /etc/olorin/slack/token exists on this machine")
 	}
@@ -107,6 +113,8 @@ func TestRun(t *testing.T) {
 		{"controller with a slack block", []string{"controller", "--config", slackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
 		{"controller with an invalid slack block", []string{"controller", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
 		{"slack with an invalid slack block names the field", []string{"slack", "--config", badSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "slack.channel"},
+		{"controller with a misspelled key in the slack block", []string{"controller", "--config", typoSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
+		{"slack with a misspelled key in the slack block names it", []string{"slack", "--config", typoSlackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "chanel"},
 		{"slack unknown flag", []string{"slack", "--webhook-addr", ":8080"}, 2, "flag provided but not defined"},
 		{"slack stray argument", []string{"slack", "extra"}, 2, `unexpected argument "extra"`},
 		{"slack missing config flag", []string{"slack", "--knowledge", knowledgeDir}, 1, "--config is required"},

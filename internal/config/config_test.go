@@ -352,13 +352,51 @@ func TestSlackBlockRejects(t *testing.T) {
 	}
 }
 
-// TestSlackBlockFileErrors: an unknown key, also inside the slack block, and
-// a YAML error fail the load of the whole file, as before.
-func TestSlackBlockFileErrors(t *testing.T) {
+// TestSlackBlockShapeErrors: an unknown key inside the slack block, or a
+// slack value that is not a mapping, is kept as SlackErr like an invalid
+// value: nothing inside the block stops the operator.
+func TestSlackBlockShapeErrors(t *testing.T) {
+	for name, tc := range map[string]struct{ block, want string }{
+		"unknown key in the block": {"slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n", "chanel"},
+		"block not a mapping":      {"slack: true\n", "slack"},
+		"block a list":             {"slack:\n  - C0123456789\n", "slack"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := withBlock(t, "\n"+tc.block)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load error = %v, want the load to succeed", err)
+			}
+			if cfg.Slack != nil {
+				t.Errorf("Slack = %+v, want nil", cfg.Slack)
+			}
+			if cfg.SlackErr == nil || !strings.Contains(cfg.SlackErr.Error(), tc.want) || !strings.HasPrefix(cfg.SlackErr.Error(), path+": slack") {
+				t.Errorf("SlackErr = %v, want one naming %q, the file and the block", cfg.SlackErr, tc.want)
+			}
+			if len(cfg.Sources) == 0 {
+				t.Error("the rest of the configuration was not loaded")
+			}
+		})
+	}
+}
+
+// TestSlackBlockEmpty: "slack:" with no value is no block, as before.
+func TestSlackBlockEmpty(t *testing.T) {
+	cfg, err := Load(withBlock(t, "\nslack:\n"))
+	if err != nil || cfg.Slack != nil || cfg.SlackErr != nil {
+		t.Errorf("Load = %+v, %v; want no block and no error", cfg, err)
+	}
+}
+
+// TestFileErrorsStayFatal: outside the slack block the file is as strict as
+// before: an unknown top-level key, an unknown key in another block, and a
+// YAML error fail the load.
+func TestFileErrorsStayFatal(t *testing.T) {
 	for name, block := range map[string]string{
-		"unknown key in the block": "slack:\n  chanel: C0123456789\n  tokenFile: /etc/olorin/slack/token\n",
-		"block not a mapping":      "slack: C0123456789\n",
-		"YAML syntax":              "slack:\n  channel: [C0123456789\n",
+		"unknown top-level key":       "slak:\n  channel: C0123456789\n",
+		"unknown key in advisor":      "advisor:\n  url: http://model.example.invalid/v1\n  model: m\n  modle: m\n",
+		"YAML syntax inside slack":    "slack:\n  channel: [C0123456789\n",
+		"valid slack, unknown at top": "slack:\n  channel: C0123456789\n  tokenFile: /etc/olorin/slack/token\nextra: 1\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(withBlock(t, "\n"+block)); err == nil {
