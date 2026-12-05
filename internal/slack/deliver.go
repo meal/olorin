@@ -74,13 +74,16 @@ type Reconciler struct {
 	once sync.Once
 
 	// kept holds a delivery whose Slack call succeeded and whose write is
-	// not confirmed, so that a retry only writes. posted holds the UID of
-	// each Incident this process posted for. refused holds the UID of each
+	// not confirmed, so that a retry only writes. written holds the record
+	// this process last stored for each Incident, so that it can be written
+	// back if another writer removes it. posted holds the UID of each
+	// Incident this process posted for. refused holds the UID of each
 	// Incident whose stored record was refused, so that it is logged once.
 	// retryAt holds when a failed Incident may be tried again. All lose
 	// their entry when the Incident is gone.
 	mu       sync.Mutex
 	kept     map[types.NamespacedName]keptDelivery
+	written  map[types.NamespacedName]keptDelivery
 	posted   map[types.NamespacedName]types.UID
 	refused  map[types.NamespacedName]types.UID
 	retryAt  map[types.NamespacedName]retry
@@ -131,6 +134,7 @@ func (r *Reconciler) defaults() {
 		r.Wait = wait
 	}
 	r.kept = map[types.NamespacedName]keptDelivery{}
+	r.written = map[types.NamespacedName]keptDelivery{}
 	r.posted = map[types.NamespacedName]types.UID{}
 	r.refused = map[types.NamespacedName]types.UID{}
 	r.retryAt = map[types.NamespacedName]retry{}
@@ -161,6 +165,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if d, ok := r.keptFor(key, inc.UID); ok {
 		return r.store(ctx, key, inc.UID, d)
+	}
+	if inc.Status.Delivery == nil {
+		if d, ok := r.writtenFor(key, inc.UID); ok {
+			return r.restore(ctx, key, inc.UID, d)
+		}
 	}
 	if inc.Status.Investigation == nil {
 		return ctrl.Result{}, nil
@@ -470,7 +479,8 @@ func (r *Reconciler) storeAccepted(ctx context.Context, key types.NamespacedName
 }
 
 // store writes d into status.delivery of the stored Incident uid, touching
-// no other field. A kept delivery is dropped once written.
+// no other field. Once written, d replaces the kept delivery as the record
+// this process last stored.
 func (r *Reconciler) store(ctx context.Context, key types.NamespacedName, uid types.UID, d v1alpha1.Delivery) (ctrl.Result, error) {
 	// The patch is computed against the stored object, so that a field d
 	// clears is cleared whatever the cache shows.
@@ -482,7 +492,7 @@ func (r *Reconciler) store(ctx context.Context, key types.NamespacedName, uid ty
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if fresh.UID != uid {
-		r.dropKept(key)
+		r.dropRecords(key)
 		return ctrl.Result{}, nil
 	}
 	base := fresh.DeepCopy()
@@ -494,8 +504,44 @@ func (r *Reconciler) store(ctx context.Context, key types.NamespacedName, uid ty
 		}
 		return ctrl.Result{}, fmt.Errorf("write status.delivery: %w", err)
 	}
-	r.dropKept(key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.kept, key)
+	r.written[key] = keptDelivery{uid: uid, d: d}
 	return ctrl.Result{}, nil
+}
+
+// writtenFor returns the record last stored for key if it belongs to the
+// Incident uid.
+func (r *Reconciler) writtenFor(key types.NamespacedName, uid types.UID) (v1alpha1.Delivery, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w, ok := r.written[key]
+	if !ok || w.uid != uid {
+		return v1alpha1.Delivery{}, false
+	}
+	return w.d, true
+}
+
+// restore writes back d, the record this process last stored for the
+// Incident uid, when the API server shows none: another writer removed it
+// (an operator binary that does not know the field, doing a full status
+// update). No call is made to Slack; the write's own event brings the
+// incident back with its record.
+func (r *Reconciler) restore(ctx context.Context, key types.NamespacedName, uid types.UID, d v1alpha1.Delivery) (ctrl.Result, error) {
+	var fresh v1alpha1.Incident
+	if err := r.APIReader.Get(ctx, key, &fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forget(key)
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != uid || fresh.Status.Delivery != nil {
+		// Another Incident of that name, or the cache is behind.
+		return ctrl.Result{}, nil
+	}
+	ctrl.LoggerFrom(ctx).Info("status.delivery was removed by another writer; writing it back", "ts", d.TS)
+	return r.store(ctx, key, uid, d)
 }
 
 // keptFor returns the delivery kept for key if it belongs to the Incident
@@ -514,10 +560,12 @@ func (r *Reconciler) keptFor(key types.NamespacedName, uid types.UID) (v1alpha1.
 	return k.d, true
 }
 
-func (r *Reconciler) dropKept(key types.NamespacedName) {
+// dropRecords drops the records held for an earlier Incident of key's name.
+func (r *Reconciler) dropRecords(key types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.kept, key)
+	delete(r.written, key)
 }
 
 func (r *Reconciler) markPosted(key types.NamespacedName, uid types.UID) {
@@ -561,6 +609,7 @@ func (r *Reconciler) forget(key types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.kept, key)
+	delete(r.written, key)
 	delete(r.posted, key)
 	delete(r.refused, key)
 	delete(r.retryAt, key)

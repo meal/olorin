@@ -661,6 +661,90 @@ func TestDeliverRestart(t *testing.T) {
 	r.control(next, "control")
 }
 
+// dropDelivery removes status.delivery of the named incident, as a writer
+// that does not know the field does with a full status update (constructed).
+func (r *rig) dropDelivery(name string) {
+	r.t.Helper()
+	inc := &v1alpha1.Incident{ObjectMeta: metav1.ObjectMeta{Namespace: r.ns, Name: name}}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"status":{"delivery":null}}`))
+	if err := r.c.Status().Patch(context.Background(), inc, patch); err != nil {
+		r.t.Fatal(err)
+	}
+	if d := r.get(name).Status.Delivery; d != nil {
+		r.t.Fatalf("test setup: delivery still stored: %+v", d)
+	}
+}
+
+// TestDeliverRecordRemoved: when another writer removes status.delivery,
+// the process writes back the record it last stored, without calling
+// Slack, and goes on editing the same message.
+func TestDeliverRecordRemoved(t *testing.T) {
+	t.Run("firing", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		inc, adv := r.unadvised("inc-b")
+		r.create(inc)
+		r.deliver(rec, "inc-b")
+		before := r.wantDelivered("inc-b")
+
+		r.dropDelivery("inc-b")
+		r.deliver(rec, "inc-b")
+		r.wantCalls(1)
+		if d := r.get("inc-b").Status.Delivery; !equality.Semantic.DeepEqual(d, before) {
+			t.Fatalf("delivery = %+v, want the record written back: %+v", d, before)
+		}
+
+		r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Investigation.Advice = adv })
+		r.deliver(rec, "inc-b")
+		r.wantCalls(2)
+		if d := r.wantDelivered("inc-b"); d.TS != before.TS {
+			t.Errorf("ts = %s, want %s", d.TS, before.TS)
+		}
+		if msgs := r.fake.Messages(); len(msgs) != 1 || msgs[0].Edits != 1 {
+			t.Errorf("messages = %+v, want one, edited once", msgs)
+		}
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.reconciler(r.c)
+		r.create(r.advised("inc-b"))
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", resolve)
+		r.deliver(rec, "inc-b")
+		r.wantCalls(3)
+		before := r.get("inc-b").Status.Delivery
+
+		r.dropDelivery("inc-b")
+		r.deliver(rec, "inc-b")
+		r.deliver(rec, "inc-b")
+		r.wantCalls(3)
+		if d := r.get("inc-b").Status.Delivery; !equality.Semantic.DeepEqual(d, before) || !d.Closed {
+			t.Fatalf("delivery = %+v, want the closed record written back: %+v", d, before)
+		}
+	})
+
+	t.Run("another record meanwhile", func(t *testing.T) {
+		// Constructed: the cache shows the record removed, the API server
+		// already holds another one. The server's record is kept.
+		r := newRig(t)
+		r.create(r.advised("inc-b"))
+		stale := &staleCache{}
+		rec := r.reconciler(stale.wrap(r.w))
+		r.deliver(rec, "inc-b")
+		r.change("inc-b", func(inc *v1alpha1.Incident) { inc.Status.Delivery.Attempts = 7 })
+		stale.strip.Store(1)
+		r.deliver(rec, "inc-b")
+		if stale.served.Load() != 1 {
+			t.Fatal("test setup: no stale incident was served")
+		}
+		if d := r.get("inc-b").Status.Delivery; d.Attempts != 7 {
+			t.Errorf("delivery = %+v, want the server's record kept", d)
+		}
+		r.wantCalls(1)
+	})
+}
+
 // staleCache serves an Incident's Get as a cache that has not seen the
 // latest write, as many times as strip says: with old as its status.delivery
 // (nil: none).
