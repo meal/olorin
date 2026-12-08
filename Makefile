@@ -1,4 +1,4 @@
-.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e demo-video
+.PHONY: test replay generate envtest-assets test-envtest image demo-image chart-lint e2e demo-e2e demo-video site
 
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
@@ -69,3 +69,10 @@ demo-e2e: image demo-image
 demo-video: image demo-image
 	hack/demo-video.sh --check
 	DEMO_E2E_THEN=$(CURDIR)/hack/demo-video.sh hack/demo-e2e.sh
+
+# Assembles the landing page (olorin.io) in _site/: the page, its fonts and
+# the demo recording. The Pages workflow publishes that directory.
+site:
+	mkdir -p _site
+	cp -R site/index.html site/fonts _site/
+	cp docs/demo.gif _site/
