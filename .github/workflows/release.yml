@@ -1,0 +1,141 @@
+name: Release
+
+# A tag v<version> publishes that version: the operator image, the Helm chart
+# and a GitHub Release, in that order. Every step can be run again for the
+# same tag. hack/release-version.sh decides which tags are accepted.
+#
+# Third-party actions are pinned to a commit, because two jobs here may write
+# packages; the comment names the version the commit belongs to.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/meal/olorin
+  CHARTS: oci://ghcr.io/meal/charts
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "release: $GITHUB_REF_NAME is not on main" >&2; exit 1; }
+      - name: Version of the tag
+        id: version
+        run: |
+          version="$(hack/release-version.sh "$GITHUB_REF_NAME")"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          case "$version" in
+            *-*) echo "prerelease=true" >>"$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >>"$GITHUB_OUTPUT" ;;
+          esac
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Tests (with a real API server)
+        run: make test-envtest
+
+  image:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=olorin
+            org.opencontainers.image.description=Kubernetes operator for incident handling
+            org.opencontainers.image.url=https://olorin.io
+            org.opencontainers.image.source=https://github.com/meal/olorin
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+  chart:
+    needs: [check, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Package the chart
+        run: helm package charts/olorin --version "$VERSION" --app-version "$VERSION" --destination dist
+      - name: Push the chart
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$REGISTRY_TOKEN" | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          helm push "dist/olorin-$VERSION.tgz" "$CHARTS"
+
+  release:
+    needs: [check, chart]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.check.outputs.version }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create the GitHub Release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release: $GITHUB_REF_NAME already has a release; leaving it as it is"
+            exit 0
+          fi
+          {
+            echo "Image: \`$IMAGE:$VERSION\` (linux/amd64, linux/arm64)"
+            echo
+            echo "Chart: \`$CHARTS/olorin\`, version \`$VERSION\`"
+            echo
+            echo "Install instructions are in the [README](https://github.com/meal/olorin/blob/$GITHUB_REF_NAME/README.md#install)."
+          } >notes.md
+          flags=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes)
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}"

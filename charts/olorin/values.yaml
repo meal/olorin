@@ -1,5 +1,5 @@
 image:
-  repository: olorin
+  repository: ghcr.io/meal/olorin
   # Defaults to the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
