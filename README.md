@@ -983,6 +983,7 @@ testdata/incidents/<name>/    one recorded incident
 testdata/grafana/             captured Grafana webhook payloads
 testdata/advisor/             advisor scenarios and recorded model answers
 testdata/golden/              expected brief text per scenario
+site/                         landing page for olorin.io; `make site` assembles it in `_site/`
 ```
 
 A scenario directory holds:
