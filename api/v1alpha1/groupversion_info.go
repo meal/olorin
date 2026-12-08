@@ -1,6 +1,6 @@
 // Package v1alpha1 contains the Olorin API types.
 // +kubebuilder:object:generate=true
-// +groupName=olorin.meal.github.io
+// +groupName=olorin.io
 package v1alpha1
 
 import (
@@ -11,7 +11,7 @@ import (
 
 var (
 	// GroupVersion is the group and version of the Olorin API.
-	GroupVersion = schema.GroupVersion{Group: "olorin.meal.github.io", Version: "v1alpha1"}
+	GroupVersion = schema.GroupVersion{Group: "olorin.io", Version: "v1alpha1"}
 
 	// SchemeBuilder registers the types in this package.
 	SchemeBuilder = runtime.NewSchemeBuilder(addKnownTypes)

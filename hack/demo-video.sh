@@ -46,7 +46,7 @@ context="$(kubectl config current-context)"
 
 # The Incidents to show: scenario A (the playbook proposed scaling the worker)
 # and scenario B (it asked for the pool's connections and the model assessed).
-incidents="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json)"
+incidents="$(kubectl -n "$NAMESPACE" get incidents.olorin.io -o json)"
 pick() { jq -r "[.items[] | select($1) | .metadata.name][0] // empty" <<<"$incidents"; }
 A="$(pick '.status.investigation.decision.actionID == "demo.scale-worker"
   and .status.investigation.advice.state == "Complete"')"

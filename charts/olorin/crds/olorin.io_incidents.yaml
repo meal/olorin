@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: incidents.olorin.meal.github.io
+  name: incidents.olorin.io
 spec:
-  group: olorin.meal.github.io
+  group: olorin.io
   names:
     kind: Incident
     listKind: IncidentList

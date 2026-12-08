@@ -14,10 +14,10 @@ metadata:
     {{- include "olorin.labels" . | nindent 4 }}
     app.kubernetes.io/component: slack
 rules:
-  - apiGroups: [olorin.meal.github.io]
+  - apiGroups: [olorin.io]
     resources: [incidents]
     verbs: [get, list, watch]
-  - apiGroups: [olorin.meal.github.io]
+  - apiGroups: [olorin.io]
     resources: [incidents/status]
     verbs: [patch]
   - apiGroups: [""]

@@ -134,7 +134,7 @@ on_keep() {
     echo "$NAME: could not scale demo-advisor back to 1" >&2
   echo "$NAME: Prometheus and demo-advisor are scaled back to 1 and demo-reporting to 0."
   echo "List the Incidents with:"
-  printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.meal.github.io\n' "$KUBECONFIG" "$NAMESPACE"
+  printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.io\n' "$KUBECONFIG" "$NAMESPACE"
   echo "Print the brief of one with:"
   printf '  KUBECONFIG=%q kubectl -n %q exec deploy/%q -- /olorin brief <incident>\n' "$KUBECONFIG" "$NAMESPACE" "$RELEASE"
   if [ -z "$SLACK_REAL" ]; then
@@ -157,7 +157,7 @@ diagnostics_all() {
   echo "---- diagnostics ----" >&2
   kubectl -n "$NAMESPACE" get incidents -o yaml >&2 || true
   echo "-- delivery --" >&2
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json 2>/dev/null |
+  kubectl -n "$NAMESPACE" get incidents.olorin.io -o json 2>/dev/null |
     jq -r '.items[] | "\(.metadata.name) \(.status.phase): \(.status.delivery // {} | tojson)"' >&2 || true
   if [ -z "$SLACK_REAL" ]; then
     echo "-- demo-slack --" >&2
@@ -169,7 +169,7 @@ diagnostics_all() {
   kubectl -n "$NAMESPACE" logs -l "$SLACK_SELECTOR" --tail=100 >&2 || true
   kubectl -n "$NAMESPACE" get lease "$SLACK_LEASE" -o jsonpath='{.spec.holderIdentity}{"\n"}' >&2 || true
   echo "-- advice --" >&2
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io -o json 2>/dev/null |
+  kubectl -n "$NAMESPACE" get incidents.olorin.io -o json 2>/dev/null |
     jq -r '.items[] | "\(.metadata.name): \(.status.investigation.advice // {} | {state, errorClass,
       reads: [.reads[]? | {id, queryID, state, errorClass, requestedBy}], hypotheses: ([.hypotheses[]?] | length), dropped} | tojson)"' >&2 || true
   kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
@@ -289,13 +289,13 @@ alert() {
 
 # firing_incident prints the name of the one Firing Incident of the series.
 firing_incident() {
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
-    -l "olorin.meal.github.io/fingerprint=$FINGERPRINT" \
+  kubectl -n "$NAMESPACE" get incidents.olorin.io \
+    -l "olorin.io/fingerprint=$FINGERPRINT" \
     -o jsonpath='{range .items[?(@.status.phase=="Firing")]}{.metadata.name}{"\n"}{end}'
 }
 
 INC=""
-investigation() { kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o jsonpath="{.status.investigation$1}"; }
+investigation() { kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" -o jsonpath="{.status.investigation$1}"; }
 investigated() { [ -n "$(investigation .outcome)" ]; }
 
 # fire PHASES: posts a firing episode starting now, waits for the Incident
@@ -310,7 +310,7 @@ fire() {
   INC="$(firing_incident)" || fail "cannot read the Firing incident"
   [ "$(printf '%s\n' "$INC" | grep -c .)" = 1 ] || fail "want one Firing incident, have: '$INC'"
   wait_for "status.investigation on $INC" 90 investigated
-  RECORDS="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" \
+  RECORDS="$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" \
     -o jsonpath='{range .status.investigation.evidence[*]}{.source}|{.queryID}|{.state}|{.errorClass}{"\n"}{end}')" ||
     fail "cannot read the evidence records"
 }
@@ -362,7 +362,7 @@ await_advice() {
   local t=$SECONDS
   # Above the 90 s default budget.
   wait_for "status.investigation.advice on $INC" 150 advised
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o json |
+  kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" -o json |
     jq '.status.investigation' >"$WORK/investigation.json" || fail "cannot read the investigation of $INC"
   ok "the assessment is stored after $((SECONDS - t))s: $(advice_summary)"
 }
@@ -436,9 +436,9 @@ WHY=""
 TEXT=""
 
 delivery_of() {
-  kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o json | jq -c '.status.delivery // {}'
+  kubectl -n "$NAMESPACE" get incidents.olorin.io "$1" -o json | jq -c '.status.delivery // {}'
 }
-is_closed() { [ "$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$1" -o jsonpath='{.status.delivery.closed}')" = true ]; }
+is_closed() { [ "$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$1" -o jsonpath='{.status.delivery.closed}')" = true ]; }
 
 # slack_read keeps the fake's GET /messages in $WORK/slack.json.
 slack_read() {

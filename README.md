@@ -131,8 +131,15 @@ each investigation back, and when it is missing logs an error naming that
 command and retries; the Slack process posts nothing at all until the CRD
 stores `status.delivery` (see [Slack](#slack-optional)). `helm uninstall` leaves
 the CRD and every `Incident` in place; to remove them as well, run
-`kubectl delete crd incidents.olorin.meal.github.io`, which deletes all
+`kubectl delete crd incidents.olorin.io`, which deletes all
 `Incident` objects with it.
+
+The API group is `olorin.io`. Before the first tagged release it was
+`olorin.meal.github.io`. An installation made from a commit of that time keeps
+its old CRD, which nothing reads any more: Incidents are not carried over, and
+alerts that are still firing open new ones under the new group when
+Alertmanager repeats them. Remove the old CRD and its objects with
+`kubectl delete crd incidents.olorin.meal.github.io`.
 
 ## Configuration
 
@@ -735,8 +742,8 @@ very large delivery may time out: the receiver stops at the end of the request,
 answers 500 if it still can, and the delivery converges over Grafana's
 re-sends, because storing is idempotent.
 
-Each `Incident` carries the object labels `olorin.meal.github.io/source`,
-`olorin.meal.github.io/fingerprint` and `olorin.meal.github.io/state`
+Each `Incident` carries the object labels `olorin.io/source`,
+`olorin.io/fingerprint` and `olorin.io/state`
 (`firing` or `resolved`, following `spec.state`). The receiver repairs a
 missing or wrong state label whenever it handles the incident, and the
 open-incident count treats an incident without the label as open until its

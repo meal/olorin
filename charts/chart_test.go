@@ -1266,8 +1266,8 @@ func TestSlackRendersItsOwnIdentity(t *testing.T) {
 // namespace. Kubernetes cannot restrict create by name, so the Lease is
 // created by a rule of its own.
 var slackRules = []any{
-	map[string]any{"apiGroups": []any{"olorin.meal.github.io"}, "resources": []any{"incidents"}, "verbs": []any{"get", "list", "watch"}},
-	map[string]any{"apiGroups": []any{"olorin.meal.github.io"}, "resources": []any{"incidents/status"}, "verbs": []any{"patch"}},
+	map[string]any{"apiGroups": []any{"olorin.io"}, "resources": []any{"incidents"}, "verbs": []any{"get", "list", "watch"}},
+	map[string]any{"apiGroups": []any{"olorin.io"}, "resources": []any{"incidents/status"}, "verbs": []any{"patch"}},
 	map[string]any{"apiGroups": []any{""}, "resources": []any{"events"}, "verbs": []any{"create", "patch"}},
 	map[string]any{"apiGroups": []any{"coordination.k8s.io"}, "resources": []any{"leases"}, "verbs": []any{"create"}},
 	map[string]any{"apiGroups": []any{"coordination.k8s.io"}, "resources": []any{"leases"}, "resourceNames": []any{"olorin-slack"}, "verbs": []any{"get", "update"}},

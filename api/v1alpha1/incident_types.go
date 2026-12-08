@@ -6,12 +6,12 @@ import (
 
 const (
 	// LabelSource labels an Incident with the name of the source that sent it.
-	LabelSource = "olorin.meal.github.io/source"
+	LabelSource = "olorin.io/source"
 	// LabelFingerprint labels an Incident with the sender's alert fingerprint.
-	LabelFingerprint = "olorin.meal.github.io/fingerprint"
+	LabelFingerprint = "olorin.io/fingerprint"
 	// LabelState labels an Incident with its spec.state, so the firing
 	// incidents of a source can be listed without reading the resolved ones.
-	LabelState = "olorin.meal.github.io/state"
+	LabelState = "olorin.io/state"
 )
 
 // MaxTextLength is the longest alert name or stored label value, in
