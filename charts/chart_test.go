@@ -213,6 +213,40 @@ func TestChartLints(t *testing.T) {
 	}
 }
 
+// The default image is the published one, at the chart's appVersion: a plain
+// `helm install` of a released chart must pull the image of that release.
+func TestDefaultImageIsThePublishedOne(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("olorin", "Chart.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chart struct {
+		Version    string `json:"version"`
+		AppVersion string `json:"appVersion"`
+	}
+	if err := yaml.Unmarshal(b, &chart); err != nil {
+		t.Fatal(err)
+	}
+	if chart.AppVersion == "" || chart.AppVersion != chart.Version {
+		t.Fatalf("Chart.yaml has version %q and appVersion %q; a release publishes both under one version", chart.Version, chart.AppVersion)
+	}
+	want := "ghcr.io/meal/olorin:" + chart.AppVersion
+	objs := renderWith(t, "olorin-system")
+	found := false
+	for _, o := range objs {
+		if o.GetKind() != "Deployment" {
+			continue
+		}
+		found = true
+		if got := onlyContainer(t, o)["image"]; got != want {
+			t.Errorf("%s runs image %v, want %s", o.GetName(), got, want)
+		}
+	}
+	if !found {
+		t.Fatal("the default render has no Deployment")
+	}
+}
+
 func TestChartHasNoClusterScopedRBAC(t *testing.T) {
 	requireHelm(t)
 	out := renderOK(t, "any")

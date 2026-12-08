@@ -1,6 +1,9 @@
 apiVersion: v2
 name: olorin
-description: Receives Grafana alert webhooks as Incident objects and keeps their status current.
+description: Kubernetes operator for incident handling. Keeps one Incident per Grafana alert episode and investigates it into a brief whose every number cites its evidence.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+home: https://olorin.io
+sources:
+  - https://github.com/meal/olorin

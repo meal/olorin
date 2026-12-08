@@ -960,6 +960,7 @@ Dockerfile.demo               demo workload image
 hack/e2e.sh                   kind smoke test behind `make e2e`
 hack/demo-e2e.sh              demo acceptance run behind `make demo-e2e`
 hack/lib.sh                   functions shared by both scripts
+hack/release-version.sh       version a release tag publishes; the Release workflow's gate
 internal/config/              operator configuration, strictly parsed
 internal/incident/            episode identity and the merge rule
 internal/receiver/            Grafana webhook handler
