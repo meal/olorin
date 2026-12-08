@@ -26,7 +26,7 @@ import (
 // chartCRD is the chart's Incident CRD.
 func chartCRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "charts", "olorin", "crds", "olorin.meal.github.io_incidents.yaml"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "charts", "olorin", "crds", "olorin.io_incidents.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

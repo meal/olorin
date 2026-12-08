@@ -14,7 +14,7 @@
 
 - Work on branch `stage1-incident-lifecycle`, never on `main`.
 - No commit co-author lines.
-- API group `olorin.meal.github.io`, version `v1alpha1`, kind `Incident`, namespaced.
+- API group `olorin.io`, version `v1alpha1`, kind `Incident`, namespaced.
 - Tests against a real API server (envtest); no fake clients, no mocks. The only fault injection allowed is controller-runtime's `interceptor` around a real client.
 - TDD: every test is written and seen failing before the code that satisfies it.
 - `make test` and `make replay` must keep working with no cluster binaries and no Docker. envtest suites call `testenv.Start`, which skips with a message naming `make test-envtest` when `KUBEBUILDER_ASSETS` is unset.
@@ -38,7 +38,7 @@ Each line has a test in the task named in brackets.
 
 ## Shared decisions
 
-- Object labels: `olorin.meal.github.io/source`, `olorin.meal.github.io/fingerprint`.
+- Object labels: `olorin.io/source`, `olorin.io/fingerprint`.
 - Condition types: `Resolved`, `Superseded`. Phases: `Firing`, `Resolved`, `Superseded`.
 - Skip reasons (metric label values): `missing_field`, `bad_starts_at`, `bad_status`, `unknown_service`, `bad_label_value` (fingerprint only), `malformed` (added in the fix wave).
 - Fixtures: `testdata/grafana/{firing,firing-repeat,resolved,refire,truncated-firing,truncated-resolved}.json` are unedited captures. Tests build other payloads from them in code and name them `constructed…`.
@@ -50,7 +50,7 @@ Each line has a test in the task named in brackets.
 
 **Files:**
 - Create: `api/v1alpha1/groupversion_info.go`, `api/v1alpha1/incident_types.go`
-- Generated: `api/v1alpha1/zz_generated.deepcopy.go`, `charts/olorin/crds/olorin.meal.github.io_incidents.yaml`
+- Generated: `api/v1alpha1/zz_generated.deepcopy.go`, `charts/olorin/crds/olorin.io_incidents.yaml`
 - Create: `internal/testenv/testenv.go`
 - Test: `api/v1alpha1/incident_test.go`
 - Modify: `Makefile`, `go.mod`
@@ -59,7 +59,7 @@ Each line has a test in the task named in brackets.
 - Produces:
   ```go
   // api/v1alpha1
-  const (LabelSource = "olorin.meal.github.io/source"; LabelFingerprint = "olorin.meal.github.io/fingerprint")
+  const (LabelSource = "olorin.io/source"; LabelFingerprint = "olorin.io/fingerprint")
   type IncidentState string // StateFiring = "firing", StateResolved = "resolved"
   type IncidentPhase string // PhaseFiring = "Firing", PhaseResolved = "Resolved", PhaseSuperseded = "Superseded"
   const (ConditionResolved = "Resolved"; ConditionSuperseded = "Superseded")

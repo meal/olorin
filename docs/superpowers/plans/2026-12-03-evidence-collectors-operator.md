@@ -221,7 +221,7 @@ func (s *Source) Timeline(ctx context.Context, t evidence.Target, w evidence.Win
 ### Task 5: `status.investigation` and the investigation controller
 
 **Files:**
-- Modify: `api/v1alpha1/incident_types.go`, `api/v1alpha1/incident_test.go`; generated: deepcopy, `charts/olorin/crds/olorin.meal.github.io_incidents.yaml`
+- Modify: `api/v1alpha1/incident_types.go`, `api/v1alpha1/incident_test.go`; generated: deepcopy, `charts/olorin/crds/olorin.io_incidents.yaml`
 - Create: `internal/investigate/knowledge.go`, `internal/investigate/investigate.go`, `internal/investigate/metrics.go`, `internal/investigate/testdata/knowledge/…`
 - Test: `internal/investigate/investigate_test.go`, `internal/investigate/main_test.go`
 - Modify: `internal/operator/operator.go` (+ test), `cmd/olorin/main.go` (+ test)

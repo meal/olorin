@@ -114,7 +114,7 @@ load_image() { kind load docker-image "$1" --name "$CLUSTER"; }
 # kubectl fails, so an unreachable cluster never reads as "no incidents".
 incident_phases() {
   local out
-  out="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
+  out="$(kubectl -n "$NAMESPACE" get incidents.olorin.io \
     -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}')" || return 1
   printf '%s' "$out" | sort | paste -sd, -
 }

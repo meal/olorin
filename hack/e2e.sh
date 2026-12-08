@@ -115,11 +115,11 @@ ok "one Incident, phase Firing"
 # 2a. The investigation. Prometheus is not configured: the Prometheus records
 # are errors of class source_disabled, the Deployment's ready replicas are
 # measured, and the decision is to read, never to change.
-INC="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
-  -l "olorin.meal.github.io/fingerprint=$FIRING_FP" -o jsonpath='{.items[0].metadata.name}')" ||
+INC="$(kubectl -n "$NAMESPACE" get incidents.olorin.io \
+  -l "olorin.io/fingerprint=$FIRING_FP" -o jsonpath='{.items[0].metadata.name}')" ||
   fail "cannot read the name of the first incident"
 [ -n "$INC" ] || fail "the first incident has no name"
-investigation() { kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" -o jsonpath="{.status.investigation$1}"; }
+investigation() { kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" -o jsonpath="{.status.investigation$1}"; }
 investigated() { [ -n "$(investigation .outcome)" ]; }
 wait_for "status.investigation on $INC" 90 investigated
 [ "$(investigation .outcome)" = Partial ] ||
@@ -128,7 +128,7 @@ ok "investigation outcome is Partial"
 [ "$(investigation .decision.kind)" = query ] ||
   fail "decision kind is '$(investigation .decision.kind)', want query"
 ok "the decision is a query, not an action"
-RECORDS="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" \
+RECORDS="$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" \
   -o jsonpath='{range .status.investigation.evidence[*]}{.source}|{.queryID}|{.state}|{.errorClass}|{.value}{"\n"}{end}')" ||
   fail "cannot read the evidence records"
 printf '%s\n' "$RECORDS" | grep -qxF 'kubernetes|worker.ready_replicas|available||1' ||
@@ -140,7 +140,7 @@ fi
 ok "worker.ready_replicas is available (1); every Prometheus record is error/source_disabled"
 [ "$(investigation .timelineState)" = Complete ] ||
   fail "timelineState is '$(investigation .timelineState)', want Complete"
-TIMELINE="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io "$INC" \
+TIMELINE="$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" \
   -o jsonpath='{range .status.investigation.timeline[*]}{.object}|{.reason}{"\n"}{end}')" ||
   fail "cannot read the timeline"
 # Creating the Deployment made its controller scale up a ReplicaSet.
@@ -186,8 +186,8 @@ grep -q "$FREE_FP" "$WORK/constructed-free-text.json" || fail "constructed paylo
 expect_post "$WORK/constructed-free-text.json" "$TOKEN" 200
 free_text_firing() {
   local got
-  got="$(kubectl -n "$NAMESPACE" get incidents.olorin.meal.github.io \
-    -l "olorin.meal.github.io/fingerprint=$FREE_FP" \
+  got="$(kubectl -n "$NAMESPACE" get incidents.olorin.io \
+    -l "olorin.io/fingerprint=$FREE_FP" \
     -o jsonpath='{range .items[*]}{.spec.alertName}/{.status.phase}{"\n"}{end}')" || return 1
   [ "$got" = "High queue age/Firing" ]
 }
@@ -227,7 +227,7 @@ ok "refire.json gives a new Incident: the demo series is Resolved and Firing"
 SA="system:serviceaccount:$NAMESPACE:$RELEASE"
 answer="$(kubectl -n "$NAMESPACE" auth can-i list secrets --as "$SA" || true)"
 [ "$answer" = no ] || fail "ServiceAccount can list Secrets: can-i answered '$answer'"
-answer="$(kubectl -n "$NAMESPACE" auth can-i list incidents.olorin.meal.github.io --as "$SA" || true)"
+answer="$(kubectl -n "$NAMESPACE" auth can-i list incidents.olorin.io --as "$SA" || true)"
 [ "$answer" = yes ] || fail "ServiceAccount cannot list Incidents: can-i answered '$answer'"
 ok "ServiceAccount cannot list Secrets (and can list Incidents)"
 answer="$(kubectl auth can-i list secrets --all-namespaces --as "$SA" || true)"
