@@ -150,8 +150,23 @@ receivers:
 - Every alert must carry the source's `serviceLabel`, with the name of a
   configured service. An alert without it is skipped and counted. Add the
   label in the alert rule, or with `alert_relabel_configs` in Prometheus.
-- To keep your present notifications, send the alerts to both receivers: put
-  the Olorin route first with `continue: true`.
+- To keep your present notifications, the alerts must reach both receivers.
+  `continue: true` only passes an alert on to the routes after it, and the
+  root receiver is used only when no route matched. With the Olorin route
+  alone, your root receiver would get nothing, so end the list with a route
+  to it:
+
+  ```yaml
+  route:
+    receiver: pager              # your present receiver
+    routes:
+      - receiver: olorin
+        continue: true
+      # ... your present routes ...
+      - receiver: pager          # what the root receiver caught before
+  ```
+
+  Check the result with `amtool config routes test` before you reload.
 
 With knowledge set (see [Investigations](#investigations)), every namespace
 named in `config.sources[].services[].namespace` must exist before
@@ -770,13 +785,16 @@ controller:
   stays even if the later episode is deleted. If the resolution does arrive
   later, the incident becomes `Resolved`.
 
-Alertmanager keeps one alert per label set and can move its `startsAt` back
-while it fires: when the second Prometheus of a pair reports the same alert
-with an earlier start, the next delivery carries that one. For a source of
-type `alertmanager` this is the same episode. A delivery whose `startsAt`
-matches no stored incident joins the incident of the same fingerprint that
-starts later, if there is one; that incident keeps the `startsAt` it was first
-stored with. A Grafana source has no such rule.
+Alertmanager keeps one alert per label set, and the `startsAt` it reports for
+a firing alert can change. It moves back when the second Prometheus of a pair
+reports the same alert with an earlier start, and it can move forward when
+Alertmanager restarts and hears first from the one with the later start. For
+a source of type `alertmanager` both are the same episode. A delivery whose
+`startsAt` matches no stored incident joins an incident of the same
+fingerprint when that incident starts later, or when it is firing and a
+delivery for it was received at or after the new `startsAt`. The incident
+keeps the `startsAt` it was first stored with, and the receiver logs each
+join. A Grafana source has no such rule.
 
 One case is not handled. When Alertmanager loses contact with Prometheus for
 longer than the alert's `endsAt` allows, it reports the alert resolved, and

@@ -78,8 +78,8 @@ type alert struct {
 type episode struct {
 	id  incident.Identity
 	obs incident.Observation
-	// startsAtMoves is set for senders that may report one episode under an
-	// earlier startsAt than before; see Receiver.adopt.
+	// startsAtMoves is set for senders that may report one episode under
+	// another startsAt than before; see Receiver.adopt.
 	startsAtMoves bool
 }
 

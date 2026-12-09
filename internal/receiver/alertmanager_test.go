@@ -213,3 +213,96 @@ func TestAlertmanagerLaterStartsAtIsANewEpisode(t *testing.T) {
 		t.Errorf("first episode state = %s, want resolved", s)
 	}
 }
+
+// amAlert is the captured firing alert with the given status and times.
+func amAlert(t *testing.T, status, startsAt, endsAt string) []byte {
+	t.Helper()
+	var p map[string]any
+	if err := json.Unmarshal(amFixture(t, "firing"), &p); err != nil {
+		t.Fatal(err)
+	}
+	a := p["alerts"].([]any)[0].(map[string]any)
+	a["status"], a["startsAt"], a["endsAt"] = status, startsAt, endsAt
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (h *harness) amSend(b []byte) {
+	h.t.Helper()
+	if code := h.do(http.MethodPost, amPath, amAuth, b); code != http.StatusOK {
+		h.t.Fatalf("POST: status = %d, want 200", code)
+	}
+}
+
+const zeroTime = "0001-01-01T00:00:00Z"
+
+// Two Prometheus replicas usually differ by less than a second. The stored
+// startsAt has whole seconds; the delivered one does not.
+func TestAlertmanagerSubSecondStartsAt(t *testing.T) {
+	for _, c := range []struct{ name, first, second string }{
+		{"earlier within one second", "2026-11-30T12:30:30.6Z", "2026-11-30T12:30:30.3Z"},
+		{"later within one second", "2026-11-30T12:30:30.3Z", "2026-11-30T12:30:30.6Z"},
+		{"earlier across a second", "2026-11-30T12:30:31.1Z", "2026-11-30T12:30:30.8Z"},
+		{"later across a second", "2026-11-30T12:30:30.8Z", "2026-11-30T12:30:31.1Z"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := amHarness(t)
+			h.amSend(amAlert(t, "firing", c.first, zeroTime))
+			h.amSend(amAlert(t, "firing", c.second, zeroTime))
+			if n := len(h.incidents()); n != 1 {
+				t.Fatalf("got %d incidents after the second delivery, want 1", n)
+			}
+			h.amSend(amAlert(t, "resolved", c.second, "2026-11-30T12:40:00Z"))
+			items := h.incidents()
+			if len(items) != 1 || items[0].Spec.State != v1alpha1.StateResolved {
+				t.Fatalf("after the resolution: %d incidents, first state %s", len(items), items[0].Spec.State)
+			}
+		})
+	}
+}
+
+// After a restart Alertmanager can report a firing alert with a later
+// startsAt than before. The alert was seen firing after that time, so it is
+// the same episode, and the resolution under either startsAt closes it.
+func TestAlertmanagerLaterStartsAtOfAFiringAlertIsTheSameEpisode(t *testing.T) {
+	for _, resolvedWith := range []string{"2026-11-30T12:30:30Z", "2026-11-30T12:30:45Z"} {
+		h := amHarness(t)
+		h.amSend(amAlert(t, "firing", "2026-11-30T12:30:30Z", zeroTime))
+		h.amSend(amAlert(t, "firing", "2026-11-30T12:30:45Z", zeroTime))
+		if n := len(h.incidents()); n != 1 {
+			t.Fatalf("got %d incidents, want 1", n)
+		}
+		h.amSend(amAlert(t, "resolved", resolvedWith, "2026-11-30T12:40:00Z"))
+		items := h.incidents()
+		if len(items) != 1 || items[0].Spec.State != v1alpha1.StateResolved {
+			t.Fatalf("resolved with %s: %d incidents, first state %s", resolvedWith, len(items), items[0].Spec.State)
+		}
+	}
+}
+
+// A start after the last delivery of a firing incident is a new episode whose
+// predecessor's resolution never arrived.
+func TestAlertmanagerStartAfterTheLastDeliveryIsANewEpisode(t *testing.T) {
+	h := amHarness(t)
+	h.amSend(amAlert(t, "firing", "2026-11-30T12:30:30Z", zeroTime))
+	// The harness clock stands at 2026-12-01T09:00Z plus a few seconds.
+	h.amSend(amAlert(t, "firing", "2026-12-02T08:00:00Z", zeroTime))
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents, want 2", n)
+	}
+}
+
+// A start after a resolved incident is a new episode even when it lies before
+// the time the resolution was received.
+func TestAlertmanagerStartAfterAResolutionIsANewEpisode(t *testing.T) {
+	h := amHarness(t)
+	h.amPost("firing")
+	h.amPost("resolved")
+	h.amPost("refire")
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents, want 2", n)
+	}
+}

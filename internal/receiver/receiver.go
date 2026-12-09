@@ -333,13 +333,20 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 }
 
 // adopt returns the stored incident an episode with no incident of its own
-// belongs to, or nil. Alertmanager keeps one alert per label set and, while it
-// is active, moves its startsAt back when another sender reports an earlier
-// one (the second Prometheus of a pair does). The alert is then delivered
-// under a startsAt nothing was stored with. Alertmanager sends its current
-// state, never an older episode after a newer one, so an incident of the same
-// series that starts later is the same episode: the latest-starting one is
-// returned, whatever its state.
+// belongs to, or nil. Alertmanager keeps one alert per label set, and the
+// startsAt it reports for a firing alert is not fixed:
+//
+//   - It moves back when another sender reports an earlier start, as the
+//     second Prometheus of a pair does. Alertmanager sends its current state,
+//     never an older episode after a newer one, so a stored incident of the
+//     series that starts later is the same episode, whatever its state.
+//   - It moves forward when Alertmanager restarts and hears first from the
+//     sender with the later start. A stored firing incident that starts
+//     earlier is the same episode if a firing delivery for it was received at
+//     or after the new start: the alert was firing then, so it did not start
+//     then. A start after the last delivery is a new episode, as for Grafana.
+//
+// Of several matches the latest-starting one is returned.
 func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, error) {
 	var list v1alpha1.IncidentList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace), client.MatchingLabels{
@@ -348,23 +355,28 @@ func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, e
 	}); err != nil {
 		return nil, fmt.Errorf("list the series of %s: %w", ep.id.Fingerprint, err)
 	}
-	var later *v1alpha1.Incident
+	var found *v1alpha1.Incident
 	for i := range list.Items {
 		inc := &list.Items[i]
 		// Labels are mutable; the spec decides.
-		if inc.Spec.Source != ep.id.Source || inc.Spec.Fingerprint != ep.id.Fingerprint ||
-			!inc.Spec.StartsAt.After(ep.id.StartsAt) {
+		if inc.Spec.Source != ep.id.Source || inc.Spec.Fingerprint != ep.id.Fingerprint {
 			continue
 		}
-		if later == nil || inc.Spec.StartsAt.After(later.Spec.StartsAt.Time) {
-			later = inc
+		startsLater := inc.Spec.StartsAt.After(ep.id.StartsAt)
+		seenFiringSince := inc.Spec.State == v1alpha1.StateFiring && !ep.id.StartsAt.After(inc.Spec.LastReceivedAt.Time)
+		if !startsLater && !seenFiringSince {
+			continue
+		}
+		if found == nil || inc.Spec.StartsAt.After(found.Spec.StartsAt.Time) {
+			found = inc
 		}
 	}
-	if later != nil {
-		log.V(1).Info("delivery with an earlier startsAt joins the stored episode", "source", ep.id.Source,
-			"fingerprint", ep.id.Fingerprint, "incident", later.Name)
+	if found != nil {
+		log.Info("delivery with another startsAt joins the stored episode", "source", ep.id.Source,
+			"fingerprint", ep.id.Fingerprint, "incident", found.Name,
+			"startsAt", ep.id.StartsAt.UTC().Format(time.RFC3339), "storedStartsAt", found.Spec.StartsAt.UTC().Format(time.RFC3339))
 	}
-	return later, nil
+	return found, nil
 }
 
 // errExists means createFiring found the incident already there.
