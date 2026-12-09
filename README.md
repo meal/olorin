@@ -77,16 +77,30 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
 
 ## Install
 
-The chart is in `charts/olorin`. Its default image tag is the chart's
-`appVersion`, and no image is published yet, so a local install builds the
-image, loads it into the cluster and sets the tag:
+Every release publishes the chart at `oci://ghcr.io/meal/charts/olorin` and the
+image at `ghcr.io/meal/olorin`, for linux/amd64 and linux/arm64. A chart's
+default image is the one of its own version, so an install names only the
+chart:
+
+```sh
+kubectl create namespace olorin-system
+kubectl -n olorin-system create secret generic olorin-tokens \
+  --from-literal=grafana-example="$(openssl rand -hex 24)"
+helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.1.0 \
+  --namespace olorin-system \
+  --set tokens.existingSecret=olorin-tokens
+```
+
+The other commands in this README name the chart as `charts/olorin`, its path
+in a checkout. With the published chart, write
+`oci://ghcr.io/meal/charts/olorin --version 0.1.0` in its place.
+
+To run a build of your own, build the image, load it into the cluster and
+install the chart from the checkout with that image:
 
 ```sh
 make image                                  # builds olorin:dev
 kind load docker-image olorin:dev           # or your cluster's equivalent
-kubectl create namespace olorin-system
-kubectl -n olorin-system create secret generic olorin-tokens \
-  --from-literal=grafana-example="$(openssl rand -hex 24)"
 helm install olorin charts/olorin --namespace olorin-system \
   --set tokens.existingSecret=olorin-tokens \
   --set image.repository=olorin --set image.tag=dev --set image.pullPolicy=Never
@@ -122,10 +136,18 @@ Inspect the result with `kubectl -n olorin-system get incidents`. The
 
 The CRD ships in the chart's `crds/` directory. Helm installs it on the first
 `helm install` but never upgrades or deletes it: after an upgrade that changes
-the CRD, apply it yourself with
-`kubectl apply --server-side -f charts/olorin/crds/`. **This release changes
-the CRD** (it adds `status.delivery`, as the previous one added
-`status.investigation`): apply it before upgrading the chart. With an old CRD
+the CRD, apply it yourself, from a checkout with
+`kubectl apply --server-side -f charts/olorin/crds/`, or from the published
+chart:
+
+```sh
+helm show crds oci://ghcr.io/meal/charts/olorin --version 0.1.0 |
+  kubectl apply --server-side -f -
+```
+
+An installation made from a commit before 0.1.0 can hold a CRD without
+`status.investigation` or `status.delivery`: apply the CRD before upgrading
+the chart. With an old CRD
 the API server silently drops the fields it does not know. The operator reads
 each investigation back, and when it is missing logs an error naming that
 command and retries; the Slack process posts nothing at all until the CRD
@@ -999,6 +1021,21 @@ A scenario directory holds:
 
 Evidence links in a brief have the form `<measurements file>#<series>` and
 resolve inside this repository.
+
+## Releasing
+
+A release is a tag `v<version>` on a commit of `main`. The
+[Release workflow](.github/workflows/release.yml) runs the tests, then pushes
+the image `ghcr.io/meal/olorin:<version>`, the chart
+`oci://ghcr.io/meal/charts/olorin` at the same version, and a GitHub Release.
+
+1. Set `version` and `appVersion` in `charts/olorin/Chart.yaml` to the new
+   version, and the version in the [Install](#install) commands; `make test`
+   fails while they disagree.
+2. Tag a release candidate, `v<version>-rc.1`. It publishes a prerelease
+   without needing the chart to carry that version. Install it and look.
+3. Tag `v<version>` on the same commit. A final tag is refused unless it
+   equals the chart's version.
 
 ## License
 

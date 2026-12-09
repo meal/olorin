@@ -111,3 +111,51 @@ func TestTheChartAgreesWithItsOwnTag(t *testing.T) {
 		t.Fatalf("v%s is refused: %v\n%s", version, err, out)
 	}
 }
+
+// The README's install commands and the landing page name a version; both
+// must name the one the chart carries, or a version bump leaves them behind.
+func TestTheDocsNameTheChartVersion(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "charts", "olorin", "Chart.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "version:"); ok {
+			version = strings.TrimSpace(v)
+		}
+	}
+	if version == "" {
+		t.Fatal("Chart.yaml has no version")
+	}
+
+	readme, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "oci://ghcr.io/meal/charts/olorin --version "
+	rest, found := string(readme), 0
+	for {
+		_, after, ok := strings.Cut(rest, ref)
+		if !ok {
+			break
+		}
+		found++
+		got := strings.TrimRight(strings.Fields(after)[0], "`")
+		if got != version {
+			t.Errorf("README.md installs chart version %s, the chart is %s", got, version)
+		}
+		rest = after
+	}
+	if found == 0 {
+		t.Errorf("README.md never names %q", ref)
+	}
+
+	page, err := os.ReadFile(filepath.Join("..", "site", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "release is " + version + "."; !strings.Contains(string(page), want) {
+		t.Errorf("site/index.html does not say %q", want)
+	}
+}
