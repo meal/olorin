@@ -339,7 +339,7 @@ footer {
 
 <section class="hero">
   <h1>Your AI SRE says “likely a memory leak”. Ask it how it knows.</h1>
-  <p class="lede">Olorin is an open-source Kubernetes operator that answers that question for every alert. It reads the measurements your playbook names, shows you each one with its source, and proposes one next step. When a measurement is missing, it says so and stops.</p>
+  <p class="lede">Olorin is an open-source Kubernetes operator that answers that question for every alert. It reads the measurements your playbook names, shows you each one with its source, and proposes one next step. When a measurement is missing, it says so instead of guessing.</p>
   <div class="actions">
     <a class="btn primary" href="#try">Run the replay</a>
     <a class="btn" href="https://github.com/meal/olorin#install">Install with Helm</a>
@@ -438,8 +438,9 @@ footer {
   <h2 id="why">Alerts know when. Models know why.</h2>
   <div class="body">
     <p>Traditional observability tells you that something is wrong. It rarely tells you why.</p>
-    <p>A language model with access to the cluster can tell you why. But a model is a poor thing to leave watching production all day, and its answer is hard to check afterwards.</p>
+    <p>A language model with access to the cluster can tell you why. But a model is a poor thing to leave watching production all day.</p>
     <p>I built Olorin to join the two. A deterministic alert decides when to look. An investigator then works the case inside limits you wrote down: which measurements it may read, which procedure applies and what it may propose.</p>
+    <p>In 0.1.0 that investigator is your playbook, and a model can only add to what it found. A model that works the case itself, inside the same limits, is where the project is going.</p>
   </div>
 </section>
 
@@ -460,7 +461,7 @@ footer {
   <div class="body">
     <ul class="rules">
       <li><b>It won't touch your cluster.</b> A proposed change is a line in the brief, marked as requiring approval. Olorin executes nothing, and it asks for namespaced permissions only, with no ClusterRole.</li>
-      <li><b>It won't read silence as zero.</b> A dead exporter looks exactly like an idle queue. Olorin keeps a measured zero, a missing sample and a failed read apart, and a sample more than two minutes old counts as missing. Missing evidence leads to another read, never to a change.</li>
+      <li><b>It won't read silence as zero.</b> An exporter that stopped reporting can look just like an idle queue. Olorin keeps a measured zero, a missing sample and a failed read apart, and a sample more than two minutes old counts as missing. Missing evidence leads to another read, never to a change.</li>
       <li><b>It won't let the model decide.</b> The model cannot change the next step or the proposed change, and it is not allowed to write a number: figures come from the evidence records. A hypothesis that fails the check against the records it cites is dropped. If the model is slow, down or wrong, you get the same brief as without it.</li>
     </ul>
   </div>
