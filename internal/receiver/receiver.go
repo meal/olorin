@@ -398,7 +398,8 @@ func (r *Receiver) series(ctx context.Context, ep episode, startsLater bool) (*v
 			continue
 		}
 		seenFiringSince := inc.Spec.State == v1alpha1.StateFiring && !ep.id.StartsAt.After(inc.Spec.LastReceivedAt.Time)
-		if !seenFiringSince && !(startsLater && inc.Spec.StartsAt.After(ep.id.StartsAt)) {
+		sameEpisode := seenFiringSince || (startsLater && inc.Spec.StartsAt.After(ep.id.StartsAt))
+		if !sameEpisode {
 			continue
 		}
 		if found == nil || inc.Spec.StartsAt.After(found.Spec.StartsAt.Time) {
