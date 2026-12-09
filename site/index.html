@@ -440,7 +440,7 @@ footer {
     <p>Traditional observability tells you that something is wrong. It rarely tells you why.</p>
     <p>A language model with access to the cluster can tell you why. But a model is a poor thing to leave watching production all day.</p>
     <p>I built Olorin to join the two. A deterministic alert decides when to look. An investigator then works the case inside limits you wrote down: which measurements it may read, which procedure applies and what it may propose.</p>
-    <p>In 0.1.0 that investigator is your playbook, and a model can only add to what it found. A model that works the case itself, inside the same limits, is where the project is going.</p>
+    <p>Today that investigator is your playbook, and a model can only add to what it found. A model that works the case itself, inside the same limits, is where the project is going.</p>
   </div>
 </section>
 
@@ -448,7 +448,7 @@ footer {
   <h2 id="how">The alert decides when. The playbook decides what.</h2>
   <div class="body">
     <ol class="steps">
-      <li>Grafana fires an alert. Olorin opens one <code>Incident</code> for the episode and follows it from firing to resolved.</li>
+      <li>Grafana or Alertmanager sends an alert. Olorin opens one <code>Incident</code> for the episode and follows it from firing to resolved.</li>
       <li>It reads the measurements your playbook lists, from Prometheus and from the Kubernetes API, and checks the playbook's conditions in order. The first one that fails decides the next step. If all of them hold, the playbook's action is proposed.</li>
       <li>You get the brief: in a terminal with <code>olorin brief &lt;incident&gt;</code>, or as one Slack message that is kept current.</li>
     </ol>
@@ -485,9 +485,8 @@ make replay   <span class="c"># print the briefs for both scenarios</span></code
 <section class="sec" aria-labelledby="status">
   <h2 id="status">What is missing</h2>
   <div class="body">
-    <p>The first release is 0.1.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
+    <p>The current release is 0.2.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
     <ul class="rules">
-      <li><b>Alerts come from Grafana only.</b> There is no Alertmanager intake.</li>
       <li><b>It never acts.</b> If you want an agent that fixes things on its own, this is not it. A supervised action with approvals is planned, in staging first.</li>
       <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned or generated for you.</li>
       <li><b>One investigation per episode.</b> If a source is down when the alert fires, that brief stays partial.</li>
