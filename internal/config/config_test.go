@@ -427,3 +427,26 @@ func TestSlackBlockValidHasNoError(t *testing.T) {
 		t.Errorf("Load = %+v, %v; want the block and no SlackErr", cfg, err)
 	}
 }
+
+func TestLoadAlertmanagerSource(t *testing.T) {
+	cfg, err := Load(filepath.Join("testdata", "alertmanager.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	src, ok := cfg.Source("alertmanager-staging")
+	if !ok || src.Type != TypeAlertmanager {
+		t.Fatalf("source = %+v, found %v", src, ok)
+	}
+}
+
+func TestBadTypeNamesTheSupportedOnes(t *testing.T) {
+	_, err := Load(filepath.Join("testdata", "bad-type.yaml"))
+	if err == nil {
+		t.Fatal("Load accepted type nagios")
+	}
+	for _, want := range []string{`"nagios"`, TypeGrafana, TypeAlertmanager} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
+	}
+}

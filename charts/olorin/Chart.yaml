@@ -1,6 +1,6 @@
 apiVersion: v2
 name: olorin
-description: Kubernetes operator for incident handling. Keeps one Incident per Grafana alert episode and investigates it into a brief whose every number cites its evidence.
+description: Kubernetes operator for incident handling. Keeps one Incident per alert episode from Grafana or Alertmanager and investigates it into a brief whose every number cites its evidence.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

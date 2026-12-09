@@ -1,0 +1,32 @@
+{
+  "receiver": "olorin",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "CheckA",
+        "service": "demo-worker"
+      },
+      "annotations": {},
+      "startsAt": "2026-11-30T12:30:30Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "",
+      "fingerprint": "dabf50f977b90a00"
+    }
+  ],
+  "notification_reason": "first notification",
+  "groupLabels": {
+    "alertname": "CheckA"
+  },
+  "commonLabels": {
+    "alertname": "CheckA",
+    "service": "demo-worker"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://c3effb5c4739:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"CheckA\"}",
+  "truncatedAlerts": 0
+}

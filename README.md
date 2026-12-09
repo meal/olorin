@@ -15,7 +15,7 @@ The recording shows real commands against the [demo](#demo) in a kind cluster;
 
 **Stage 4: live investigation, an optional model assessment and delivery to
 Slack.** Olorin
-runs in a cluster as an operator. It receives Grafana webhooks and keeps one
+runs in a cluster as an operator. It receives Grafana and Alertmanager webhooks and keeps one
 `Incident` object per alert episode, with a phase that follows the alert from
 firing to resolved. Given a
 query catalogue and playbooks (the *knowledge*), it also investigates each
@@ -125,6 +125,49 @@ In Grafana, add a contact point of type **Webhook**:
   incidents would stay `Firing` forever. Olorin logs and counts such
   deliveries but has nothing to attach them to.
 
+For Alertmanager, give the source `type: alertmanager` (on `main`; not in
+0.1.0) and add a receiver with a webhook to the route that should reach
+Olorin:
+
+```yaml
+receivers:
+  - name: olorin
+    webhook_configs:
+      - url: http://olorin.olorin-system.svc:8080/v1/webhooks/alertmanager/<source>
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/olorin-token
+```
+
+- The path names the source's type: a source of type `alertmanager` answers
+  only under `/v1/webhooks/alertmanager/`, one of type `grafana` only under
+  `/v1/webhooks/grafana/`. The other path answers 404.
+- Leave `send_resolved` at its default, `true`: without the resolution an
+  incident stays `Firing`.
+- Leave `max_alerts` at its default, `0`, for the same reason as Grafana's
+  Max alerts.
+- Every alert must carry the source's `serviceLabel`, with the name of a
+  configured service. An alert without it is skipped and counted. Add the
+  label in the alert rule, or with `alert_relabel_configs` in Prometheus.
+- To keep your present notifications, the alerts must reach both receivers.
+  `continue: true` only passes an alert on to the routes after it, and the
+  root receiver is used only when no route matched. With the Olorin route
+  alone, your root receiver would get nothing, so end the list with a route
+  to it:
+
+  ```yaml
+  route:
+    receiver: pager              # your present receiver
+    routes:
+      - receiver: olorin
+        continue: true
+      # ... your present routes ...
+      - receiver: pager          # what the root receiver caught before
+  ```
+
+  Check the result with `amtool config routes test` before you reload.
+
 With knowledge set (see [Investigations](#investigations)), every namespace
 named in `config.sources[].services[].namespace` must exist before
 `helm install`: the chart creates a Role and a RoleBinding in each, and Helm
@@ -174,7 +217,7 @@ retention: 168h
 maxOpenIncidents: 500
 sources:
   - name: grafana-example
-    type: grafana
+    type: grafana                      # or alertmanager; also the URL path
     tokenFile: /etc/olorin/tokens/grafana-example
     cluster: example
     environment: staging
@@ -731,7 +774,7 @@ The [demo](#demo) can post to a real channel for this
 One `Incident` is one alert episode: the same sender fingerprint and `startsAt`.
 Cluster and environment come from the source configuration, never from the
 alert. The receiver stores a delivery before it answers 200, and answers 500
-when it cannot, so Grafana sends the group again. Phases, set by the
+when it cannot, so the sender delivers the group again. Phases, set by the
 controller:
 
 - `Firing`: the alert is firing.
@@ -741,6 +784,27 @@ controller:
   exists, so its own resolution was never delivered. `Superseded` is final: it
   stays even if the later episode is deleted. If the resolution does arrive
   later, the incident becomes `Resolved`.
+
+Alertmanager keeps one alert per label set, and the `startsAt` it reports for
+a firing alert can change. It moves back when the second Prometheus of a pair
+reports the same alert with an earlier start, and it can move forward when
+Alertmanager restarts and hears first from the one with the later start. For
+a source of type `alertmanager` both are the same episode. A delivery whose
+`startsAt` matches no stored incident joins an incident of the same
+fingerprint when that incident starts later, or when it is firing and a
+delivery for it was received at or after the new `startsAt`. The incident
+keeps the `startsAt` it was first stored with, and the receiver logs each
+join. A Grafana source has no such rule.
+
+When Alertmanager loses contact with Prometheus for longer than the alert's
+`endsAt` allows, it reports the alert resolved, and when contact returns it
+reports it firing again with the same `startsAt`. A resolved incident never
+goes back to firing, so for a source of type `alertmanager` the alert
+continues in a new incident with the same `startsAt`, which is investigated
+like any other; later deliveries and the resolution go to that one. Olorin
+cannot tell such a firing delivery from one that merely arrived late, after
+the resolution: a late one opens an incident too, and it stays `Firing` until
+the next episode supersedes it.
 
 The alert name and the stored labels (the keys listed in `storedLabels`) are
 free text, so a rule named `CPU > 90%` or a label `instance=10.0.0.1:9100` is
@@ -761,7 +825,7 @@ without counting again (updates and already-resolved alerts still go through).
 Skipped and cut alerts are logged one by one only for the first five of a
 request, then summarised in one line per request; the counters stay exact. A
 very large delivery may time out: the receiver stops at the end of the request,
-answers 500 if it still can, and the delivery converges over Grafana's
+answers 500 if it still can, and the delivery converges over the sender's
 re-sends, because storing is idempotent.
 
 Each `Incident` carries the object labels `olorin.io/source`,
@@ -985,7 +1049,7 @@ hack/lib.sh                   functions shared by both scripts
 hack/release-version.sh       version a release tag publishes; the Release workflow's gate
 internal/config/              operator configuration, strictly parsed
 internal/incident/            episode identity and the merge rule
-internal/receiver/            Grafana webhook handler
+internal/receiver/            webhook handler for Grafana and Alertmanager
 internal/controller/          phase, superseded episodes, retention
 internal/operator/            wiring of receiver, controller, health, metrics
 internal/testenv/             envtest helper for the tests
@@ -1004,6 +1068,7 @@ examples/demo/knowledge/      query catalogue and the demo playbook
 examples/demo/manifests/      demo workload and Prometheus for kind
 testdata/incidents/<name>/    one recorded incident
 testdata/grafana/             captured Grafana webhook payloads
+testdata/alertmanager/        captured Alertmanager webhook payloads
 testdata/advisor/             advisor scenarios and recorded model answers
 testdata/golden/              expected brief text per scenario
 site/                         landing page for olorin.io; `make site` assembles it in `_site/`

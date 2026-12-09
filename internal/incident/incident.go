@@ -37,6 +37,14 @@ func Name(source, fingerprint string, startsAt time.Time) string {
 	return fmt.Sprintf("inc-%x", sha256.Sum256([]byte(key)))[:len("inc-")+20]
 }
 
+// Successor returns the object name of the episode that follows the incident
+// called name under the same fingerprint and start: the sender reported the
+// alert resolved and then firing again without a new startsAt. The name
+// depends only on its predecessor's, so concurrent deliveries agree on it.
+func Successor(name string) string {
+	return fmt.Sprintf("inc-%x", sha256.Sum256([]byte(name+"\x00refire")))[:len("inc-")+20]
+}
+
 // New builds the spec for an episode seen for the first time.
 func New(id Identity, obs Observation) v1alpha1.IncidentSpec {
 	received := metav1.NewTime(stamp(obs.ReceivedAt))

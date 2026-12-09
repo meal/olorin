@@ -24,7 +24,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
 		received:  counter("alerts_received_total", "Alerts present in accepted webhook bodies."),
 		stored:    counter("alerts_stored_total", "Alerts written to an Incident (created or updated, or already up to date)."),
-		truncated: counter("alerts_truncated_total", "Alerts Grafana reported as cut from the payload (truncatedAlerts)."),
+		truncated: counter("alerts_truncated_total", "Alerts the sender reported as cut from the payload (truncatedAlerts)."),
 		truncatedValues: counter("values_truncated_total",
 			"Alert names and stored label values cut to 256 bytes; the alert is still stored. An alert name counts once for spec.alertName and once for a stored alertname label."),
 		writeFailures: counter("write_failures_total", "Alerts whose Incident could not be written."),
