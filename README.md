@@ -86,14 +86,14 @@ chart:
 kubectl create namespace olorin-system
 kubectl -n olorin-system create secret generic olorin-tokens \
   --from-literal=grafana-example="$(openssl rand -hex 24)"
-helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.1.0 \
+helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.2.0 \
   --namespace olorin-system \
   --set tokens.existingSecret=olorin-tokens
 ```
 
 The other commands in this README name the chart as `charts/olorin`, its path
 in a checkout. With the published chart, write
-`oci://ghcr.io/meal/charts/olorin --version 0.1.0` in its place.
+`oci://ghcr.io/meal/charts/olorin --version 0.2.0` in its place.
 
 To run a build of your own, build the image, load it into the cluster and
 install the chart from the checkout with that image:
@@ -125,8 +125,8 @@ In Grafana, add a contact point of type **Webhook**:
   incidents would stay `Firing` forever. Olorin logs and counts such
   deliveries but has nothing to attach them to.
 
-For Alertmanager, give the source `type: alertmanager` (on `main`; not in
-0.1.0) and add a receiver with a webhook to the route that should reach
+For Alertmanager, give the source `type: alertmanager` (since 0.2.0) and add
+a receiver with a webhook to the route that should reach
 Olorin:
 
 ```yaml
@@ -184,7 +184,7 @@ the CRD, apply it yourself, from a checkout with
 chart:
 
 ```sh
-helm show crds oci://ghcr.io/meal/charts/olorin --version 0.1.0 |
+helm show crds oci://ghcr.io/meal/charts/olorin --version 0.2.0 |
   kubectl apply --server-side -f -
 ```
 
