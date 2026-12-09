@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Olorin: one brief per alert, every number cites its evidence</title>
-<meta name="description" content="Olorin is an open-source Kubernetes operator for incident handling. After an alert, the on-call engineer gets one brief with the service impact, the measurements behind it, the right procedure and a single next step.">
+<title>Olorin: incident briefs where every number cites its evidence</title>
+<meta name="description" content="Olorin is an open-source Kubernetes operator for incident briefs you can check. When an alert fires it reads the measurements your playbook names, shows each one with its source and proposes one next step. It executes nothing.">
 <link rel="canonical" href="https://olorin.io/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://olorin.io/">
-<meta property="og:title" content="Olorin: one brief per alert, every number cites its evidence">
-<meta property="og:description" content="An open-source Kubernetes operator for incident handling. It reads the measurements, follows your playbook and proposes one next step. It executes nothing.">
+<meta property="og:title" content="Your AI SRE says “likely a memory leak”. Ask it how it knows.">
+<meta property="og:description" content="Olorin is an open-source Kubernetes operator. For every alert it writes one brief where each number links to the measurement behind it, and it proposes one next step. It executes nothing.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23ffd23f'/%3E%3Ccircle cx='16' cy='16' r='8.5' fill='none' stroke='%2314202b' stroke-width='5'/%3E%3C/svg%3E">
 <link rel="preload" href="fonts/archivo-latin-var.woff2" as="font" type="font/woff2" crossorigin>
 <style>
@@ -92,10 +92,10 @@ code, kbd, pre { font-family: var(--mono); font-size: 0.9em; }
 .hero { padding: 4.5rem 0 2.5rem; }
 .hero h1 {
   margin: 0;
-  max-width: 17ch;
+  max-width: 21ch;
   font-stretch: 125%;
   font-weight: 800;
-  font-size: clamp(2.3rem, 6.4vw, 5.1rem);
+  font-size: clamp(2.1rem, 5.6vw, 4.4rem);
   line-height: 0.98;
   letter-spacing: -0.025em;
   text-wrap: balance;
@@ -107,6 +107,7 @@ code, kbd, pre { font-family: var(--mono); font-size: 0.9em; }
   line-height: 1.5;
 }
 .actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
+.hero .aside { margin: 0.9rem 0 0; font-size: 0.95rem; color: var(--muted); }
 .btn {
   display: inline-block;
   padding: 0.7rem 1.15rem;
@@ -129,7 +130,8 @@ code, kbd, pre { font-family: var(--mono); font-size: 0.9em; }
   gap: 1rem 2rem;
   margin-bottom: 1rem;
 }
-.demo-head p { margin: 0; max-width: 36rem; color: var(--muted); font-size: 0.98rem; }
+.demo-head p { margin: 0; max-width: 40rem; color: var(--muted); font-size: 0.98rem; }
+.demo-head p b { color: var(--ink); }
 .switch { display: none; gap: 0; }
 .js .switch { display: inline-flex; }
 .switch button {
@@ -336,17 +338,18 @@ footer {
 <main>
 
 <section class="hero">
-  <h1>One brief per alert. Every number cites its evidence.</h1>
-  <p class="lede">Olorin is an open-source Kubernetes operator for incident handling. When an alert fires, it reads a fixed set of measurements, follows your playbook and gives the on-call engineer the impact, the facts and a single next step. It executes nothing.</p>
+  <h1>Your AI SRE says “likely a memory leak”. Ask it how it knows.</h1>
+  <p class="lede">Olorin is an open-source Kubernetes operator that answers that question for every alert. It reads the measurements your playbook names, shows you each one with its source, and proposes one next step. When a measurement is missing, it says so instead of guessing.</p>
   <div class="actions">
-    <a class="btn primary" href="https://github.com/meal/olorin">View the code on GitHub</a>
-    <a class="btn" href="#try">Run the replay</a>
+    <a class="btn primary" href="#try">Run the replay</a>
+    <a class="btn" href="https://github.com/meal/olorin#install">Install with Helm</a>
   </div>
+  <p class="aside">The replay needs Go and nothing else: no cluster, no API key.</p>
 </section>
 
 <section class="demo" aria-labelledby="demo-title">
   <div class="demo-head">
-    <p id="demo-title">These are the two briefs <code>make replay</code> prints. Both start from the same alert and differ only in the measurements. Pick a citation such as <code>[E7]</code> to see the record behind it; dotted values are the ones that differ.</p>
+    <p id="demo-title"><b>One alert, two causes.</b> The queue is backing up in both briefs. In one the workers are out of capacity, and a third replica helps. In the other the database is out of connections, and a third replica makes it worse. Switch between them, and pick a citation such as <code>[E7]</code> to see the record behind the number. Dotted values are the ones that differ.</p>
     <div class="switch" role="group" aria-label="Scenario">
       <button type="button" aria-pressed="true" data-show="worker-capacity">Workers are busy</button>
       <button type="button" aria-pressed="false" data-show="db-saturation">Database is saturated</button>
@@ -431,37 +434,43 @@ footer {
   </article>
 </section>
 
+<section class="sec" aria-labelledby="why">
+  <h2 id="why">Alerts know when. Models know why.</h2>
+  <div class="body">
+    <p>Traditional observability tells you that something is wrong. It rarely tells you why.</p>
+    <p>A language model with access to the cluster can tell you why. But a model is a poor thing to leave watching production all day.</p>
+    <p>I built Olorin to join the two. A deterministic alert decides when to look. An investigator then works the case inside limits you wrote down: which measurements it may read, which procedure applies and what it may propose.</p>
+    <p>In 0.1.0 that investigator is your playbook, and a model can only add to what it found. A model that works the case itself, inside the same limits, is where the project is going.</p>
+  </div>
+</section>
+
 <section class="sec" aria-labelledby="how">
-  <h2 id="how">What happens after an alert</h2>
+  <h2 id="how">The alert decides when. The playbook decides what.</h2>
   <div class="body">
     <ol class="steps">
-      <li>Grafana sends the alert to Olorin's webhook. Olorin keeps one <code>Incident</code> object per alert episode and follows it from firing to resolved.</li>
-      <li>For a firing incident it reads the measurements your playbook lists, from Prometheus and from the Kubernetes API. It does this once per episode.</li>
-      <li>The playbook's conditions are checked in order. The first one that fails decides the next step; if all of them hold, the playbook's action is proposed.</li>
-      <li>The result is stored on the Incident, and <code>olorin brief &lt;incident&gt;</code> prints the brief.</li>
-      <li class="opt"><b>Optional:</b> a language model you run adds an assessment, with further reads and hypotheses that cite the evidence.</li>
-      <li class="opt"><b>Optional:</b> a second process posts one Slack message per investigated incident and keeps it current.</li>
+      <li>Grafana fires an alert. Olorin opens one <code>Incident</code> for the episode and follows it from firing to resolved.</li>
+      <li>It reads the measurements your playbook lists, from Prometheus and from the Kubernetes API, and checks the playbook's conditions in order. The first one that fails decides the next step. If all of them hold, the playbook's action is proposed.</li>
+      <li>You get the brief: in a terminal with <code>olorin brief &lt;incident&gt;</code>, or as one Slack message that is kept current.</li>
     </ol>
+    <p>A model you run yourself can add an assessment: up to two further reads and up to three hypotheses, each citing the evidence it rests on. Any OpenAI-compatible endpoint works, so it can be one inside your network.</p>
   </div>
 </section>
 
 <section class="sec" aria-labelledby="rules">
-  <h2 id="rules">What it will not do</h2>
+  <h2 id="rules">Three things it refuses to do</h2>
   <div class="body">
     <ul class="rules">
-      <li><b>Execute a change.</b> A proposed change is only a line in a brief, marked as requiring approval.</li>
-      <li><b>Propose a change on incomplete evidence.</b> The action is proposed only when all of the playbook's evidence is available and every condition holds. A missing or failed measurement leads to a read, never to a change.</li>
-      <li><b>Treat a gap as a zero.</b> A measured value of zero, a missing sample and a failed read are three different results. A sample more than two minutes older than the evaluation counts as missing.</li>
-      <li><b>Let the model decide.</b> The model never changes the decision, the next step or the proposed change. Every hypothesis is checked against the evidence it cites, and one that fails is dropped. A model that is slow, down or wrong leaves the brief as it was.</li>
-      <li><b>Ask for cluster-wide access.</b> The operator needs only namespaced permissions and no ClusterRole.</li>
+      <li><b>It won't touch your cluster.</b> A proposed change is a line in the brief, marked as requiring approval. Olorin executes nothing, and it asks for namespaced permissions only, with no ClusterRole.</li>
+      <li><b>It won't read silence as zero.</b> An exporter that stopped reporting can look just like an idle queue. Olorin keeps a measured zero, a missing sample and a failed read apart, and a sample more than two minutes old counts as missing. Missing evidence leads to another read, never to a change.</li>
+      <li><b>It won't let the model decide.</b> The model cannot change the next step or the proposed change, and it is not allowed to write a number: figures come from the evidence records. A hypothesis that fails the check against the records it cites is dropped. If the model is slow, down or wrong, you get the same brief as without it.</li>
     </ul>
   </div>
 </section>
 
 <section class="sec" id="try" aria-labelledby="try-title">
-  <h2 id="try-title">Run the replay</h2>
+  <h2 id="try-title">See it before you install anything</h2>
   <div class="body">
-    <p>The replay prints both briefs above from recorded, fully synthetic incidents. It requires Go 1.27.4 or newer, and no cluster, GPU, Slack account or API key.</p>
+    <p>The replay prints both briefs above from recorded, fully synthetic incidents. It needs Go 1.27.4 or newer, and no cluster, GPU, Slack account or API key.</p>
 <pre class="cmd"><code>git clone https://github.com/meal/olorin
 cd olorin
 make replay   <span class="c"># print the briefs for both scenarios</span></code></pre>
@@ -474,11 +483,16 @@ make replay   <span class="c"># print the briefs for both scenarios</span></code
 </section>
 
 <section class="sec" aria-labelledby="status">
-  <h2 id="status">Where the project is</h2>
+  <h2 id="status">What is missing</h2>
   <div class="body">
-    <p>Olorin is at stage 4: live investigation, an optional model assessment and delivery to Slack. It runs in a cluster as an operator, and nothing is ever executed.</p>
-    <p>The first release is 0.1.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, so <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. The supervised staging action and its approvals come in later stages.</p>
-    <p>The <a href="https://github.com/meal/olorin#known-limits">known limits</a> are listed in the README.</p>
+    <p>The first release is 0.1.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
+    <ul class="rules">
+      <li><b>Alerts come from Grafana only.</b> There is no Alertmanager intake.</li>
+      <li><b>It never acts.</b> If you want an agent that fixes things on its own, this is not it. A supervised action with approvals is planned, in staging first.</li>
+      <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned or generated for you.</li>
+      <li><b>One investigation per episode.</b> If a source is down when the alert fires, that brief stays partial.</li>
+    </ul>
+    <p>The README lists the rest of the <a href="https://github.com/meal/olorin#known-limits">known limits</a>.</p>
   </div>
 </section>
 
