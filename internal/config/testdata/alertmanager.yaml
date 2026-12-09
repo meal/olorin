@@ -1,0 +1,20 @@
+retention: 168h
+maxOpenIncidents: 500
+sources:
+  - name: alertmanager-staging
+    type: alertmanager
+    tokenFile: /etc/olorin/tokens/alertmanager-staging
+    cluster: demo
+    environment: staging
+    serviceLabel: service
+    services:
+      - name: demo-worker
+        namespace: staging-demo
+      - name: demo-api
+        namespace: staging-demo
+        deployment: api
+    storedLabels: [alertname, service, severity]
+evidence:
+  prometheus:
+    url: http://prometheus.monitoring:9090
+    tokenFile: /etc/olorin/tokens/prometheus

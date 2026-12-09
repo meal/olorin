@@ -5,6 +5,8 @@ image:
   pullPolicy: IfNotPresent
 
 # Rendered verbatim into the ConfigMap as the operator configuration.
+# A source's type is grafana or alertmanager; it is also the path the source
+# is served under, /v1/webhooks/<type>/<name>.
 # maxOpenIncidents applies per source. Every tokenFile must lie under
 # /etc/olorin/tokens/, where the tokens Secret is mounted; the file name is the
 # key in that Secret.

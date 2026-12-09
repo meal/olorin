@@ -96,6 +96,13 @@ type Service struct {
 	Deployment string `yaml:"deployment"`
 }
 
+// Source types. The type is also the path segment the source is served under:
+// /v1/webhooks/<type>/<name>.
+const (
+	TypeGrafana      = "grafana"
+	TypeAlertmanager = "alertmanager"
+)
+
 // Source is one webhook sender. Cluster and Environment are the identity every
 // incident from it carries; they never come from the alert.
 type Source struct {
@@ -353,8 +360,8 @@ func (s *Source) validate(i int) error {
 	if errs := validation.IsDNS1123Label(s.Name); len(errs) > 0 {
 		return fmt.Errorf("sources[%d].name: %q is not a DNS label: %s", i, s.Name, errs[0])
 	}
-	if s.Type != "grafana" {
-		return fmt.Errorf("sources[%d].type: %q is not supported, must be grafana", i, s.Type)
+	if s.Type != TypeGrafana && s.Type != TypeAlertmanager {
+		return fmt.Errorf("sources[%d].type: %q is not supported, must be %s or %s", i, s.Type, TypeGrafana, TypeAlertmanager)
 	}
 	for _, req := range []struct{ field, value string }{
 		{"tokenFile", s.TokenFile},

@@ -27,7 +27,8 @@ const (
 var skipReasons = []string{reasonMalformed, reasonMissingField, reasonBadStatus,
 	reasonBadStartsAt, reasonUnknownService, reasonBadLabelValue}
 
-// payload is the part of a Grafana webhook body the receiver reads. Everything
+// payload is the part of a webhook body the receiver reads; Grafana and
+// Alertmanager send the same fields. Everything
 // else, including annotations, values and URLs, is ignored and never stored.
 // Each entry of alerts is decoded on its own, so one malformed entry does not
 // fail the others.
@@ -77,6 +78,9 @@ type alert struct {
 type episode struct {
 	id  incident.Identity
 	obs incident.Observation
+	// startsAtMoves is set for senders that may report one episode under an
+	// earlier startsAt than before; see Receiver.adopt.
+	startsAtMoves bool
 }
 
 // bound cuts s to at most v1alpha1.MaxTextLength bytes without splitting a
@@ -134,7 +138,7 @@ func (a *alert) parse(src *config.Source, receivedAt time.Time) (ep episode, rea
 		stored[key] = v1alpha1.LabelValue(value)
 	}
 
-	// Grafana sends a zero endsAt on firing alerts; a resolved alert whose
+	// Both senders put a zero endsAt on firing alerts; a resolved alert whose
 	// endsAt is missing, zero or unreadable is still resolved, with no end.
 	var endsAt time.Time
 	if state == v1alpha1.StateResolved {
@@ -153,6 +157,7 @@ func (a *alert) parse(src *config.Source, receivedAt time.Time) (ep episode, rea
 			StartsAt:    startsAt,
 			Labels:      stored,
 		},
-		obs: incident.Observation{State: state, EndsAt: endsAt, ReceivedAt: receivedAt},
+		obs:           incident.Observation{State: state, EndsAt: endsAt, ReceivedAt: receivedAt},
+		startsAtMoves: src.Type == config.TypeAlertmanager,
 	}, "", cuts
 }

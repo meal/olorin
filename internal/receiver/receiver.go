@@ -1,4 +1,4 @@
-// Package receiver is the HTTP endpoint Grafana posts alerts to. It is the only
+// Package receiver is the HTTP endpoint Grafana and Alertmanager post alerts to. It is the only
 // writer of Incident.spec and stores every valid alert before answering 2xx.
 package receiver
 
@@ -41,7 +41,7 @@ const (
 	// logged one by one; the rest appear only in the request's summary line.
 	maxDetailLogs = 5
 
-	routePrefix = "/v1/webhooks/grafana/"
+	routePrefix = "/v1/webhooks/"
 )
 
 var log = logf.Log.WithName("receiver")
@@ -49,7 +49,8 @@ var log = logf.Log.WithName("receiver")
 // errLimit marks a create refused because maxOpenIncidents is reached.
 var errLimit = errors.New("open incident limit reached")
 
-// Receiver serves POST /v1/webhooks/grafana/{source}.
+// Receiver serves POST /v1/webhooks/{type}/{source}, where type is the
+// source's configured type: a source answers on no other path.
 type Receiver struct {
 	Client    client.Client // must not be cache-backed
 	Namespace string
@@ -65,13 +66,14 @@ type Receiver struct {
 
 // ServeHTTP implements http.Handler.
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	name, ok := strings.CutPrefix(req.URL.Path, routePrefix)
-	if !ok || name == "" || strings.Contains(name, "/") {
+	rest, ok := strings.CutPrefix(req.URL.Path, routePrefix)
+	typ, name, found := strings.Cut(rest, "/")
+	if !ok || !found || name == "" || strings.Contains(name, "/") {
 		http.NotFound(w, req)
 		return
 	}
 	src, ok := r.Config.Source(name)
-	if !ok {
+	if !ok || src.Type != typ {
 		http.NotFound(w, req)
 		return
 	}
@@ -141,7 +143,7 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 	m.received.Add(float64(len(p.Alerts)))
 	if p.TruncatedAlerts > 0 {
 		m.truncated.Add(float64(p.TruncatedAlerts))
-		log.Info("grafana truncated the alert list; the missing alerts are not stored",
+		log.Info("the sender truncated the alert list; the missing alerts are not stored",
 			"source", src.Name, "truncatedAlerts", p.TruncatedAlerts)
 	}
 	alerts := p.Alerts
@@ -156,7 +158,7 @@ func (r *Receiver) handle(ctx context.Context, src *config.Source, p *payload) e
 			m.writeFailures.Inc()
 			writeFailures++
 			failed = err
-			log.Info("request ended before every alert was processed; Grafana sends the group again",
+			log.Info("request ended before every alert was processed; the sender sends the group again",
 				"source", src.Name, "processed", i, "alerts", len(alerts))
 			break
 		}
@@ -258,9 +260,24 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 	}
 
 	var lastErr error
+	adoptChecked := false
 	for range ConflictRetries + 1 {
 		var existing v1alpha1.Incident
 		err := r.Client.Get(ctx, key, &existing)
+		if apierrors.IsNotFound(err) && ep.startsAtMoves && !adoptChecked {
+			adoptChecked = true
+			later, aerr := r.adopt(ctx, ep)
+			if aerr != nil {
+				return aerr
+			}
+			if later != nil {
+				// From here on the delivery belongs to that incident, also
+				// if it has to be created again after a concurrent delete.
+				ep.id.StartsAt = later.Spec.StartsAt.Time
+				key.Name = later.Name
+				existing, err = *later, nil
+			}
+		}
 		if apierrors.IsNotFound(err) {
 			if ep.obs.State == v1alpha1.StateFiring {
 				if rs.limitReached {
@@ -313,6 +330,41 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 		lastErr = err
 	}
 	return fmt.Errorf("store %s: gave up after %d retries: %w", key.Name, ConflictRetries, lastErr)
+}
+
+// adopt returns the stored incident an episode with no incident of its own
+// belongs to, or nil. Alertmanager keeps one alert per label set and, while it
+// is active, moves its startsAt back when another sender reports an earlier
+// one (the second Prometheus of a pair does). The alert is then delivered
+// under a startsAt nothing was stored with. Alertmanager sends its current
+// state, never an older episode after a newer one, so an incident of the same
+// series that starts later is the same episode: the latest-starting one is
+// returned, whatever its state.
+func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, error) {
+	var list v1alpha1.IncidentList
+	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace), client.MatchingLabels{
+		v1alpha1.LabelSource:      ep.id.Source,
+		v1alpha1.LabelFingerprint: ep.id.Fingerprint,
+	}); err != nil {
+		return nil, fmt.Errorf("list the series of %s: %w", ep.id.Fingerprint, err)
+	}
+	var later *v1alpha1.Incident
+	for i := range list.Items {
+		inc := &list.Items[i]
+		// Labels are mutable; the spec decides.
+		if inc.Spec.Source != ep.id.Source || inc.Spec.Fingerprint != ep.id.Fingerprint ||
+			!inc.Spec.StartsAt.After(ep.id.StartsAt) {
+			continue
+		}
+		if later == nil || inc.Spec.StartsAt.After(later.Spec.StartsAt.Time) {
+			later = inc
+		}
+	}
+	if later != nil {
+		log.V(1).Info("delivery with an earlier startsAt joins the stored episode", "source", ep.id.Source,
+			"fingerprint", ep.id.Fingerprint, "incident", later.Name)
+	}
+	return later, nil
 }
 
 // errExists means createFiring found the incident already there.
