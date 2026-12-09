@@ -796,12 +796,15 @@ delivery for it was received at or after the new `startsAt`. The incident
 keeps the `startsAt` it was first stored with, and the receiver logs each
 join. A Grafana source has no such rule.
 
-One case is not handled. When Alertmanager loses contact with Prometheus for
-longer than the alert's `endsAt` allows, it reports the alert resolved, and
-when contact returns it reports it firing again with the same `startsAt`. The
-incident stays `Resolved`, because a resolved incident never goes back to
-firing, and no new one is opened: Olorin does not show that alert until it
-fires with a new `startsAt`.
+When Alertmanager loses contact with Prometheus for longer than the alert's
+`endsAt` allows, it reports the alert resolved, and when contact returns it
+reports it firing again with the same `startsAt`. A resolved incident never
+goes back to firing, so for a source of type `alertmanager` the alert
+continues in a new incident with the same `startsAt`, which is investigated
+like any other; later deliveries and the resolution go to that one. Olorin
+cannot tell such a firing delivery from one that merely arrived late, after
+the resolution: a late one opens an incident too, and it stays `Firing` until
+the next episode supersedes it.
 
 The alert name and the stored labels (the keys listed in `storedLabels`) are
 free text, so a rule named `CPU > 90%` or a label `instance=10.0.0.1:9100` is

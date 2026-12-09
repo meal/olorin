@@ -41,6 +41,10 @@ const (
 	// logged one by one; the rest appear only in the request's summary line.
 	maxDetailLogs = 5
 
+	// maxSuccessors bounds how many resolved incidents of one start are
+	// followed to find the one a firing delivery belongs to.
+	maxSuccessors = 16
+
 	routePrefix = "/v1/webhooks/"
 )
 
@@ -260,13 +264,13 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 	}
 
 	var lastErr error
-	adoptChecked := false
-	for range ConflictRetries + 1 {
+	adoptChecked, openChecked, successors := false, false, 0
+	for attempt := 0; attempt <= ConflictRetries; attempt++ {
 		var existing v1alpha1.Incident
 		err := r.Client.Get(ctx, key, &existing)
 		if apierrors.IsNotFound(err) && ep.startsAtMoves && !adoptChecked {
 			adoptChecked = true
-			later, aerr := r.adopt(ctx, ep)
+			later, aerr := r.series(ctx, ep, true)
 			if aerr != nil {
 				return aerr
 			}
@@ -309,6 +313,34 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 			return fmt.Errorf("get %s: %w", key.Name, err)
 		}
 
+		// Alertmanager can report an alert resolved and later firing again
+		// under the same startsAt (it lost its senders for a while). A
+		// resolved incident never returns to firing, so the alert continues
+		// in a successor: the series' open incident if it has one, otherwise
+		// a new one named after the resolved one.
+		if ep.startsAtMoves && existing.Spec.State == v1alpha1.StateResolved {
+			if !openChecked {
+				openChecked = true
+				open, oerr := r.series(ctx, ep, false)
+				if oerr != nil {
+					return oerr
+				}
+				if open != nil {
+					ep.id.StartsAt = open.Spec.StartsAt.Time
+					key.Name = open.Name
+					existing = *open
+				}
+			}
+			if existing.Spec.State == v1alpha1.StateResolved && ep.obs.State == v1alpha1.StateFiring && successors < maxSuccessors {
+				successors++
+				adoptChecked = true
+				ep.id.StartsAt = existing.Spec.StartsAt.Time
+				key.Name = incident.Successor(existing.Name)
+				attempt-- // following the chain is not a retry
+				continue
+			}
+		}
+
 		merged, changed := incident.Merge(existing.Spec, ep.obs)
 		// A missing or wrong state label is repaired even when the spec is
 		// unchanged; it changes in the same write as spec.state.
@@ -332,22 +364,25 @@ func (r *Receiver) store(ctx context.Context, ep episode, rs *requestState) erro
 	return fmt.Errorf("store %s: gave up after %d retries: %w", key.Name, ConflictRetries, lastErr)
 }
 
-// adopt returns the stored incident an episode with no incident of its own
-// belongs to, or nil. Alertmanager keeps one alert per label set, and the
-// startsAt it reports for a firing alert is not fixed:
+// series returns the stored incident a delivery belongs to when the incident
+// named after its own startsAt is missing or resolved, or nil. Alertmanager
+// keeps one alert per label set, and the startsAt it reports for a firing
+// alert is not fixed:
 //
+//   - It moves forward when Alertmanager restarts and hears first from the
+//     sender with the later start, and it stays the same across a resolution
+//     Alertmanager made up because it lost its senders. Either way, a stored
+//     firing incident of the series is the same alert if a delivery for it
+//     was received at or after the delivered start: the alert was firing
+//     then, so it did not start then. A start after the last delivery is a
+//     new episode, as for Grafana.
 //   - It moves back when another sender reports an earlier start, as the
 //     second Prometheus of a pair does. Alertmanager sends its current state,
-//     never an older episode after a newer one, so a stored incident of the
-//     series that starts later is the same episode, whatever its state.
-//   - It moves forward when Alertmanager restarts and hears first from the
-//     sender with the later start. A stored firing incident that starts
-//     earlier is the same episode if a firing delivery for it was received at
-//     or after the new start: the alert was firing then, so it did not start
-//     then. A start after the last delivery is a new episode, as for Grafana.
+//     never an older episode after a newer one, so with startsLater a stored
+//     incident that starts later is the same episode, whatever its state.
 //
 // Of several matches the latest-starting one is returned.
-func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, error) {
+func (r *Receiver) series(ctx context.Context, ep episode, startsLater bool) (*v1alpha1.Incident, error) {
 	var list v1alpha1.IncidentList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace), client.MatchingLabels{
 		v1alpha1.LabelSource:      ep.id.Source,
@@ -362,9 +397,8 @@ func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, e
 		if inc.Spec.Source != ep.id.Source || inc.Spec.Fingerprint != ep.id.Fingerprint {
 			continue
 		}
-		startsLater := inc.Spec.StartsAt.After(ep.id.StartsAt)
 		seenFiringSince := inc.Spec.State == v1alpha1.StateFiring && !ep.id.StartsAt.After(inc.Spec.LastReceivedAt.Time)
-		if !startsLater && !seenFiringSince {
+		if !seenFiringSince && !(startsLater && inc.Spec.StartsAt.After(ep.id.StartsAt)) {
 			continue
 		}
 		if found == nil || inc.Spec.StartsAt.After(found.Spec.StartsAt.Time) {
@@ -372,7 +406,7 @@ func (r *Receiver) adopt(ctx context.Context, ep episode) (*v1alpha1.Incident, e
 		}
 	}
 	if found != nil {
-		log.Info("delivery with another startsAt joins the stored episode", "source", ep.id.Source,
+		log.Info("delivery joins the stored episode of its series", "source", ep.id.Source,
 			"fingerprint", ep.id.Fingerprint, "incident", found.Name,
 			"startsAt", ep.id.StartsAt.UTC().Format(time.RFC3339), "storedStartsAt", found.Spec.StartsAt.UTC().Format(time.RFC3339))
 	}

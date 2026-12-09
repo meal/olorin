@@ -3,6 +3,7 @@ package incident
 import (
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -226,5 +227,19 @@ func TestMergeResolvedZeroEndsAt(t *testing.T) {
 	got, changed := Merge(ex, Observation{State: v1alpha1.StateResolved, ReceivedAt: at(2)})
 	if !changed || got.State != v1alpha1.StateResolved || got.EndsAt != nil {
 		t.Errorf("changed=%v state=%v endsAt=%v", changed, got.State, got.EndsAt)
+	}
+}
+
+func TestSuccessorIsStableAndDistinct(t *testing.T) {
+	first := Name("src", "fp", time.Date(2026, 11, 30, 12, 30, 30, 0, time.UTC))
+	second, third := Successor(first), Successor(Successor(first))
+	if second != Successor(first) {
+		t.Error("Successor is not deterministic")
+	}
+	if second == first || third == second || third == first {
+		t.Errorf("names collide: %s %s %s", first, second, third)
+	}
+	if len(second) != len(first) || !strings.HasPrefix(second, "inc-") {
+		t.Errorf("successor name %q does not look like %q", second, first)
 	}
 }

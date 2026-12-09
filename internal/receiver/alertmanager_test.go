@@ -306,3 +306,71 @@ func TestAlertmanagerStartAfterAResolutionIsANewEpisode(t *testing.T) {
 		t.Fatalf("got %d incidents, want 2", n)
 	}
 }
+
+// Alertmanager reports an alert resolved when it loses its senders, and
+// firing again under the same startsAt when they return. The resolved
+// incident stays resolved; the alert continues in a successor.
+func TestAlertmanagerRefireWithTheSameStartsAtOpensASuccessor(t *testing.T) {
+	h := amHarness(t)
+	first := amName(fpAM, startsAM)
+	second := incident.Successor(first)
+	third := incident.Successor(second)
+
+	h.amPost("firing")
+	h.amPost("resolved")
+	h.amPost("firing-repeat")
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents after the refire, want 2", n)
+	}
+	if s := h.get(first).Spec.State; s != v1alpha1.StateResolved {
+		t.Errorf("first incident state = %s, want resolved", s)
+	}
+	succ, orig := h.get(second), h.get(first)
+	if succ.Spec.State != v1alpha1.StateFiring || !succ.Spec.StartsAt.Equal(&orig.Spec.StartsAt) ||
+		succ.Labels[v1alpha1.LabelFingerprint] != fpAM {
+		t.Errorf("successor: state %s, startsAt %v, labels %v", succ.Spec.State, succ.Spec.StartsAt, succ.Labels)
+	}
+
+	// Its repeats and its resolution reach the successor, not the first one.
+	h.amPost("firing-repeat")
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents after the repeat, want 2", n)
+	}
+	if again := h.get(second); !again.Spec.LastReceivedAt.After(succ.Spec.LastReceivedAt.Time) {
+		t.Errorf("the successor's lastReceivedAt did not advance")
+	}
+	h.amPost("resolved")
+	h.amPost("resolved") // a repeated resolution changes nothing
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents after the second resolution, want 2", n)
+	}
+	if s := h.get(second).Spec.State; s != v1alpha1.StateResolved {
+		t.Errorf("successor state = %s, want resolved", s)
+	}
+
+	// A second refire continues the chain.
+	h.amPost("firing")
+	if n := len(h.incidents()); n != 3 {
+		t.Fatalf("got %d incidents after the second refire, want 3", n)
+	}
+	if s := h.get(third).Spec.State; s != v1alpha1.StateFiring {
+		t.Errorf("third incident state = %s, want firing", s)
+	}
+}
+
+// A refire counts against the open-incident limit like any new incident.
+func TestAlertmanagerRefireRespectsTheLimit(t *testing.T) {
+	h := amHarness(t)
+	h.cfg.MaxOpenIncidents = 1
+	h.amPost("firing")
+	h.amPost("resolved")
+	other := amAlert(t, "firing", "2026-11-30T12:31:00Z", zeroTime)
+	other = []byte(strings.ReplaceAll(string(other), fpAM, "ffff000000000001"))
+	h.amSend(other)
+	if code := h.do(http.MethodPost, amPath, amAuth, amFixture(t, "firing-repeat")); code != http.StatusInternalServerError {
+		t.Fatalf("refire over the limit: status = %d, want 500", code)
+	}
+	if n := len(h.incidents()); n != 2 {
+		t.Fatalf("got %d incidents, want 2", n)
+	}
+}
