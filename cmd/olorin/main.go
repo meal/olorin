@@ -29,12 +29,15 @@ import (
 const usage = `usage: olorin controller --config <file> [flags]
        olorin brief <incident> [flags]
        olorin slack --config <file> --knowledge <dir> [flags]
+       olorin validate --knowledge <dir> [--config <file>]
 
 commands:
   controller   run the webhook receiver and the Incident controller
   brief        print the brief of an investigated Incident
   slack        post one Slack message per investigated incident and keep it
                current
+  validate     check a knowledge directory as the operator does at start-up,
+               without a cluster, and print what it holds
 
 flags of controller:
   --config <file>        operator configuration (required)
@@ -61,6 +64,12 @@ flags of slack:
   --metrics-addr <addr>  metrics listen address, "0" disables (default :8081)
   --health-addr <addr>   health probe listen address, "" disables (default :8082)
   --leader-elect         elect one active process among replicas
+
+flags of validate:
+  --knowledge <dir>      query catalogue and playbooks (default
+                         $OLORIN_KNOWLEDGE; required)
+  --config <file>        operator configuration; also checks that each
+                         playbook's service and action target are configured
 `
 
 func main() {
@@ -69,13 +78,16 @@ func main() {
 
 // run executes one command line and returns the process exit code: 0 on a
 // clean stop or a printed brief, 1 on a runtime or configuration error, 2 on
-// a usage error. Only a brief writes to stdout.
+// a usage error. Only a brief and a validation report are written to stdout.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "brief" {
 		return runBrief(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "slack" {
 		return runSlackCommand(args[1:], stderr)
+	}
+	if len(args) > 0 && args[0] == "validate" {
+		return runValidateCommand(args[1:], stdout, stderr)
 	}
 	if len(args) == 0 || args[0] != "controller" {
 		_, _ = fmt.Fprint(stderr, usage)

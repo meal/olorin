@@ -1,0 +1,56 @@
+# Example catalogue for the olorin-playbook skill: an HTTP service whose
+# latency alert fires. A test loads this directory the way the operator does,
+# so it stays a valid example. The metric names are the ones this imaginary
+# service exports; yours will differ.
+queries:
+  - id: http.latency_p95
+    unit: s
+    aggregate: last
+    description: Request latency p95
+    source: prometheus
+    expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="{{namespace}}",service="{{service}}"}[5m])))
+  # The same expression read at the start of the window: the impact line
+  # compares it with the value above.
+  - id: http.latency_p95_window_start
+    unit: s
+    aggregate: first
+    description: Request latency p95 at the start of the window
+    source: prometheus
+    expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="{{namespace}}",service="{{service}}"}[5m])))
+  - id: http.request_rate
+    unit: req/s
+    aggregate: avg
+    description: Average request rate
+    source: prometheus
+    expr: sum(rate(http_requests_total{namespace="{{namespace}}",service="{{service}}"}[5m]))
+  # Written as the share that succeeded, not the share that failed: with no
+  # failed request there is no 5xx series, a failure share would have no value
+  # and the playbook would propose nothing exactly when the service is healthy.
+  - id: http.success_ratio
+    unit: ratio
+    aggregate: last
+    description: Share of requests answered without a server error
+    source: prometheus
+    expr: sum(rate(http_requests_total{namespace="{{namespace}}",service="{{service}}",code!~"5.."}[5m])) / sum(rate(http_requests_total{namespace="{{namespace}}",service="{{service}}"}[5m]))
+  - id: api.ready_replicas
+    unit: replicas
+    aggregate: last
+    description: Ready replicas
+    source: kubernetes
+    read: deployment.readyReplicas
+  - id: api.cpu_utilisation
+    unit: ratio
+    aggregate: last
+    description: CPU used as a share of CPU requested
+    source: prometheus
+    expr: sum(rate(container_cpu_usage_seconds_total{namespace="{{namespace}}",pod=~"{{deployment}}-.*",container!=""}[5m])) / sum(kube_pod_container_resource_requests{namespace="{{namespace}}",pod=~"{{deployment}}-.*",resource="cpu"})
+  # A table: one row per route. It cannot be listed under a playbook's
+  # evidence; it is what a failed condition asks to be read next.
+  - id: http.latency_p95_by_route
+    unit: s
+    aggregate: last
+    description: Request latency p95 by route
+    source: prometheus
+    expr: histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{namespace="{{namespace}}",service="{{service}}"}[5m])))
+    shape: table
+    by: route

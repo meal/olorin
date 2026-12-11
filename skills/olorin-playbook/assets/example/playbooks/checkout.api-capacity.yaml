@@ -1,0 +1,52 @@
+# Example playbook for the olorin-playbook skill: latency is high because the
+# pods are short of CPU, and nothing else is wrong. One more replica is
+# proposed only when every condition holds on available evidence.
+id: checkout.api-capacity
+version: 1
+match:
+  alert: CheckoutLatencyHigh
+  service: checkout-api
+evidence:
+  - http.latency_p95
+  - http.latency_p95_window_start
+  - http.request_rate
+  - http.success_ratio
+  - api.ready_replicas
+  - api.cpu_utilisation
+impact:
+  statement: Checkout requests are slow.
+  symptom: http.latency_p95
+  baseline: http.latency_p95_window_start
+hypothesis: The pods are short of CPU for the current request rate and the service answers without errors.
+# Checked in order; the first one that fails decides the next step.
+conditions:
+  # The state the action starts from. Without an otherwise, a failure reads
+  # this query again and says the state is not the one the procedure expects.
+  - evidence: api.ready_replicas
+    op: "=="
+    threshold: 3
+  - evidence: http.success_ratio
+    op: ">="
+    threshold: 0.99
+    otherwise:
+      query: http.latency_p95_by_route
+      hypothesis: Requests are failing, not only slow; another replica would not fix an error.
+  - evidence: api.cpu_utilisation
+    op: ">="
+    threshold: 0.8
+    otherwise:
+      query: http.latency_p95_by_route
+      hypothesis: The pods are not short of CPU; the latency likely comes from one route or a dependency.
+action:
+  id: checkout.scale-api
+  type: SetDeploymentReplicas
+  target: shop/checkout-api
+  from: 3
+  to: 4
+  requiresApproval: true
+verify:
+  within: 10m
+  checks:
+    - api.four_replicas_ready
+    - http.latency_p95_falling
+    - http.success_ratio_unchanged
