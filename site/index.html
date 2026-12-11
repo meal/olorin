@@ -485,10 +485,10 @@ make replay   <span class="c"># print the briefs for both scenarios</span></code
 <section class="sec" aria-labelledby="status">
   <h2 id="status">What is missing</h2>
   <div class="body">
-    <p>The current release is 0.2.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
+    <p>The current release is 0.3.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
     <ul class="rules">
       <li><b>It never acts.</b> If you want an agent that fixes things on its own, this is not it. A supervised action with approvals is planned, in staging first.</li>
-      <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned or generated for you.</li>
+      <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned at run time. Since 0.3.0 a skill for Claude Code and Codex drafts them from your alert rules and runbooks, and <code>olorin validate</code> checks them against your Prometheus; every number in them is still yours to review.</li>
       <li><b>One investigation per episode.</b> If a source is down when the alert fires, that brief stays partial.</li>
     </ul>
     <p>The README lists the rest of the <a href="https://github.com/meal/olorin#known-limits">known limits</a>.</p>

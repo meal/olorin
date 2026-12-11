@@ -86,14 +86,14 @@ chart:
 kubectl create namespace olorin-system
 kubectl -n olorin-system create secret generic olorin-tokens \
   --from-literal=grafana-example="$(openssl rand -hex 24)"
-helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.2.0 \
+helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.3.0 \
   --namespace olorin-system \
   --set tokens.existingSecret=olorin-tokens
 ```
 
 The other commands in this README name the chart as `charts/olorin`, its path
 in a checkout. With the published chart, write
-`oci://ghcr.io/meal/charts/olorin --version 0.2.0` in its place.
+`oci://ghcr.io/meal/charts/olorin --version 0.3.0` in its place.
 
 To run a build of your own, build the image, load it into the cluster and
 install the chart from the checkout with that image:
@@ -184,7 +184,7 @@ the CRD, apply it yourself, from a checkout with
 chart:
 
 ```sh
-helm show crds oci://ghcr.io/meal/charts/olorin --version 0.2.0 |
+helm show crds oci://ghcr.io/meal/charts/olorin --version 0.3.0 |
   kubectl apply --server-side -f -
 ```
 
@@ -392,14 +392,13 @@ playbook whose service no source configures has no namespace to ask about.
 The error text of a failed query is printed here, on your terminal; the
 operator keeps only its class.
 
-Release 0.2.0 does not have the command; it is in the releases after it and
-on `main`. Without an installed binary:
+The command is in the binary since 0.3.0. Without an installed binary:
 
 ```sh
 go run ./cmd/olorin validate --knowledge examples/demo/knowledge        # in a checkout
-go run github.com/meal/olorin/cmd/olorin@main validate --knowledge my-knowledge
+go run github.com/meal/olorin/cmd/olorin@v0.3.0 validate --knowledge my-knowledge
 docker run --rm -v "$PWD/my-knowledge:/knowledge:ro" -v "$PWD/my-config.yaml:/config.yaml:ro" \
-  ghcr.io/meal/olorin:<version> validate --knowledge /knowledge --config /config.yaml
+  ghcr.io/meal/olorin:0.3.0 validate --knowledge /knowledge --config /config.yaml
 ```
 
 With Docker the files must be readable by other users: the image does not run
@@ -414,8 +413,8 @@ The model works when the playbook is written; the operator's decision stays
 the playbook's. The skill tells the agent to take every metric, threshold,
 target and replica count from your files or from you and to report where each
 came from. Review that list: a playbook that loads can still be wrong. The
-agent needs `olorin validate`, so until the next release it runs it from
-`main` (the skill says how).
+agent needs `olorin validate`, so a binary or image of 0.3.0 or later (the
+skill says how to run one).
 
 Copy the directory to where your agent looks for skills, for yourself or
 inside the repository that holds your knowledge:

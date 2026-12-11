@@ -2,7 +2,7 @@
 name: olorin-playbook
 description: Write or change an Olorin playbook and its query catalogue (queries.yaml and playbooks/*.yaml, the operator's "knowledge") from a team's own alert rules, dashboards and runbooks, then check it with `olorin validate`. Use when someone asks for a new Olorin playbook, wants an alert covered by Olorin, wants a runbook turned into a playbook, or needs a knowledge directory that the operator refuses fixed.
 license: Apache-2.0
-compatibility: Needs the olorin binary of a release after 0.2.0 (the first with `olorin validate`), run from PATH, with Go, or with Docker.
+compatibility: Needs the olorin binary of release 0.3.0 or later (the first with `olorin validate`), run from PATH, with Go, or with Docker.
 ---
 
 # Writing an Olorin playbook
@@ -155,13 +155,12 @@ If `olorin` is not on PATH, use the first of these that works:
 
 ```sh
 go run github.com/meal/olorin/cmd/olorin@latest validate --knowledge <dir>
-go run github.com/meal/olorin/cmd/olorin@main validate --knowledge <dir>
 docker run --rm -v "$PWD/<dir>:/knowledge:ro" -v "$PWD/<operator-config.yaml>:/config.yaml:ro" \
   ghcr.io/meal/olorin:<version> validate --knowledge /knowledge --config /config.yaml
 ```
 
-Release 0.2.0 and older have no `validate`: they answer with a usage message
-that does not list it. Then use `@main` or a newer image. With Docker the
+`<version>` is 0.3.0 or later. Release 0.2.0 and older have no `validate`:
+they answer with a usage message that does not list it. With Docker the
 files must be readable by other users, as the image does not run as root.
 
 Exit code 0 prints what was loaded; 1 prints one error naming the file and
