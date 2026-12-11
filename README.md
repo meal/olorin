@@ -352,8 +352,42 @@ It is stricter than the operator in two places, where the operator starts and
 investigates nothing: a directory without playbooks, and a file in `playbooks/`
 whose name ends in `.yml` (only `*.yaml` is loaded).
 
-It cannot tell whether a metric exists, whether an `expr` returns exactly one
-series, or whether a threshold or a replica count is right.
+Without `--prometheus` it cannot tell whether a metric exists or whether an
+`expr` returns exactly one series. It can never tell whether a threshold or a
+replica count is right.
+
+```sh
+kubectl -n monitoring port-forward svc/prometheus 9090 &
+olorin validate --knowledge my-knowledge --config my-config.yaml --prometheus http://127.0.0.1:9090
+```
+
+With `--prometheus <url>` (and `--config`, which names the services) it also
+reads the Prometheus queries of every playbook that applies to a configured
+service: the queries under `evidence` and each `otherwise.query`, with the
+placeholders filled in from that service. It reads them with the operator's
+own reader, over the window of an investigation that starts now, so a result
+is what the operator would record. The address is the one you pass, not
+`evidence.prometheus.url`, which is usually reachable only inside the cluster;
+`--prometheus-token-file` names a bearer token for it. Each query gets one
+line:
+
+```
+playbook checkout.api-capacity, as namespace shop, service checkout-api, deployment checkout-api:
+  http.latency_p95: available, 0.412 s
+  http.success_ratio: missing: no sample in the window, or the newest is older than maxAge 2m0s; the playbook would propose nothing
+  api.cpu_utilisation: error multiple_series: the query returned 4 series, want one; aggregate the expression to one series
+  api.ready_replicas: not read, answered by Kubernetes
+  http.latency_p95_by_route: available, 2 rows by route (/pay 0.9, /cart 0.2)
+```
+
+The run exits 1, after printing the report, when a query listed under
+`evidence` is missing or any query fails: with such a query the playbook would
+propose nothing. An `otherwise.query` that is empty now is reported and
+accepted. When Prometheus does not answer at all, the run stops at the first
+query with one line and no report. Kubernetes queries are not read, and a
+playbook whose service no source configures has no namespace to ask about.
+The error text of a failed query is printed here, on your terminal; the
+operator keeps only its class.
 
 Release 0.2.0 does not have the command; it is in the releases after it and
 on `main`. Without an installed binary:

@@ -146,6 +146,10 @@ sources:
 - A Prometheus query is answered only when the configuration has an
   `evidence.prometheus.url`.
 
+With `--prometheus <url>` as well, it reads each playbook's Prometheus
+queries from that address, filled in for the configured service, and reports
+each as `available` with its value, `missing`, or `error` with a class.
+
 `olorin validate --knowledge <dir> --config <file>` refuses a target that
 can never apply, prints per playbook the sources whose incidents it applies
 to (or that no source configures its service), and says when the
@@ -153,8 +157,8 @@ configuration has no Prometheus address.
 
 ## What the validator cannot see
 
-- whether a metric or label in an `expr` exists
-- whether an `expr` returns exactly one series
+- whether a metric or label in an `expr` exists (only with `--prometheus`)
+- whether an `expr` returns exactly one series (only with `--prometheus`)
 - whether a threshold is the right one
 - whether `action.from` is the replica count the Deployment really runs
 - whether the alert carries the service label

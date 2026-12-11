@@ -29,7 +29,7 @@ import (
 const usage = `usage: olorin controller --config <file> [flags]
        olorin brief <incident> [flags]
        olorin slack --config <file> --knowledge <dir> [flags]
-       olorin validate --knowledge <dir> [--config <file>]
+       olorin validate --knowledge <dir> [--config <file> [--prometheus <url>]]
 
 commands:
   controller   run the webhook receiver and the Incident controller
@@ -70,6 +70,11 @@ flags of validate:
                          $OLORIN_KNOWLEDGE; required)
   --config <file>        operator configuration; also checks that each
                          playbook's service and action target are configured
+  --prometheus <url>     also read each playbook's Prometheus queries from
+                         this address, as an investigation starting now
+                         would (needs --config)
+  --prometheus-token-file <file>
+                         bearer token for --prometheus
 `
 
 func main() {
