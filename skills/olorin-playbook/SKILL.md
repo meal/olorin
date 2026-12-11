@@ -178,9 +178,23 @@ the service is missing from the configuration.
 
 ### 5. Check what the validator cannot
 
-Where you were given access to Prometheus, run each new `expr` (placeholders
-filled in) and confirm it returns one series with a sensible value. Where you
-were not, list the expressions for the person to run.
+Where you were given a Prometheus address you may query, add it to the
+validation run:
+
+```sh
+olorin validate --knowledge <dir> --config <operator-config.yaml> --prometheus <url>
+```
+
+It reads each of the playbook's Prometheus queries as the operator would and
+prints one line per query: `available` with the value, `missing`, or `error`
+with its class (`multiple_series`: aggregate the expression; `bad_query`: the
+PromQL is wrong). Fix the catalogue until every query under `evidence` is
+`available`, and check that each value is a sensible one for its unit. A
+`missing` query is either a wrong metric name or an expression that has no
+value when things are fine; do not hand it over as it is. Use only an address
+the person gave you for this; do not go looking for one.
+
+Where you were given none, list the expressions for the person to run.
 
 ### 6. Hand over
 
