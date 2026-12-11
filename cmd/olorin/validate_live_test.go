@@ -16,6 +16,7 @@ import (
 // headers it was sent.
 type prometheus struct {
 	*httptest.Server
+	release chan struct{} // closed at cleanup: lets a hanging query go
 	mu      sync.Mutex
 	queries []string
 	auth    []string
@@ -23,11 +24,12 @@ type prometheus struct {
 
 // fakePrometheus answers every query with one series holding one point at the
 // requested end, except a query containing a key of odd: "many" gives two
-// unlabelled series, "none" an empty result, "bad" HTTP 400. A query grouped
+// unlabelled series, "none" an empty result, "bad" HTTP 400, "big" and
+// "small" a large and a fractional value, "hang" no answer. A query grouped
 // by client gives one series per client.
 func fakePrometheus(t *testing.T, odd map[string]string) *prometheus {
 	t.Helper()
-	p := &prometheus{}
+	p := &prometheus{release: make(chan struct{})}
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/query_range" {
 			http.NotFound(w, r)
@@ -54,6 +56,16 @@ func fakePrometheus(t *testing.T, odd map[string]string) *prometheus {
 				result = series(`{"pod":"a"}`, 1) + "," + series(`{"pod":"b"}`, 2)
 			case "none":
 				result = ""
+			case "big":
+				result = series(`{}`, 2147483648)
+			case "small":
+				result = fmt.Sprintf(`{"metric":{},"values":[[%s,"0.012345678"]]}`, end)
+			case "hang":
+				select {
+				case <-r.Context().Done():
+				case <-p.release:
+				}
+				return
 			case "bad":
 				http.Error(w, `{"status":"error","errorType":"bad_data","error":"parse error"}`, http.StatusBadRequest)
 				return
@@ -61,7 +73,10 @@ func fakePrometheus(t *testing.T, odd map[string]string) *prometheus {
 		}
 		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[%s]}}`, result)
 	}))
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		close(p.release)
+		p.Close()
+	})
 	return p
 }
 
@@ -120,7 +135,7 @@ func TestValidateFailsOnAQueryThatCannotBeEvidence(t *testing.T) {
 			t.Errorf("stdout does not contain %q:\n%s", want, stdout)
 		}
 	}
-	if want := "3 queries"; !strings.Contains(stderr, want) {
+	if want := "3 queries cannot"; !strings.Contains(stderr, want) {
 		t.Errorf("stderr does not contain %q:\n%s", want, stderr)
 	}
 }
@@ -216,5 +231,71 @@ func TestValidateLiveUsage(t *testing.T) {
 				t.Errorf("printed a report:\n%s", stdout)
 			}
 		})
+	}
+}
+
+// A report prints plain decimals, as a brief does: no exponent for a large
+// value, and a long fraction cut to six significant digits.
+func TestValidatePrintsValuesAsPlainDecimals(t *testing.T) {
+	p := fakePrometheus(t, map[string]string{
+		"demo_queue_dequeued_total": "big",
+		"avg(demo_worker_busy":      "small",
+	})
+	_, stdout, _ := runValidate(t, "--knowledge", knowledgeDir, "--config", validConfig, "--prometheus", p.URL)
+	for _, want := range []string{
+		"queue.dequeue_rate: available, 2147480000 msg/s",
+		"worker.busy_ratio: available, 0.0123457 ratio",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q:\n%s", want, stdout)
+		}
+	}
+}
+
+// One query that gets no answer must not cost the results already read: the
+// report keeps them, names the query and sends no further one.
+func TestValidateKeepsWhatWasReadWhenAQueryTimesOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the reader's 5 s query timeout")
+	}
+	p := fakePrometheus(t, map[string]string{"demo_queue_dequeued_total": "hang"})
+	code, stdout, stderr := runValidate(t, "--knowledge", knowledgeDir, "--config", validConfig, "--prometheus", p.URL)
+	if code != 1 {
+		t.Errorf("exit code %d, want 1", code)
+	}
+	for _, want := range []string{
+		"queue.oldest_message_age: available, 7 s",
+		"queue.enqueue_rate: available, 7 msg/s",
+		"queue.dequeue_rate: error timeout",
+		"worker.busy_ratio: not attempted, Prometheus did not answer query queue.dequeue_rate",
+		"worker.ready_replicas: not read, answered by Kubernetes",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not contain %q:\n%s", want, stdout)
+		}
+	}
+	// Three reads before the one that hung, and that one.
+	if len(p.queries) != 4 {
+		t.Errorf("Prometheus was sent %d queries, want 4: %q", len(p.queries), p.queries)
+	}
+	if !strings.Contains(stderr, "cannot be read as evidence") {
+		t.Errorf("stderr:\n%s", stderr)
+	}
+}
+
+// The reader classes an unusable token file as an unreachable Prometheus;
+// the command must name the file instead, and send nothing.
+func TestValidateNamesAnUnusableTokenFile(t *testing.T) {
+	p := fakePrometheus(t, nil)
+	empty := filepath.Join(t.TempDir(), "token")
+	write(t, empty, "\n")
+	for _, file := range []string{empty, filepath.Join(t.TempDir(), "absent")} {
+		code, stdout, stderr := runValidate(t, "--knowledge", knowledgeDir, "--config", validConfig, "--prometheus", p.URL, "--prometheus-token-file", file)
+		if code != 1 || !strings.Contains(stderr, "--prometheus-token-file") || !strings.Contains(stderr, file) || stdout != "" {
+			t.Errorf("token file %s: exit code %d, stdout %q, stderr:\n%s", file, code, stdout, stderr)
+		}
+	}
+	if len(p.queries) != 0 {
+		t.Errorf("Prometheus was sent %q", p.queries)
 	}
 }

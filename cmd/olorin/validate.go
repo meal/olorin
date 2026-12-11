@@ -54,6 +54,17 @@ func runValidateCommand(args []string, stdout, stderr io.Writer) int {
 		if err := config.CheckURL("--prometheus", *promURL); err != nil {
 			return fail(err)
 		}
+		// The reader would report an unusable token file as an unreachable
+		// Prometheus; say what is wrong before anything is sent.
+		if *promToken != "" {
+			b, err := os.ReadFile(*promToken)
+			if err != nil {
+				return fail(fmt.Errorf("--prometheus-token-file: %w", err))
+			}
+			if strings.TrimSpace(string(b)) == "" {
+				return fail(fmt.Errorf("--prometheus-token-file: %s is empty", *promToken))
+			}
+		}
 	}
 	report, k, cfg, err := validate(*knowledge, *configPath)
 	if err != nil {
@@ -116,12 +127,12 @@ func validate(dir, configPath string) (report string, k *investigate.Knowledge, 
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "knowledge %s is valid\n", dir)
-	fmt.Fprintf(&b, "catalogue %s: %d queries\n", k.Catalog.Revision(), len(k.Catalog.Queries()))
+	fmt.Fprintf(&b, "catalogue %s: %s\n", k.Catalog.Revision(), count(len(k.Catalog.Queries()), "query", "queries"))
 	for _, pb := range k.Playbooks {
 		act := pb.Action
 		fmt.Fprintf(&b, "playbook %s version %d %s (%s)\n", pb.ID, pb.Version, pb.Revision, pb.Path)
 		fmt.Fprintf(&b, "  match: alert %s, service %s\n", pb.Match.Alert, pb.Match.Service)
-		fmt.Fprintf(&b, "  evidence: %d queries, %d conditions\n", len(pb.Evidence), len(pb.Conditions))
+		fmt.Fprintf(&b, "  evidence: %s, %s\n", count(len(pb.Evidence), "query", "queries"), count(len(pb.Conditions), "condition", "conditions"))
 		fmt.Fprintf(&b, "  action: %s, %s %s from %d to %d\n", act.ID, act.Type, act.Target, act.From, act.To)
 		if cfg != nil {
 			fmt.Fprintf(&b, "  %s\n", applicability(pb, cfg))

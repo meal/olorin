@@ -25,12 +25,15 @@ const liveDeadline = 2 * time.Minute
 // The error is non-nil when a query a playbook lists as evidence did not give
 // one fresh value (the playbook would then propose nothing), when any query
 // failed, or when nothing could be read at all. The report is empty when
-// Prometheus did not answer: there is then nothing to show.
+// Prometheus did not answer the first query: there is then nothing to show.
+// Once it stops answering later (or one query times out), what was read is
+// kept and the remaining queries are not sent, as in an investigation.
 func readLive(ctx context.Context, k *investigate.Knowledge, cfg *config.Config, src evidence.LiveSource, now time.Time) (string, error) {
 	w := investigate.Window(now, now)
 	var b strings.Builder
 	fmt.Fprintf(&b, "read from Prometheus over %s to %s:\n", w.Start.UTC().Format(time.RFC3339), w.End.UTC().Format(time.RFC3339))
 	read, unusable := 0, 0
+	down := "" // set once Prometheus stopped answering: the query that found out
 	for _, pb := range k.Playbooks {
 		target, ok := liveTarget(pb, cfg)
 		if !ok {
@@ -56,10 +59,17 @@ func readLive(ctx context.Context, k *investigate.Knowledge, cfg *config.Config,
 				fmt.Fprintf(&b, "  %s: not read, answered by Kubernetes\n", id)
 				continue
 			}
+			if down != "" {
+				unusable++
+				fmt.Fprintf(&b, "  %s: not attempted, Prometheus did not answer query %s\n", id, down)
+				continue
+			}
 			ev := src.Collect(ctx, q, target, w)
 			if ev.State == evidence.StateError && (ev.ErrorClass == evidence.ClassUnreachable || ev.ErrorClass == evidence.ClassTimeout) {
-				// Every later query would fail the same way.
-				return "", fmt.Errorf("no answer from Prometheus to query %q (%s): %s", id, ev.ErrorClass, kube.Printable(ev.Detail))
+				if read == 0 {
+					return "", fmt.Errorf("no answer from Prometheus to the first query, %q (%s): %s", id, ev.ErrorClass, kube.Printable(ev.Detail))
+				}
+				down = id
 			}
 			read++
 			line, usable := liveLine(q, ev, listed[id])
@@ -71,7 +81,7 @@ func readLive(ctx context.Context, k *investigate.Knowledge, cfg *config.Config,
 	}
 	switch {
 	case unusable > 0:
-		return b.String(), fmt.Errorf("%d queries cannot be read as evidence; the report above names them", unusable)
+		return b.String(), fmt.Errorf("%s cannot be read as evidence; the report above names them", count(unusable, "query", "queries"))
 	case read == 0:
 		return b.String(), fmt.Errorf("no query read: no playbook has a Prometheus query for a configured service")
 	}
@@ -108,7 +118,7 @@ func liveLine(q evidence.Query, ev evidence.Evidence, listed bool) (line string,
 		if ev.Truncated {
 			more = ", more not shown"
 		}
-		return fmt.Sprintf("available, %d rows by %s (%s%s)", len(ev.Rows), q.By, strings.Join(rows, ", "), more), true
+		return fmt.Sprintf("available, %s by %s (%s%s)", count(len(ev.Rows), "row", "rows"), q.By, strings.Join(rows, ", "), more), true
 	case evidence.StateMissing:
 		if !listed {
 			return "missing now; read only when a condition fails", true
@@ -122,4 +132,20 @@ func liveLine(q evidence.Query, ev evidence.Evidence, listed bool) (line string,
 	return fmt.Sprintf("error %s: %s%s", ev.ErrorClass, kube.Printable(ev.Detail), hint), false
 }
 
-func number(v float64) string { return strconv.FormatFloat(v, 'g', 6, 64) }
+// number prints v with at most six significant digits and never as an
+// exponent: a brief prints plain decimals, and so does this report.
+func number(v float64) string {
+	rounded, err := strconv.ParseFloat(strconv.FormatFloat(v, 'g', 6, 64), 64)
+	if err != nil {
+		rounded = v
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
+}
+
+// count is "1 query" or "3 queries".
+func count(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.Itoa(n) + " " + many
+}

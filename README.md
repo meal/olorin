@@ -383,8 +383,11 @@ playbook checkout.api-capacity, as namespace shop, service checkout-api, deploym
 The run exits 1, after printing the report, when a query listed under
 `evidence` is missing or any query fails: with such a query the playbook would
 propose nothing. An `otherwise.query` that is empty now is reported and
-accepted. When Prometheus does not answer at all, the run stops at the first
-query with one line and no report. Kubernetes queries are not read, and a
+accepted. When Prometheus does not answer the first query, the run stops with
+one line and no report; when it stops answering later, or one query takes
+longer than 5 s, the lines already read are kept and the remaining queries are
+marked `not attempted`. The window ends at your machine's clock: if it differs
+from Prometheus's by more than a query's `maxAge`, every query reads `missing`. Kubernetes queries are not read, and a
 playbook whose service no source configures has no namespace to ask about.
 The error text of a failed query is printed here, on your terminal; the
 operator keeps only its class.
