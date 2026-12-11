@@ -333,6 +333,75 @@ source, and those incidents get `NoProcedure` at run time. A playbook whose
 service no source configures is allowed. Start-up logs how many playbooks were
 loaded.
 
+### `olorin validate`
+
+```sh
+olorin validate --knowledge my-knowledge --config my-config.yaml
+```
+
+Checks a knowledge directory the way the operator does at start-up, without a
+cluster, and prints what it loaded: the catalogue's revision and size, and for
+each playbook its version, revision, file, match and action. With `--config`
+it also applies the start-up checks above and names, per playbook, the sources
+whose incidents it applies to, or says that no source configures its service,
+and says when the configuration has no Prometheus address.
+It exits 0 with the report on stdout, or 1 with one line on stderr naming the
+file and the field; a refused directory prints no report.
+
+It is stricter than the operator in two places, where the operator starts and
+investigates nothing: a directory without playbooks, and a file in `playbooks/`
+whose name ends in `.yml` (only `*.yaml` is loaded).
+
+It cannot tell whether a metric exists, whether an `expr` returns exactly one
+series, or whether a threshold or a replica count is right.
+
+Release 0.2.0 does not have the command; it is in the releases after it and
+on `main`. Without an installed binary:
+
+```sh
+go run ./cmd/olorin validate --knowledge examples/demo/knowledge        # in a checkout
+go run github.com/meal/olorin/cmd/olorin@main validate --knowledge my-knowledge
+docker run --rm -v "$PWD/my-knowledge:/knowledge:ro" -v "$PWD/my-config.yaml:/config.yaml:ro" \
+  ghcr.io/meal/olorin:<version> validate --knowledge /knowledge --config /config.yaml
+```
+
+With Docker the files must be readable by other users: the image does not run
+as root.
+
+### Writing playbooks with Claude Code or Codex
+
+`skills/olorin-playbook/` is an agent skill ([Agent Skills](https://agentskills.io)
+format) that has a coding agent write a catalogue and a playbook from your
+alert rules, dashboards and runbooks, and check them with `olorin validate`.
+The model works when the playbook is written; the operator's decision stays
+the playbook's. The skill tells the agent to take every metric, threshold,
+target and replica count from your files or from you and to report where each
+came from. Review that list: a playbook that loads can still be wrong. The
+agent needs `olorin validate`, so until the next release it runs it from
+`main` (the skill says how).
+
+Copy the directory to where your agent looks for skills, for yourself or
+inside the repository that holds your knowledge:
+
+| Agent | For you | For one repository | Invoke by name |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/skills/olorin-playbook/` | `.claude/skills/olorin-playbook/` | `/olorin-playbook` |
+| Codex | `~/.agents/skills/olorin-playbook/` | `.agents/skills/olorin-playbook/` | type `$` and pick it, or `/skills` |
+
+```sh
+git clone https://github.com/meal/olorin
+mkdir -p ~/.claude/skills ~/.agents/skills
+cp -r olorin/skills/olorin-playbook ~/.claude/skills/
+cp -r olorin/skills/olorin-playbook ~/.agents/skills/
+```
+
+Then ask for a playbook in your own words ("write an Olorin playbook for the
+CheckoutLatencyHigh alert"); both agents also pick the skill up from its
+description. The skill holds a field reference
+(`references/format.md`) and a complete example (`assets/example/`); tests
+load the example as the operator would and compare the reference with the
+loader, so they stay true to this version of the code.
+
 ### What the operator reads, and where
 
 - **Prometheus**: `query_range` at the configured address, one query at a time.
@@ -1038,7 +1107,7 @@ channel, each closed by a reply except the last.
 ```
 api/v1alpha1/                 Incident resource types
 charts/olorin/                Helm chart (CRD, Deployment, Roles, knowledge ConfigMap, Service)
-cmd/olorin/                   operator binary (receiver, controller, brief, slack)
+cmd/olorin/                   operator binary (receiver, controller, brief, slack, validate)
 cmd/replay/                   command-line entry point
 cmd/demo/                     demo workload binary (backend, worker, producer, reporting)
 Dockerfile                    operator image
@@ -1071,6 +1140,7 @@ testdata/grafana/             captured Grafana webhook payloads
 testdata/alertmanager/        captured Alertmanager webhook payloads
 testdata/advisor/             advisor scenarios and recorded model answers
 testdata/golden/              expected brief text per scenario
+skills/olorin-playbook/       agent skill for writing playbooks with Claude Code or Codex
 site/                         landing page for olorin.io; `make site` assembles it in `_site/`
 ```
 

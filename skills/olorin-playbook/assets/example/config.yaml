@@ -1,0 +1,19 @@
+# The part of the operator configuration the example playbook must agree
+# with: the service name its match uses and the namespace/deployment its
+# action targets.
+retention: 168h
+maxOpenIncidents: 500
+sources:
+  - name: alertmanager-production
+    type: alertmanager
+    tokenFile: /etc/olorin/tokens/alertmanager-production
+    cluster: example
+    environment: production
+    serviceLabel: service
+    services:
+      - name: checkout-api
+        namespace: shop
+    storedLabels: [alertname, service, severity]
+evidence:
+  prometheus:
+    url: http://prometheus.monitoring:9090
