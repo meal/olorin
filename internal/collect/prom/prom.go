@@ -46,7 +46,8 @@ type Source struct {
 	// used only when Client is nil. A bundle that cannot be read, or holds
 	// no certificate, fails every query as unreachable. The first query
 	// that can read it builds the client, which is then kept: a bundle that
-	// changes later is not read again.
+	// changes later is not read again, so a rotated bundle takes effect
+	// only when the process is restarted.
 	CAFile       string
 	Client       *http.Client  // nil: a client with sane dial/TLS timeouts
 	QueryTimeout time.Duration // 0: 5s

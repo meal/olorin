@@ -135,7 +135,9 @@ var reasoningLevel = regexp.MustCompile(`^[a-z]+$`)
 
 // Prometheus is where the operator queries metrics. TokenFile is optional.
 // CAFile is an optional PEM bundle of certificate authorities the server's
-// certificate may be signed by, in addition to the system's.
+// certificate may be signed by, in addition to the system's. prom.Source,
+// which it is meant for, keeps the client it builds from the bundle: a
+// bundle replaced later takes effect only when the operator is restarted.
 type Prometheus struct {
 	URL       string `yaml:"url"`
 	TokenFile string `yaml:"tokenFile"`
