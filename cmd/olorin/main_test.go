@@ -108,6 +108,13 @@ func TestRun(t *testing.T) {
 		{"usage lists the knowledge flag", nil, 2, "--knowledge <dir>"},
 		{"usage lists the brief command", nil, 2, "olorin brief <incident>"},
 		{"usage lists the slack command", nil, 2, "olorin slack --config <file>"},
+		{"usage lists the report command", nil, 2, "olorin report <incident> [flags]"},
+		{"usage lists the ask command", nil, 2, "olorin ask <incident> <question…> --config <file> [flags]"},
+		{"usage lists the reinvestigate command", nil, 2, "olorin reinvestigate <incident> [flags]"},
+		{"usage lists the mcp command", nil, 2, "olorin mcp [flags]"},
+		{"usage explains the flags of ask", nil, 2, "flags of ask:"},
+		{"usage explains the flags of mcp", nil, 2, "flags of mcp:"},
+		{"usage explains the flags of reinvestigate", nil, 2, "flags of reinvestigate:"},
 		// The controller loads the slack block and goes on to contact the
 		// cluster: the token file it names was never opened.
 		{"controller with a slack block", []string{"controller", "--config", slackCfg, "--namespace", "olorin", "--knowledge", knowledgeDir}, 1, "load Kubernetes client configuration"},
@@ -196,6 +203,13 @@ func kubeconfig(t *testing.T, cfg *rest.Config) string {
 // controller would have written for the test knowledge.
 func storedIncident(t *testing.T, c client.Client, ns, name string, withInvestigation bool) {
 	t.Helper()
+	storedIncidentWith(t, c, ns, name, withInvestigation, func(*v1alpha1.IncidentSpec) {})
+}
+
+// storedIncidentWith is storedIncident with a spec that change has altered
+// before the Incident is created: its identity cannot be changed later.
+func storedIncidentWith(t *testing.T, c client.Client, ns, name string, withInvestigation bool, change func(*v1alpha1.IncidentSpec)) {
+	t.Helper()
 	at := func(h, m, s int) metav1.Time { return metav1.NewTime(time.Date(2026, 1, 15, h, m, s, 0, time.UTC)) }
 	inc := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
@@ -206,6 +220,7 @@ func storedIncident(t *testing.T, c client.Client, ns, name string, withInvestig
 			FirstReceivedAt: at(10, 5, 1), LastReceivedAt: at(10, 5, 1),
 		},
 	}
+	change(&inc.Spec)
 	if err := c.Create(context.Background(), inc); err != nil {
 		t.Fatal(err)
 	}

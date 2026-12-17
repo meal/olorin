@@ -11,15 +11,10 @@ import (
 	"os"
 
 	"github.com/go-logr/logr"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/meal/olorin/api/v1alpha1"
-	"github.com/meal/olorin/internal/brief"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/operator"
@@ -28,16 +23,27 @@ import (
 
 const usage = `usage: olorin controller --config <file> [flags]
        olorin brief <incident> [flags]
+       olorin report <incident> [flags]
+       olorin ask <incident> <question…> --config <file> [flags]
+       olorin reinvestigate <incident> [flags]
+       olorin mcp [flags]
        olorin slack --config <file> --knowledge <dir> [flags]
        olorin validate --knowledge <dir> [--config <file> [--prometheus <url>]]
 
 commands:
-  controller   run the webhook receiver and the Incident controller
-  brief        print the brief of an investigated Incident
-  slack        post one Slack message per investigated incident and keep it
-               current
-  validate     check a knowledge directory as the operator does at start-up,
-               without a cluster, and print what it holds
+  controller     run the webhook receiver and the Incident controller
+  brief          print the brief of an investigated Incident
+  report         print a Markdown report of an Incident, as a starting point
+                 for a review
+  ask            put one question about an investigated Incident to the
+                 configured model; the answer is not verified
+  reinvestigate  ask the operator to investigate a firing Incident again
+  mcp            serve the Incidents of a namespace to an MCP client over
+                 stdin and stdout, read-only
+  slack          post one Slack message per investigated incident and keep it
+                 current
+  validate       check a knowledge directory as the operator does at start-up,
+                 without a cluster, and print what it holds
 
 flags of controller:
   --config <file>        operator configuration (required)
@@ -50,11 +56,28 @@ flags of controller:
                          (default $OLORIN_KNOWLEDGE; empty: no investigations;
                          required when the configuration has an advisor)
 
-flags of brief:
+flags of brief and report:
   --namespace <name>     namespace of the Incident (default $POD_NAMESPACE)
   --knowledge <dir>      query catalogue and playbooks (default $OLORIN_KNOWLEDGE)
   --kubeconfig <file>    client configuration (default: in-cluster, else the
                          default kubeconfig)
+
+flags of ask:
+  --config <file>        operator configuration with an advisor block
+                         (required): the model that is asked
+  --namespace, --knowledge, --kubeconfig
+                         as for brief
+
+flags of reinvestigate:
+  --namespace <name>     namespace of the Incident (default $POD_NAMESPACE)
+  --kubeconfig <file>    client configuration, as for brief
+
+flags of mcp:
+  --namespace <name>     namespace whose Incidents are served (default
+                         $POD_NAMESPACE)
+  --knowledge, --kubeconfig
+                         as for brief; the caller needs get and list on
+                         Incidents only
 
 flags of slack:
   --config <file>        operator configuration with a slack block (required)
@@ -69,7 +92,9 @@ flags of validate:
   --knowledge <dir>      query catalogue and playbooks (default
                          $OLORIN_KNOWLEDGE; required)
   --config <file>        operator configuration; also checks that each
-                         playbook's service and action target are configured
+                         playbook's service and action target are configured,
+                         that a catalogue with workload reads has triage
+                         enabled, and lists the triage reads when it is
   --prometheus <url>     also read each playbook's Prometheus queries from
                          this address, as an investigation starting now
                          would (needs --config)
@@ -81,20 +106,39 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run executes one command line and returns the process exit code: 0 on a
-// clean stop or a printed brief, 1 on a runtime or configuration error, 2 on
-// a usage error. Only a brief and a validation report are written to stdout.
+// run executes one command line, reading the process's standard input where
+// a command reads one (only mcp does).
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "brief" {
+	return runWith(args, os.Stdin, stdout, stderr)
+}
+
+// runWith executes one command line and returns the process exit code: 0 on
+// a clean stop or printed output, 1 on a runtime or configuration error, 2
+// on a usage error. Only what a command is asked for is written to stdout: a
+// brief, a report, an answer, what a re-investigation request will do, a
+// validation report, or the protocol messages of mcp.
+func runWith(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		_, _ = fmt.Fprint(stderr, usage)
+		return 2
+	}
+	switch args[0] {
+	case "brief":
 		return runBrief(args[1:], stdout, stderr)
-	}
-	if len(args) > 0 && args[0] == "slack" {
+	case "report":
+		return runReport(args[1:], stdout, stderr)
+	case "ask":
+		return runAsk(args[1:], stdout, stderr)
+	case "reinvestigate":
+		return runReinvestigate(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], stdin, stdout, stderr)
+	case "slack":
 		return runSlackCommand(args[1:], stderr)
-	}
-	if len(args) > 0 && args[0] == "validate" {
+	case "validate":
 		return runValidateCommand(args[1:], stdout, stderr)
-	}
-	if len(args) == 0 || args[0] != "controller" {
+	case "controller":
+	default:
 		_, _ = fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -134,79 +178,46 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runBrief(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("brief", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var (
-		namespace  = fs.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the Incident")
-		knowledge  = fs.String("knowledge", os.Getenv("OLORIN_KNOWLEDGE"), "knowledge directory")
-		kubeconfig = fs.String("kubeconfig", "", "client configuration file")
-	)
-	// The incident name comes first or last; flags may follow either way.
-	var names []string
-	for rest := args; ; {
-		if err := fs.Parse(rest); err != nil {
-			return 2
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		names, rest = append(names, fs.Arg(0)), fs.Args()[1:]
+	store := storeFlags(fs)
+	name, code := incidentName(fs, args, stderr)
+	if code != 0 {
+		return code
 	}
-	switch {
-	case len(names) == 0:
-		_, _ = fmt.Fprintf(stderr, "an incident name is required\n%s", usage)
-		return 2
-	case len(names) > 1:
-		_, _ = fmt.Fprintf(stderr, "unexpected argument %q\n%s", names[1], usage)
-		return 2
-	}
-
-	out, err := briefText(names[0], *namespace, *knowledge, *kubeconfig)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
-		return 1
-	}
-	_, _ = io.WriteString(stdout, out)
-	return 0
+	return printed(stdout, stderr, name, store, func(s *clusterStore) (string, error) {
+		return s.Brief(context.Background(), name)
+	})
 }
 
-func briefText(name, namespace, knowledgeDir, kubeconfig string) (string, error) {
-	if namespace == "" {
-		return "", errors.New("namespace unknown: set --namespace or POD_NAMESPACE")
+// runReport prints the Markdown report of one Incident: of its stored
+// investigation, or, when it has none, of what the alert itself said.
+// Nothing reaches stdout unless the whole report rendered.
+func runReport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	store := storeFlags(fs)
+	name, code := incidentName(fs, args, stderr)
+	if code != 0 {
+		return code
 	}
-	if knowledgeDir == "" {
-		return "", errors.New("--knowledge or OLORIN_KNOWLEDGE is required")
-	}
-	know, err := investigate.LoadKnowledge(knowledgeDir)
-	if err != nil {
-		return "", err
-	}
-	cfg, err := clientConfig(kubeconfig)
-	if err != nil {
-		return "", fmt.Errorf("load Kubernetes client configuration: %w", err)
-	}
-	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return "", err
-	}
-	// An uncached client: one `get` of one Incident, nothing watched or listed.
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return "", err
-	}
-	var inc v1alpha1.Incident
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: name}, &inc); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", fmt.Errorf("incident %q not found in namespace %q", name, namespace)
+	return printed(stdout, stderr, name, store, func(s *clusterStore) (string, error) {
+		return s.Report(context.Background(), name)
+	})
+}
+
+// printed opens the store the flags name, renders with it and writes the
+// result to stdout; a failure is one line on stderr and exit code 1.
+func printed(stdout, stderr io.Writer, name string, flags storeOptions, render func(*clusterStore) (string, error)) int {
+	s, err := flags.open()
+	if err == nil {
+		var out string
+		if out, err = render(s); err == nil {
+			_, _ = io.WriteString(stdout, out)
+			return 0
 		}
-		return "", fmt.Errorf("read incident %q: %w", name, err)
+		err = s.worded(name, err)
 	}
-	b, err := investigate.Brief(&inc, know)
-	if errors.Is(err, investigate.ErrNoInvestigation) {
-		return "", fmt.Errorf("incident %s has no investigation yet", name)
-	}
-	if err != nil {
-		return "", fmt.Errorf("incident %s: %w", name, err)
-	}
-	return brief.Render(b)
+	_, _ = fmt.Fprintf(stderr, "olorin: %v\n", err)
+	return 1
 }
 
 // clientConfig is the file when one is named, else the in-cluster
