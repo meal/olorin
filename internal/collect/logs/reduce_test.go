@@ -228,6 +228,46 @@ func TestReduceHugeLine(t *testing.T) {
 	})
 }
 
+// A token that the 64 KiB cut splits is judged whole: the piece that is kept
+// may be too short, or lack the digit, to be taken for a token by itself.
+func TestReduceTokenAcrossTheLineCut(t *testing.T) {
+	const token = "AKIA1234567890ABCDEFGHIJ1234567890abcdef" // 40 characters
+	// line is a line whose 64 KiB cut falls after the first keep bytes of run.
+	line := func(run string, keep int) string {
+		const head = "password="
+		return head + strings.Repeat("x", maxLine-len(head)-1-keep) + " " + run
+	}
+	for _, c := range []struct {
+		name, in, want string
+	}{
+		{"cut after 20 characters", line(token, 20) + "\nafter\n", "password=[redacted] [redacted]"},
+		{"cut after one character", line(token, 1) + "\nafter\n", "password=[redacted] [redacted]"},
+		{"more text after the token", line(token, 20) + " and more\nafter\n", "password=[redacted] [redacted]"},
+		{"the digits come after the cut", line(strings.Repeat("a", 20)+"1234", 20) + "\nafter\n", "password=[redacted] [redacted]"},
+		{"the letters come after the cut", line(strings.Repeat("1", 20)+"abcd", 20) + "\nafter\n", "password=[redacted] [redacted]"},
+		{"the digit comes two chunks later", line(strings.Repeat("a", 2*maxLine+20)+"1", 20) + "\nafter\n", "password=[redacted] [redacted]"},
+		{"the stream ends inside the token", line(token, 20), "password=[redacted] [redacted]"},
+		{"the stream ends at the cut", line(token, 20)[:maxLine], "password=[redacted] AKIA1234567890ABCDEF"},
+		{"letters only", line(strings.Repeat("a", 40), 20) + "\nafter\n", "password=[redacted] " + strings.Repeat("a", 20)},
+		{"too short", line("AKIA1234567890ABCDEFGHI", 20) + "\nafter\n", "password=[redacted] AKIA1234567890ABCDEF"},
+		{"a word that ends at the cut", line("AKIA1234567890ABCDEF", 20) + " " + token + "\nafter\n", "password=[redacted] AKIA1234567890ABCDEF"},
+		{"a token that starts at the cut", line("", 0) + token + "\nafter\n", "password=[redacted]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, patterns := reduceString(c.in)
+			var got []string
+			for _, p := range patterns {
+				if p.Sample != "after" {
+					got = append(got, p.Sample)
+				}
+			}
+			if !reflect.DeepEqual(got, []string{c.want}) {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 // However the stream is chunked, the result is the same.
 func TestReduceChunking(t *testing.T) {
 	in := "2026-12-17T10:00:01Z request 1 took 10ms\r\npassword=hunter2\n\nrequest 2 took 5ms\nlast line without an end"

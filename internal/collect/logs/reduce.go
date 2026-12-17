@@ -7,17 +7,21 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	// maxLine is how much of one line is read, in bytes; the rest of a longer
-	// line is read and thrown away.
+	// maxLine is how much of one line is kept, in bytes; the rest of a longer
+	// line is read and thrown away, after a look at how the run of token
+	// characters that the cut splits goes on.
 	maxLine = 64 * 1024
 	// redacted stands in for text that looks like a credential.
 	redacted = "[redacted]"
+	// minToken is the shortest run of [A-Za-z0-9+/=_-] taken for a token.
+	minToken = 24
 )
 
 // Reduce reads r line by line, to its end or its first read error, and
@@ -36,6 +40,9 @@ func Reduce(r io.Reader) (lines int, patterns []Pattern) {
 // then not a line of the log and is left out (unless it is a line cut at
 // maxLine anyway): a cut line would make a group of its own, and a token cut
 // short is not recognised as one.
+//
+// A line cut at maxLine is kept, so the token that cut splits is judged
+// whole: see tokenTail.
 func reduce(r io.Reader, cutShort func() bool) (lines int, patterns []Pattern) {
 	type group struct {
 		count  int
@@ -47,10 +54,16 @@ func reduce(r io.Reader, cutShort func() bool) (lines int, patterns []Pattern) {
 	for {
 		raw, err := br.ReadSlice('\n')
 		line, long := string(raw), false // raw is only valid until the next read
+		var tail tokenTail
 		for errors.Is(err, bufio.ErrBufferFull) {
-			long = true
-			_, err = br.ReadSlice('\n')
+			if !long {
+				long = true
+				tail.start(line)
+			}
+			raw, err = br.ReadSlice('\n')
+			tail.add(raw)
 		}
+		line = tail.redact(line)
 		// A line counts when a newline ended it, when it was cut at maxLine,
 		// or when the stream ended with it.
 		if err == nil || long || (errors.Is(err, io.EOF) && !cutShort()) {
@@ -140,7 +153,7 @@ var (
 	// urlPassword is the password of a URL: scheme://user:password@host.
 	urlPassword = regexp.MustCompile(`(://[^/\s:@]*:)[^/\s@]+@`)
 	// tokenRun is a run long enough to be a key, a hash or a signed token.
-	tokenRun = regexp.MustCompile(`[A-Za-z0-9+/=_-]{24,}`)
+	tokenRun = regexp.MustCompile(`[A-Za-z0-9+/=_-]{` + strconv.Itoa(minToken) + `,}`)
 )
 
 // redact replaces what looks like a credential in a cleaned line: the value
@@ -158,6 +171,57 @@ func redact(line string) string {
 		}
 		return run
 	})
+}
+
+// tokenTail follows the run of token characters that the cut at maxLine
+// splits: the kept piece of a line may end with the head of a token that is
+// too short, or lacks the digit or the letter, for redact to take it for
+// one. The run is therefore measured over the thrown-away rest of the line
+// as well, as far as that was read.
+type tokenTail struct {
+	kept          int  // bytes of the run at the end of the kept piece
+	length        int  // bytes of the whole run, as far as it is known
+	digit, letter bool // whether the run holds one
+	ended         bool // whether a byte that is not of a token was seen
+}
+
+// start measures the run that ends the kept piece of a line.
+func (t *tokenTail) start(kept string) {
+	for t.kept < len(kept) && t.count(kept[len(kept)-1-t.kept]) {
+		t.kept++
+	}
+	// A kept piece that does not end with a run has no token to follow.
+	t.ended = t.kept == 0
+}
+
+// add measures how the run goes on in the next piece of the line.
+func (t *tokenTail) add(rest []byte) {
+	for i := 0; i < len(rest) && !t.ended; i++ {
+		t.ended = !t.count(rest[i])
+	}
+}
+
+// count adds b to the run and says whether it is a token character.
+func (t *tokenTail) count(b byte) bool {
+	switch {
+	case isDigit(rune(b)):
+		t.digit = true
+	case isLetter(rune(b)):
+		t.letter = true
+	case b != '+' && b != '/' && b != '=' && b != '_' && b != '-':
+		return false
+	}
+	t.length++
+	return true
+}
+
+// redact replaces the end of the kept piece when the whole run is a token
+// by the rule of the package's redact.
+func (t *tokenTail) redact(kept string) string {
+	if t.kept == 0 || t.length < minToken || !t.digit || !t.letter {
+		return kept
+	}
+	return kept[:len(kept)-t.kept] + redacted
 }
 
 func isDigit(r rune) bool  { return r >= '0' && r <= '9' }
