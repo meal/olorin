@@ -448,6 +448,21 @@ package, and the `advice*_test.go` files.
 - [ ] Slack goldens and a test that a message never exceeds nine blocks and
   never holds log text.
 
+Notes from wave 1 that bind wave 2:
+- `prom.Source` holds a mutex: build it as `&prom.Source{...}` and never copy it.
+- `logs.Source.Excerpts` may return one excerpt in `error` with empty pod and
+  container (the pod list failed); store and render it like any other.
+- `advisor.Client.Plan` already reports done when the model chooses nothing.
+- `validate_live.go` prints "rows by <by>" for a table; a Kubernetes table
+  has no `by`, so X4 drops the clause when it is empty.
+- The `olorin mcp` store must return the API server's NotFound wrapped with
+  `%w` (status details intact) and put a stderr logger into the context with
+  `logr.NewContext`.
+- `charts/chart_test.go` pins metric names and label sets; X1 adds metrics
+  but changes no existing one.
+- The report prints `b.Evidence` then `b.Triage`: X3 keeps triage records out
+  of `b.Evidence`.
+
 ### X4 `cli`: the commands
 
 **Files:** `cmd/olorin/**`.
