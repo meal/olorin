@@ -299,19 +299,183 @@ query `unreachable` with the reason in `Detail`.
 
 ---
 
-## Wave 2 (parallel, base: wave 1 merged)
+## Wave 2 (parallel, base: wave 1 merged plus the second foundation commit)
 
-- **X1 `investigate`** (`internal/investigate/investigate.go`,
-  `metrics.go`, `applicable.go`, new files there; `internal/operator/**`):
-  triage and logs in the investigation, the timeline for `NoProcedure`,
-  re-investigation, the "workload read needs triage" start-up check, wiring.
-- **X2 `advice`** (`internal/investigate/advice.go` and its tests): agent
-  mode, the run guard on the write.
-- **X3 `render`** (`internal/brief/**`, `internal/investigate/brief.go`,
-  `internal/slack/render.go` and their fixtures): findings, triage records,
-  log excerpts, the agent's assessment.
-- **X4 `cli`** (`cmd/olorin/**`): `ask`, `report`, `mcp`, `reinvestigate`,
-  `validate` with triage.
+The second foundation commit adds `investigate.AgentBasis` (the model's view
+of a stored investigation), used by X2 and X4. Wave 2 tasks share the package
+`internal/investigate` but never a file: X1 owns `investigate.go`,
+`metrics.go`, `applicable.go`; X2 owns `advice.go`; X3 owns `brief.go`;
+`stored.go` and `agentbasis.go` belong to the foundation and are read-only.
+A helper another task's file needs is requested, not edited.
+
+### X1 `investigate`: triage, logs and re-investigation in the controller
+
+**Files:** `internal/investigate/investigate.go`, `metrics.go`,
+`applicable.go`, new files of yours in that package, their tests (not
+`advice*`, not `brief*`); `internal/operator/**`.
+
+**Produces:**
+- `Reconciler` fields: `Incidents func(*v1alpha1.Incident) evidence.LiveSource`
+  (the incident-store source for one Incident; nil → those reads are
+  `source_disabled`) and `Logs func(context.Context, evidence.Target) []logs.Excerpt`
+  (nil → no excerpts).
+- With `Config.Triage` set and a known target (`Complete`, `Partial`,
+  `NoProcedure`): after the playbook's evidence, read `triage.Queries()` in
+  order through the same `collect` (same deadline, same `down` map, same 5 s
+  per read), IDs `triage.ID(i)`, store them as
+  `status.investigation.triage.records`, store `triage.Findings` of them as
+  `findings`. Then, with `Config.Triage.Logs` set, `triage.WantsLogs` true
+  and the deadline not passed, store `r.Logs(ctx, target)` as `logs` (IDs,
+  states, classes, counts and patterns; the error text only in the log).
+  The timeline is then also read for `NoProcedure`. Outcome, evidence and
+  decision are exactly what they are without triage.
+- Re-investigation as the spec's section 4: `pending` also holds for a
+  firing, not superseded Incident whose `olorin.io/reinvestigate` value is
+  valid, differs from `status.investigation.request` and whose
+  `RunOf(inv) < v1alpha1.MaxInvestigationRuns`. The controller also wakes on
+  annotation changes. A re-run replaces `status.investigation` as a whole
+  under an optimistic lock (a conflict retries the run; reads have no side
+  effects), sets `run` and `request`. A first investigation stores the
+  annotation's value when it is valid.
+- Read-back: a stored investigation that lost `triage`, or `run` on a
+  re-run, to an old CRD is `ErrOldCRD`, like a lost investigation today.
+- Metrics: `olorin_investigation_reruns_total{result}` (`started`, `limit`,
+  `invalid`), `olorin_investigation_triage_findings_total{kind}`,
+  `olorin_investigation_log_excerpts_total{state}`.
+- `CheckApplicable`: a catalogue with workload reads
+  (`Catalog.WorkloadQueries()`) while `cfg.Triage == nil` is an error naming
+  the first such query and `triage.enabled`.
+- `internal/operator`: build and pass the sources: `prom.Source.CAFile`,
+  `advisor.Client.CAFile` and `Reasoning.Agent`, the incident-store source
+  (the manager's client), the logs source (a client-go clientset from the
+  rest config, only when `Config.Triage.Logs` is set).
+
+- [ ] envtest tests: triage stored for `Complete`, `Partial` and
+  `NoProcedure`, not for `NoTarget`, not when disabled (the stored record is
+  then byte-identical to today's); a forbidden pod list gives triage records
+  in `error/forbidden` and leaves the outcome alone; findings stored in
+  order; logs only when wanted and enabled; a re-run replaces the whole
+  record including a stored `advice`, counts runs, stops at five, ignores an
+  invalid or repeated token; the first run with the annotation already set
+  does not run twice; an old CRD without `triage` is `ErrOldCRD`.
+- [ ] `CheckApplicable` and operator wiring tests.
+
+### X2 `advice`: the agent in the advice controller
+
+**Files:** `internal/investigate/advice.go`, new files of yours in that
+package, and the `advice*_test.go` files.
+
+**Produces:**
+- With `Config.Advisor.Agent == nil` the assessment is the two-step one,
+  with the same requests as today: triage records, findings and logs are
+  not part of its input.
+- With it set, `assess` follows the spec's section 3: the playbook's read
+  first; then up to `MaxRounds` calls of `Plan` (per-round `MaxReads` is
+  `min(3, reads left of Agent.MaxReads)`, `Unread` at most 32 catalogue
+  entries not read yet), making the chosen reads with `collect` and
+  numbering them with `advisor.NextID`; then `Conclude`. The starting input
+  is `AgentBasis`. Stored: `mode: agent`, `rounds`, `reads` (each with
+  `requestedBy`), `hypotheses` with `confidence`, `ruledOut`, `dropped`,
+  `promptRevision: advisor.AgentPromptRevision()`. States and classes as
+  today: a failed call → `Failed` with its class; nothing available →
+  `NoEvidence` without a `Conclude` call; no hypothesis kept → `Rejected`.
+  Each model call gets `min(what is left of the budget, budget/3)`.
+- The run guard: an assessment remembers the `startedAt` and `RunOf` of the
+  investigation it read. Before writing, on the fresh object, an
+  investigation with another `startedAt` or run means the assessment is
+  dropped (not written, not kept) and the new investigation is assessed. The
+  write uses an optimistic lock; a conflict requeues and writes the kept
+  assessment after the same check. "Known not to be assessable" is
+  remembered per Incident UID and run.
+- Metrics: the agent's calls are counted under their step names.
+
+- [ ] Tests (the existing advice tests keep passing unchanged): agent rounds
+  end on `done`, on an empty choice, on the read limit, on the round limit,
+  when nothing is unread; a failing `Plan` and a failing `Conclude`; logs
+  passed to the model only with `Agent.Logs`; a hypothesis citing a triage
+  record and one citing a log excerpt are stored; the two-step requests are
+  byte-identical with and without stored triage; an assessment of run 1
+  that finishes after run 2 was written is dropped and run 2 is assessed; a
+  write conflict does not ask the model again.
+
+### X3 `render`: the brief and the Slack message
+
+**Files:** `internal/brief/**`, `internal/investigate/brief.go` and the
+`brief*_test.go`, `table_test.go`, `testdata/briefs/**` and
+`testdata/incidents/**` there; `internal/slack/render.go`, its tests and
+`internal/slack/testdata/**`.
+
+**Produces:**
+- `investigate.Brief` fills `Brief.Findings` (sentence from
+  `triage.Sentence`; an unknown kind is an error, like an unknown timeline
+  state), `Brief.Triage` (`TriageOf`), `Brief.Logs` (`LogsOf`; an excerpt in
+  `error` or `missing` becomes `Unavailable` with a fixed wording), `Run`,
+  and for an agent's assessment `Assessment.Agent`, `Rounds`, `RuledOut` and
+  each hypothesis' `Confidence`. An agent's assessment may hold
+  `v1alpha1.MaxAgentReads` reads and cite available `E…`, `T…` and `L…`
+  IDs; a two-step one keeps today's limits.
+- `brief.Describe` also describes the built-in triage queries.
+- `brief.Validate` refuses: a finding without text, with a number in its
+  text, or citing a record that is not an available triage record; a log
+  excerpt with a field that is not printable or over its limit; an agent
+  hypothesis with an unknown confidence; a ruled-out entry that fails the
+  hypothesis rules.
+- `brief.Render` prints, only when present: `Workload findings:` (sentence,
+  the measured values of the cited records, their IDs) after the facts; the
+  triage records in the evidence table; the agent's assessment under a
+  heading that names the model, says it is the agent's and keeps "not
+  verified, may be wrong", each hypothesis with its confidence, then
+  `Ruled out by the evidence, according to the model:`; `Log excerpts
+  (text from the workload; untrusted, not verified):` after the timeline,
+  each sample cleaned like event text; a line naming the investigation's
+  number when it is not the first.
+- Exported helpers for other renderers, next to the existing ones:
+  `FindingText(b, f)`, `AssessmentLines(b)` or similar; Slack and the report
+  use them.
+- `slack.Render`: the findings (sentence and IDs) and the agent's
+  assessment (confidence, ruled out). Never log text, never the triage
+  table. Still at most nine blocks, every text `plain_text`, the same
+  cleaning and cuts; say in a comment which section gives way when the
+  limit is reached.
+- A brief or message of an investigation without triage and without an
+  agent is byte-identical to today's: every existing golden passes
+  unchanged.
+
+- [ ] New goldens: `NoProcedure` with findings; findings plus an action;
+  an agent assessment with confidence and ruled out; log excerpts, one
+  unavailable; hostile text in a log sample; a second run.
+- [ ] Validation tests for each refusal above.
+- [ ] Slack goldens and a test that a message never exceeds nine blocks and
+  never holds log text.
+
+### X4 `cli`: the commands
+
+**Files:** `cmd/olorin/**`.
+
+**Produces** (each with usage text, flags in the style of `brief`, and
+tests; envtest where the command reads the cluster):
+- `olorin report <incident>`: `investigate.Brief` then `report.Markdown`;
+  for an Incident without an investigation, the report of what is known.
+- `olorin ask <incident> <question…>` as the spec says: needs `--config`
+  with an `advisor` block (else one line and exit 2), builds the input with
+  `investigate.AgentBasis`, calls `Client.Answer` with the advisor's budget,
+  prints the question, the labelled answer and the cited records with their
+  measured values; a failed or rejected answer prints one line and exits 1.
+- `olorin reinvestigate <incident>`: sets `olorin.io/reinvestigate` to
+  `r<unix seconds>` with a merge patch on metadata only and prints what
+  will happen; refuses an Incident that is not firing or has used its five
+  runs, saying why.
+- `olorin mcp`: `mcp.Serve` on stdin and stdout with a store that reads
+  through the kubeconfig (`--kubeconfig`, `--namespace`, `--knowledge`, as
+  `brief`), lists Incidents newest first, and renders briefs and reports
+  with the functions above. Nothing but protocol goes to stdout.
+- `olorin validate`: with triage enabled in `--config`, the report lists the
+  built-in triage reads; a workload read without triage fails as at
+  start-up.
+
+- [ ] Tests for each command's happy path and each refusal; `ask` against a
+  scripted model server (said so in the test); `mcp` through the SDK's
+  client over pipes.
 
 ## Wave 3
 
