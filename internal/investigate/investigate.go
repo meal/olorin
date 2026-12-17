@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/collect/logs"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
@@ -34,6 +37,9 @@ const (
 	lookBack = 15 * time.Minute
 	// maxWindow is the longest window read.
 	maxWindow = time.Hour
+	// conflictRetry is how soon a re-run is made again after its write met
+	// a newer Incident.
+	conflictRetry = 200 * time.Millisecond
 )
 
 // ErrOldCRD means the API server dropped status.investigation from a
@@ -41,8 +47,9 @@ const (
 var ErrOldCRD = errors.New("status.investigation was not stored: the installed Incident CRD is older than this operator; " +
 	"apply the current one with `kubectl apply --server-side -f charts/olorin/crds/`")
 
-// Reconciler investigates each firing Incident once and patches the result
-// into status.investigation, touching no other status field.
+// Reconciler investigates each firing Incident once, and again when its
+// reinvestigate annotation asks for it, and patches the result into
+// status.investigation, touching no other status field.
 type Reconciler struct {
 	Client    client.Client
 	Config    *config.Config
@@ -52,6 +59,15 @@ type Reconciler struct {
 	Sources map[string]evidence.LiveSource
 	// Timeline lists events about the target; nil leaves the timeline empty.
 	Timeline func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error)
+	// Incidents returns the source of the operator's own incident store
+	// (evidence.SourceOlorin) for one Incident; triage asks it how often the
+	// alert fired before and what else is firing. nil → those reads are
+	// source_disabled.
+	Incidents func(*v1alpha1.Incident) evidence.LiveSource
+	// Logs reads the log excerpts of the target's containers. It is called
+	// only with triage.logs configured and when the triage records show
+	// trouble; nil → no excerpts.
+	Logs     func(context.Context, evidence.Target) []logs.Excerpt
 	Now      func() time.Time
 	Deadline time.Duration // 0 → 30s
 	Metrics  *Metrics      // nil → unregistered metrics
@@ -61,10 +77,16 @@ type Reconciler struct {
 	reader client.Reader
 	// queryTimeout bounds one query within the run deadline; 0 → 5s.
 	queryTimeout time.Duration
+
+	// refused holds, per Incident, the reinvestigate value that was last
+	// refused, so that it is logged and counted once.
+	mu      sync.Mutex
+	refused map[types.NamespacedName]refusedRequest
 }
 
 // SetupWithManager runs the controller on Incident creates (a restart replays
-// one for every stored Incident) and spec changes. Status writes, its own
+// one for every stored Incident), spec changes and annotation changes: a
+// re-investigation is asked for with an annotation. Status writes, its own
 // included, do not trigger it.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Config == nil || r.Knowledge == nil {
@@ -79,58 +101,78 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.reader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("investigation").
-		For(&v1alpha1.Incident{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&v1alpha1.Incident{}, builder.WithPredicates(
+			predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
 }
 
-// pending reports whether inc still needs its investigation. An absent
-// Superseded condition counts as not superseded.
-func pending(inc *v1alpha1.Incident) bool {
-	return inc.Spec.State == v1alpha1.StateFiring &&
-		inc.Status.Investigation == nil &&
-		!meta.IsStatusConditionTrue(inc.Status.Conditions, v1alpha1.ConditionSuperseded)
-}
-
-// Reconcile investigates one Incident if it is pending. The result is written
-// once, at the end; if the write fails the whole run is retried with backoff,
-// which is safe because reads have no side effects.
+// Reconcile investigates one Incident if nextStep says so. The result is
+// written once, at the end; if the write fails the whole run is retried with
+// backoff, which is safe because reads have no side effects.
+//
+// A re-run replaces status.investigation as a whole, the assessment and
+// triage of the run before included. Its write carries the resourceVersion
+// it read: the patch only removes what that copy held, so an assessment
+// stored while the re-run was reading would otherwise survive into the new
+// investigation. A conflict makes the run again from the newer Incident.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	key := req.NamespacedName
 	var inc v1alpha1.Incident
-	if err := r.Client.Get(ctx, req.NamespacedName, &inc); err != nil {
+	if err := r.Client.Get(ctx, key, &inc); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forget(key)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !pending(&inc) {
+	next := nextStep(&inc)
+	if !next.run && (next.refused == "" || r.wasRefused(key, inc.UID, inc.Annotations[v1alpha1.AnnotationReinvestigate])) {
 		return ctrl.Result{}, nil
 	}
-	// A spec change during a run queues another reconcile that may read the
-	// cache before it shows the result just written; confirm on the server.
+	// An event during a run queues another reconcile that may read the cache
+	// before it shows the result just written; confirm on the server.
 	if r.reader != nil {
 		var fresh v1alpha1.Incident
-		if err := r.reader.Get(ctx, req.NamespacedName, &fresh); err != nil {
+		if err := r.reader.Get(ctx, key, &fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				r.forget(key)
+			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
-		if !pending(&fresh) {
-			return ctrl.Result{}, nil
-		}
-		inc = fresh
+		inc, next = fresh, nextStep(&fresh)
+	}
+	if !next.run {
+		r.noteRefusal(ctx, key, &inc, next)
+		return ctrl.Result{}, nil
 	}
 
 	began := time.Now()
 	inv, n := r.investigate(ctx, &inc)
-	base := inc.DeepCopy()
+	inv.Request = next.request
+	patch := client.MergeFrom(inc.DeepCopy())
+	if next.rerun {
+		inv.Run = int32(RunOf(inc.Status.Investigation) + 1) //nolint:gosec // nextStep keeps it under MaxInvestigationRuns
+		patch = client.MergeFromWithOptions(inc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		n.rerun = true
+	}
 	inc.Status.Investigation = inv
-	if err := r.Client.Status().Patch(ctx, &inc, client.MergeFrom(base)); err != nil {
-		if err := client.IgnoreNotFound(err); err != nil {
-			return ctrl.Result{}, fmt.Errorf("write investigation: %w", err)
+	if err := r.Client.Status().Patch(ctx, &inc, patch); err != nil {
+		switch {
+		case apierrors.IsNotFound(err):
+			r.forget(key)
+			return ctrl.Result{}, nil
+		case next.rerun && apierrors.IsConflict(err):
+			ctrl.LoggerFrom(ctx).V(1).Info("the incident changed during the re-run; running again")
+			return ctrl.Result{RequeueAfter: conflictRetry}, nil
 		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, fmt.Errorf("write investigation: %w", err)
 	}
 	// A CRD from before status.investigation existed makes the API server
-	// prune the field: the patch succeeds and stores nothing.
+	// prune the field: the patch succeeds and stores nothing. A CRD from
+	// before triage or re-investigation prunes those fields alone.
 	if r.reader != nil {
 		var stored v1alpha1.Incident
-		if err := r.reader.Get(ctx, req.NamespacedName, &stored); err != nil {
+		if err := r.reader.Get(ctx, key, &stored); err != nil {
 			if err := client.IgnoreNotFound(err); err != nil {
 				return ctrl.Result{}, fmt.Errorf("read back investigation: %w", err)
 			}
@@ -139,10 +181,36 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if stored.Status.Investigation == nil {
 			return ctrl.Result{}, ErrOldCRD
 		}
+		if field := prunedField(inv, stored.Status.Investigation); field != "" {
+			return ctrl.Result{}, fmt.Errorf("status.investigation.%s was dropped: %w", field, ErrOldCRD)
+		}
 	}
 	r.Metrics.written(inv, n, time.Since(began))
-	ctrl.LoggerFrom(ctx).Info("investigation written", "outcome", inv.Outcome)
+	ctrl.LoggerFrom(ctx).Info("investigation written", "outcome", inv.Outcome, "run", RunOf(inv))
+	// A first investigation is made whatever the annotation holds.
+	r.noteRefusal(ctx, key, &inc, next)
 	return ctrl.Result{}, nil
+}
+
+// noteRefusal logs and counts, once per Incident and value, a reinvestigate
+// annotation that is not honoured. The value itself is logged only when it
+// is a token: anything else is text from whoever may annotate the Incident.
+func (r *Reconciler) noteRefusal(ctx context.Context, key types.NamespacedName, inc *v1alpha1.Incident, next runStep) {
+	asked := inc.Annotations[v1alpha1.AnnotationReinvestigate]
+	if next.refused == "" || !r.refuse(key, inc.UID, asked) {
+		return
+	}
+	r.Metrics.rerunRefused(next.refused)
+	log := ctrl.LoggerFrom(ctx)
+	switch next.refused {
+	case rerunLimit:
+		log.Info("no re-investigation: the incident has had all its investigations",
+			"request", asked, "runs", RunOf(inc.Status.Investigation), "limit", v1alpha1.MaxInvestigationRuns)
+	default:
+		log.Info("no re-investigation: the value of "+v1alpha1.AnnotationReinvestigate+
+			" is not a token of printable ASCII characters without spaces",
+			"length", len(asked), "longest", v1alpha1.MaxRequestLength)
+	}
 }
 
 // investigate builds the investigation of inc. Nothing it reads is written.
@@ -175,29 +243,60 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	inv.Window = &v1alpha1.TimeWindow{Start: metav1.NewTime(w.Start), End: metav1.NewTime(w.End)}
 	inv.CatalogRevision = r.Knowledge.Catalog.Revision()
 
+	down := map[string]string{} // source → class of the failure that took it out of this run
+	outcome := r.followPlaybook(ctx, inc, inv, target, w, down, &n)
+
+	// Triage reads the workload whatever the playbook said, and never
+	// changes what it said. The events come before the logs: they are the
+	// older promise and the cheaper read.
+	triaged := r.Config.Triage != nil
+	var records []evidence.Evidence
+	if triaged {
+		records = r.readTriage(ctx, inc, inv, target, w, down)
+	}
+	if outcome != v1alpha1.OutcomeNoProcedure || triaged {
+		var listErr error
+		inv.Timeline, inv.TimelineState, listErr = r.timeline(ctx, target, w)
+		n.eventsTruncated = inv.TimelineState == v1alpha1.TimelineTruncated
+		if n.eventsFailed = listErr != nil; n.eventsFailed {
+			log.Info("event list failed; the timeline is left empty", "namespace", target.Namespace, "error", listErr.Error())
+		}
+	}
+	if triaged {
+		r.readLogs(ctx, inv, records, target)
+	}
+	return finish(outcome)
+}
+
+// followPlaybook finds the playbook of inc, reads its evidence into inv as
+// E1… and stores its decision. It returns the outcome: NoProcedure, with
+// nothing read, when no playbook applies; else Complete, or Partial when a
+// record is not available.
+func (r *Reconciler) followPlaybook(ctx context.Context, inc *v1alpha1.Incident, inv *v1alpha1.Investigation,
+	target evidence.Target, w evidence.Window, down map[string]string, n *notes) v1alpha1.InvestigationOutcome {
+	log := ctrl.LoggerFrom(ctx)
 	pb, err := playbook.Match(r.Knowledge.Playbooks, inc.Spec.AlertName, inc.Spec.Service)
 	if err != nil {
 		// Which procedure applies must never depend on file order: none does.
 		log.Error(err, "several playbooks match; none is applied")
 		n.notApplied = reasonAmbiguous
-		return finish(v1alpha1.OutcomeNoProcedure)
+		return v1alpha1.OutcomeNoProcedure
 	}
 	if pb == nil {
-		return finish(v1alpha1.OutcomeNoProcedure)
+		return v1alpha1.OutcomeNoProcedure
 	}
 	// Evidence is never collected from one workload to justify a change to another.
 	if want := target.Namespace + "/" + target.Deployment; pb.Action.Target != want {
 		log.Info("playbook not applied: its action target is not the service's configured target",
 			"playbook", pb.ID, "actionTarget", pb.Action.Target, "configuredTarget", want)
 		n.notApplied = reasonTargetMismatch
-		return finish(v1alpha1.OutcomeNoProcedure)
+		return v1alpha1.OutcomeNoProcedure
 	}
 
 	inv.Playbook = &v1alpha1.PlaybookRef{ID: pb.ID, Version: int32(pb.Version), Revision: pb.Revision}
 
 	evs := make([]evidence.Evidence, 0, len(pb.Evidence))
 	outcome := v1alpha1.OutcomeComplete
-	down := map[string]string{} // source → class of the failure that took it out of this run
 	for i, id := range pb.Evidence {
 		q, _ := r.Knowledge.Catalog.Query(id) // playbook.Load checked every ID
 		ev := collect(ctx, r.Sources, r.queryTimeout, q, target, w, down)
@@ -210,13 +309,7 @@ func (r *Reconciler) investigate(ctx context.Context, inc *v1alpha1.Incident) (*
 	}
 	d := decisionRecord(playbook.Evaluate(pb, evs))
 	inv.Decision = &d
-	var listErr error
-	inv.Timeline, inv.TimelineState, listErr = r.timeline(ctx, target, w)
-	n.eventsTruncated = inv.TimelineState == v1alpha1.TimelineTruncated
-	if n.eventsFailed = listErr != nil; n.eventsFailed {
-		log.Info("event list failed; the timeline is left empty", "namespace", target.Namespace, "error", listErr.Error())
-	}
-	return finish(outcome)
+	return outcome
 }
 
 // configuredService returns the configured target of the incident's service:

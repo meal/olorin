@@ -18,7 +18,19 @@ import (
 // another source's service of the same name is logged: incidents from that
 // source get NoProcedure at run time. A playbook whose service no source
 // configures is allowed. The number of playbooks is logged.
+//
+// It also refuses a catalogue that reads pods, rollouts or autoscalers
+// (evidence.IsWorkloadRead) while triage is disabled: the chart grants the
+// permissions those reads need only with triage, so every one of them would
+// fail as forbidden.
 func CheckApplicable(k *Knowledge, cfg *config.Config, log logr.Logger) error {
+	if cfg.Triage == nil && k.Catalog != nil {
+		if qs := k.Catalog.WorkloadQueries(); len(qs) > 0 {
+			return fmt.Errorf("catalogue query %q reads %s, which needs triage.enabled: true in the configuration: "+
+				"the permissions to list pods, ReplicaSets and autoscalers are granted only with triage",
+				qs[0].ID, qs[0].Read)
+		}
+	}
 	for _, pb := range k.Playbooks {
 		if _, err := playbook.Match(k.Playbooks, pb.Match.Alert, pb.Match.Service); err != nil {
 			return fmt.Errorf("%s: %w; none of them would ever be applied", pb.Path, err)
