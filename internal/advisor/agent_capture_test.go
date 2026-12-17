@@ -93,6 +93,27 @@ func captureScripted(t *testing.T, scenarioDir string) (out, report string) {
 	return out, buf.String()
 }
 
+// mixedScenarios returns a directory holding the committed scenarios, which
+// have no agent block, and the agent's test scenarios. crashloop has the
+// decision line of the committed no-procedure ("none", as every incident
+// without a playbook) and quiet that of c-prometheus-down.
+func mixedScenarios(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, from := range []string{scenarioDir, agentScenarioDir} {
+		for _, n := range fileNames(t, from) {
+			data, err := os.ReadFile(filepath.Join(from, n))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, n), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return dir
+}
+
 func fileNames(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -113,15 +134,12 @@ func userMessage(t *testing.T, ex Exchange) string {
 
 func TestCaptureAgent(t *testing.T) {
 	out, report := captureScripted(t, agentScenarioDir)
-	wantReport := `crashloop reads: chose queue.oldest_message_age
-crashloop hypotheses: kept 1, dropped 0
-crashloop plan-1: chose queue.oldest_message_age, queue.enqueue_rate, wants another round
+	// The agent assesses instead of the two steps: neither is run.
+	wantReport := `crashloop plan-1: chose queue.oldest_message_age, queue.enqueue_rate, wants another round
 crashloop plan-2: chose queue.dequeue_rate, wants another round
 crashloop plan-3: chose database.connection_headroom, done
 crashloop conclude: kept 1, ruled out 1, dropped 0
 crashloop answer: answered, citing L1
-quiet reads: chose queue.enqueue_rate
-quiet hypotheses: kept 1, dropped 0
 quiet plan-1: chose queue.enqueue_rate, wants another round
 quiet conclude: kept 1, ruled out 1, dropped 0
 `
@@ -129,9 +147,9 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 		t.Errorf("report:\n%s\nwant:\n%s", report, wantReport)
 	}
 	want := []string{
-		"crashloop.answer.json", "crashloop.conclude.json", "crashloop.hypotheses.json",
-		"crashloop.plan-1.json", "crashloop.plan-2.json", "crashloop.plan-3.json", "crashloop.reads.json",
-		"quiet.conclude.json", "quiet.hypotheses.json", "quiet.plan-1.json", "quiet.reads.json",
+		"crashloop.answer.json", "crashloop.conclude.json",
+		"crashloop.plan-1.json", "crashloop.plan-2.json", "crashloop.plan-3.json",
+		"quiet.conclude.json", "quiet.plan-1.json",
 	}
 	names := fileNames(t, out)
 	if !slices.Equal(names, want) {
@@ -142,9 +160,6 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 		scenario, file, _ := strings.Cut(strings.TrimSuffix(n, ".json"), ".")
 		step, _, _ := strings.Cut(file, "-")
 		rev := AgentPromptRevision()
-		if step == StepReads || step == StepHypotheses {
-			rev = PromptRevision()
-		}
 		if ex.Scenario != scenario || ex.Step != step || ex.PromptRevision != rev {
 			t.Errorf("%s: scenario %q, step %q, revision %q; want %q, %q, %q", n, ex.Scenario, ex.Step, ex.PromptRevision, scenario, step, rev)
 		}
@@ -152,9 +167,8 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 		if d.ResponseFormat.JSONSchema.Name != step || d.Model != "some-model" {
 			t.Errorf("%s: schema name %q, model %q", n, d.ResponseFormat.JSONSchema.Name, d.Model)
 		}
-		// The agent's effort goes with the agent's calls only.
-		if agent := rev == AgentPromptRevision(); (d.ReasoningEffort != nil) != agent {
-			t.Errorf("%s: reasoning_effort = %v", n, d.ReasoningEffort)
+		if d.ReasoningEffort == nil || *d.ReasoningEffort != "low" {
+			t.Errorf("%s: reasoning_effort = %v, want the agent's", n, d.ReasoningEffort)
 		}
 	}
 
@@ -245,6 +259,190 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 	}
 }
 
+// TestCaptureAgentScenariosNextToTheTwoStepOnes: a scenario with an agent
+// block is captured through the agent alone, so its recordings sit next to
+// those of a two-step scenario with the same decision line and the whole
+// directory loads, replays and counts as complete.
+func TestCaptureAgentScenariosNextToTheTwoStepOnes(t *testing.T) {
+	dir := mixedScenarios(t)
+	out, report := captureScripted(t, dir)
+	want := []string{
+		"a-scale.hypotheses.json", "a-scale.reads.json", "b-pool.hypotheses.json", "b-pool.reads.json",
+		"c-prometheus-down.hypotheses.json", "c-prometheus-down.reads.json",
+		"crashloop.answer.json", "crashloop.conclude.json", "crashloop.plan-1.json", "crashloop.plan-2.json", "crashloop.plan-3.json",
+		"no-procedure.hypotheses.json", "no-procedure.reads.json",
+		"quiet.conclude.json", "quiet.plan-1.json",
+	}
+	if names := fileNames(t, out); !slices.Equal(names, want) {
+		t.Fatalf("files = %v, want %v", names, want)
+	}
+	for _, line := range []string{"crashloop reads", "crashloop hypotheses", "quiet reads", "quiet hypotheses"} {
+		if strings.Contains(report, line) {
+			t.Errorf("the report holds %q, a step the agent replaces:\n%s", line, report)
+		}
+	}
+	rec, err := LoadRecordings(out)
+	if err != nil {
+		t.Fatalf("LoadRecordings: %v", err)
+	}
+	if len(rec) != len(want) {
+		t.Fatalf("%d recordings, want %d", len(rec), len(want))
+	}
+	checkAgentRecordings(t, dir, out, rec)
+	if missing := missingRecordings(t, dir, rec); len(missing) > 0 {
+		t.Errorf("missing: %v", missing)
+	}
+
+	// The agent's effort goes with the agent's calls only, and each kind of
+	// call carries its own prompt revision.
+	for _, ex := range rec {
+		agent := ex.Step != StepReads && ex.Step != StepHypotheses
+		rev := PromptRevision()
+		if agent {
+			rev = AgentPromptRevision()
+		}
+		if d := decode(t, ex.Request); (d.ReasoningEffort != nil) != agent || ex.PromptRevision != rev {
+			t.Errorf("%s %s: reasoning_effort = %v, revision %s", ex.Scenario, ex.Step, d.ReasoningEffort, ex.PromptRevision)
+		}
+	}
+
+	// What is missing is named: an agent scenario needs its conclusion and
+	// the answer to its question, a two-step scenario both steps.
+	without := slices.DeleteFunc(slices.Clone(rec), func(ex Exchange) bool {
+		return ex.Scenario == "crashloop" && ex.Step != StepPlan || ex.Scenario == "quiet" || ex.Scenario == "a-scale" && ex.Step == StepReads
+	})
+	wantMissing := []string{"a-scale has no reads recording", "crashloop has no conclude recording",
+		"crashloop has no answer recording", "quiet has no conclude recording"}
+	if missing := missingRecordings(t, dir, without); !slices.Equal(missing, wantMissing) {
+		t.Errorf("missing = %v, want %v", missing, wantMissing)
+	}
+}
+
+// TestReplayTellsTheTwoStepsFromTheAgent: with the recordings of a two-step
+// scenario and of an agent scenario under one decision line, a two-step
+// request is answered from the two-step recording, by step and decision
+// alone, and the agent's requests from the agent's.
+func TestReplayTellsTheTwoStepsFromTheAgent(t *testing.T) {
+	dir := mixedScenarios(t)
+	out, _ := captureScripted(t, dir)
+	rec, err := LoadRecordings(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewReplay(rec))
+	t.Cleanup(srv.Close)
+	c := &Client{URL: srv.URL, Model: "any"}
+
+	two, err := loadScenario(filepath.Join(dir, "no-procedure.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := loadScenario(filepath.Join(dir, "crashloop.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if two.Decision != agent.Decision {
+		t.Fatalf("decisions %q and %q; the test needs one decision line", two.Decision, agent.Decision)
+	}
+	in := two.input()
+	in.Alert.Name = "AnyOtherAlert"
+	if reads, aerr := c.ChooseReads(context.Background(), in); aerr != nil || !slices.Equal(reads, []string{"queue.oldest_message_age"}) {
+		t.Errorf("ChooseReads = %v, %v", reads, aerr)
+	}
+	ain := agent.agentInput()
+	ain.Round, ain.MaxReads = 1, 3
+	if reads, done, aerr := c.Plan(context.Background(), ain); aerr != nil || done ||
+		!slices.Equal(reads, []string{"queue.oldest_message_age", "queue.enqueue_rate"}) {
+		t.Errorf("Plan = %v, %v, %v", reads, done, aerr)
+	}
+}
+
+// TestCaptureAgentOnly: CaptureAgent makes the agent's calls alone, so the
+// two-step recordings next to them are left byte for byte as they were.
+func TestCaptureAgentOnly(t *testing.T) {
+	dir := mixedScenarios(t)
+	out := t.TempDir()
+	committed := map[string][]byte{}
+	for _, n := range fileNames(t, recordingDir) {
+		data, err := os.ReadFile(filepath.Join(recordingDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		committed[n] = data
+		if err := os.WriteFile(filepath.Join(out, n), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls int
+	scripted := scriptedAgent(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		body, _ := io.ReadAll(r.Body)
+		if info, err := parseRequest(body); err != nil || !info.agent() {
+			t.Errorf("a call that is not the agent's: %+v, %v", info, err)
+		}
+		resp, err := http.Post(scripted.URL+r.URL.Path, "application/json", bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	var report bytes.Buffer
+	if err := CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, dir, out, &report); err != nil {
+		t.Fatalf("CaptureAgent: %v", err)
+	}
+	wantReport := `crashloop plan-1: chose queue.oldest_message_age, queue.enqueue_rate, wants another round
+crashloop plan-2: chose queue.dequeue_rate, wants another round
+crashloop plan-3: chose database.connection_headroom, done
+crashloop conclude: kept 1, ruled out 1, dropped 0
+crashloop answer: answered, citing L1
+quiet plan-1: chose queue.enqueue_rate, wants another round
+quiet conclude: kept 1, ruled out 1, dropped 0
+`
+	if report.String() != wantReport {
+		t.Errorf("report:\n%s\nwant:\n%s", report.String(), wantReport)
+	}
+	if calls != 7 {
+		t.Errorf("%d calls, want 7", calls)
+	}
+	names := fileNames(t, out)
+	if len(names) != len(committed)+7 {
+		t.Errorf("files = %v, want the %d committed recordings and seven of the agent", names, len(committed))
+	}
+	for n, was := range committed {
+		if now, err := os.ReadFile(filepath.Join(out, n)); err != nil || !bytes.Equal(now, was) {
+			t.Errorf("%s was rewritten (%v)", n, err)
+		}
+	}
+	// The directory is the committed recordings and the agent's: complete.
+	rec, err := LoadRecordings(out)
+	if err != nil {
+		t.Fatalf("LoadRecordings: %v", err)
+	}
+	checkAgentRecordings(t, dir, out, rec)
+	if missing := missingRecordings(t, dir, rec); len(missing) > 0 {
+		t.Errorf("missing: %v", missing)
+	}
+
+	// Scenarios without an agent block are still checked, and a directory
+	// with none that has one is refused before any call.
+	calls = 0
+	err = CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, t.TempDir(), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "agent block") || calls != 0 {
+		t.Errorf("CaptureAgent over two-step scenarios = %v after %d calls", err, calls)
+	}
+	bad := mixedScenarios(t)
+	if err := os.WriteFile(filepath.Join(bad, "a-scale.json"), []byte(`{"maxReads":0}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, bad, t.TempDir(), io.Discard); err == nil || calls != 0 {
+		t.Errorf("CaptureAgent with a bad two-step scenario = %v after %d calls", err, calls)
+	}
+}
+
 // TestCaptureAgentLeavesTheTwoStepScenariosAlone: without an agent block a
 // scenario is captured exactly as before.
 func TestCaptureAgentLeavesTheTwoStepScenariosAlone(t *testing.T) {
@@ -325,8 +523,8 @@ func TestCaptureReplayRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRecordings: %v", err)
 	}
-	if len(rec) != 11 {
-		t.Fatalf("%d recordings, want 11", len(rec))
+	if len(rec) != 7 {
+		t.Fatalf("%d recordings, want 7", len(rec))
 	}
 	checkAgentRecordings(t, agentScenarioDir, out, rec)
 
@@ -402,7 +600,7 @@ func TestReplayDoesNotDependOnMeasuredValues(t *testing.T) {
 			differ++
 		}
 	}
-	if differ < 8 {
+	if differ != len(fileNames(t, out)) {
 		t.Errorf("only %d of the requests differ from the recorded ones; the test did not change what the model is shown", differ)
 	}
 }
@@ -535,13 +733,14 @@ func TestReplayRefusesAnAgentRequestTheRecordingDoesNotFit(t *testing.T) {
 		body, err := answerRequest("m", "", in, "Why?")
 		refused(t, body, err, `"answer"`, "does not offer")
 	})
-	t.Run("a two-step request is still matched by step and decision alone", func(t *testing.T) {
+	t.Run("a two-step request is not answered from the agent's recordings", func(t *testing.T) {
 		in := first().Input
-		in.Alert.Name = "AnyOtherAlert"
 		in.MaxReads = 2
-		if reads, aerr := c.ChooseReads(context.Background(), in); aerr != nil || !slices.Equal(reads, []string{"queue.oldest_message_age"}) {
-			t.Errorf("reads %v, err %v", reads, aerr)
+		if _, aerr := c.ChooseReads(context.Background(), in); aerr == nil || aerr.Class != evidence.ClassBadResponse {
+			t.Errorf("error %v, want bad_response", aerr)
 		}
+		body, err := readsRequest("m", "", in)
+		refused(t, body, err, "no recorded answer", `"reads"`, `"none"`)
 	})
 	t.Run("a schema of neither kind", func(t *testing.T) {
 		for _, props := range []string{`"reads":{},"done":{},"hypotheses":{}`, `"answer":{}`, `"evidence":{}`, `"hypotheses":{},"done":{}`,
@@ -729,18 +928,18 @@ func TestLoadRecordingsOfTheAgent(t *testing.T) {
 		})
 	}
 	// Unchanged, the copy loads: the rounds of one scenario are told apart.
-	if rec, err := LoadRecordings(copyTo(t, func(string, []byte) (string, []byte) { return "", nil })); err != nil || len(rec) != 11 {
+	if rec, err := LoadRecordings(copyTo(t, func(string, []byte) (string, []byte) { return "", nil })); err != nil || len(rec) != 7 {
 		t.Errorf("LoadRecordings = %d recordings, %v", len(rec), err)
 	}
 }
 
 func TestCaptureAgentStopsAtFirstError(t *testing.T) {
-	// The server answers the two steps and the first round, then fails.
+	// The server answers the first round, then fails.
 	var calls int
 	scripted := scriptedAgent(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if calls > 3 {
+		if calls > 1 {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
@@ -762,11 +961,11 @@ func TestCaptureAgentStopsAtFirstError(t *testing.T) {
 	if strings.Contains(err.Error(), srv.URL) {
 		t.Errorf("the error names the server: %v", err)
 	}
-	if got, want := fileNames(t, out), []string{"crashloop.hypotheses.json", "crashloop.plan-1.json", "crashloop.reads.json"}; !slices.Equal(got, want) {
+	if got, want := fileNames(t, out), []string{"crashloop.plan-1.json"}; !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
 	}
-	if calls != 4 {
-		t.Errorf("%d calls, want 4", calls)
+	if calls != 2 {
+		t.Errorf("%d calls, want 2", calls)
 	}
 }
 
@@ -872,9 +1071,7 @@ func TestCaptureAgentWithoutAvailableRecords(t *testing.T) {
 	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, dir, out, &report); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
-	want := `x reads: skipped, nothing is unread
-x hypotheses: skipped, no record is available
-x conclude: skipped, no record is available
+	want := `x conclude: skipped, no record is available
 x answer: answered, citing nothing
 `
 	if report.String() != want {

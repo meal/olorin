@@ -30,8 +30,9 @@ type Exchange struct {
 // scenario is a stored investigation to build requests from. Results holds,
 // for every unread query, the record a read of it yields; step two is built
 // from the results of whatever the model chose. With an Agent block the
-// agent's calls are captured too, from the same records and what triage adds:
-// its records (Triage), its findings and its log excerpts.
+// agent's calls are captured instead of the two steps, from the same records
+// and what triage adds: its records (Triage), its findings and its log
+// excerpts. MaxReads is then not used: the agent block has its own.
 type scenario struct {
 	Alert struct {
 		Name        string `json:"name"`
@@ -320,17 +321,44 @@ func (s *scenario) addReads(in *Input, reads []string) {
 	}
 }
 
-// Capture runs both steps for every scenario file (*.json, in name order) in
-// scenarioDir against c and writes each call as <scenario>.<step>.json into
-// outDir. Step two gets the scenario's evidence plus the results of the reads
-// the model chose, numbered with NextID in the model's order; it is skipped
-// when no record is available. For a scenario with an agent block it then
-// runs the agent as well (captureAgent) and writes its calls next to those
-// two. Capture checks every scenario before the first call and stops at the
-// first failed call; a failed call writes no file. For each scenario and step
-// it writes one line to report: the reads chosen, the hypotheses kept and
+// Capture runs every scenario file (*.json, in name order) in scenarioDir
+// against c and writes each call as one file into outDir. A scenario without
+// an agent block gets the two steps, <scenario>.<step>.json: step two gets
+// the scenario's evidence plus the results of the reads the model chose,
+// numbered with NextID in the model's order, and is skipped when no record is
+// available. A scenario with an agent block gets the agent's calls instead
+// (captureAgent) and neither of the two steps, as an incident is assessed by
+// the agent instead of the two steps when the agent is enabled. So the
+// recordings of an agent scenario can be kept in one directory with those of
+// a two-step scenario that has the same decision line (every incident
+// without a playbook has "none"): LoadRecordings refuses two recordings of
+// one step under one decision.
+//
+// Capture checks every scenario before the first call and stops at the first
+// failed call; a failed call writes no file. For each scenario and step it
+// writes one line to report: the reads chosen, the hypotheses kept and
 // dropped, or why a step was skipped. The server's address is never written.
+//
+// Capture writes every file anew and removes none. Capture into a new, empty
+// directory and copy from it what is to be committed: capturing into a
+// directory of committed recordings rewrites the two-step files of every
+// scenario without an agent block, which must stay as they are, and leaves
+// behind the files of rounds the agent no longer takes. To record the agent's
+// calls only, use CaptureAgent.
 func Capture(ctx context.Context, c *Client, scenarioDir, outDir string, report io.Writer) error {
+	return capture(ctx, c, scenarioDir, outDir, report, false)
+}
+
+// CaptureAgent is Capture for the scenarios with an agent block alone: the
+// scenarios without one are checked and then left out, with no call made, no
+// file written and no line reported for them. It fails when no scenario has
+// an agent block. Like Capture it writes into a new or empty directory; it
+// never writes a two-step file.
+func CaptureAgent(ctx context.Context, c *Client, scenarioDir, outDir string, report io.Writer) error {
+	return capture(ctx, c, scenarioDir, outDir, report, true)
+}
+
+func capture(ctx context.Context, c *Client, scenarioDir, outDir string, report io.Writer, agentOnly bool) error {
 	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
 	if err != nil {
 		return err
@@ -340,56 +368,73 @@ func Capture(ctx context.Context, c *Client, scenarioDir, outDir string, report 
 	}
 	sort.Strings(paths)
 	scenarios := make([]*scenario, len(paths))
+	agents := 0
 	for i, p := range paths {
 		if scenarios[i], err = loadScenario(p); err != nil {
 			return err
 		}
+		if scenarios[i].Agent != nil {
+			agents++
+		}
+	}
+	if agentOnly && agents == 0 {
+		return fmt.Errorf("no scenario in %s has an agent block", scenarioDir)
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
 	for i, s := range scenarios {
 		name := strings.TrimSuffix(filepath.Base(paths[i]), ".json")
-		in := s.input()
-		reads, ex, aerr := c.chooseReads(ctx, in)
-		if aerr != nil {
-			return fmt.Errorf("%s: step %s: %w", name, StepReads, aerr)
+		switch {
+		case s.Agent != nil:
+			err = captureAgent(ctx, c, s, name, outDir, report)
+		case !agentOnly:
+			err = captureTwoSteps(ctx, c, s, name, outDir, report)
 		}
-		if ex == nil {
-			_, _ = fmt.Fprintf(report, "%s %s: skipped, nothing is unread\n", name, StepReads)
-		} else {
-			if err := write(outDir, name, StepReads, ex); err != nil {
-				return err
-			}
-			chose := "none"
-			if len(reads) > 0 {
-				chose = strings.Join(reads, ", ")
-			}
-			_, _ = fmt.Fprintf(report, "%s %s: chose %s\n", name, StepReads, chose)
-		}
-		s.addReads(&in, reads)
-		kept, dropped, ex, aerr := c.explain(ctx, in)
-		if aerr != nil {
-			return fmt.Errorf("%s: step %s: %w", name, StepHypotheses, aerr)
-		}
-		if ex == nil {
-			_, _ = fmt.Fprintf(report, "%s %s: skipped, no record is available\n", name, StepHypotheses)
-		} else {
-			if err := write(outDir, name, StepHypotheses, ex); err != nil {
-				return err
-			}
-			note := ""
-			if len(kept) == 0 {
-				note = " (every hypothesis failed the checks)"
-			}
-			_, _ = fmt.Fprintf(report, "%s %s: kept %d, dropped %d%s\n", name, StepHypotheses, len(kept), dropped, note)
-		}
-		if s.Agent != nil {
-			if err := captureAgent(ctx, c, s, name, outDir, report); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// captureTwoSteps runs the two steps for one scenario and writes its calls:
+// <scenario>.reads.json and <scenario>.hypotheses.json.
+func captureTwoSteps(ctx context.Context, c *Client, s *scenario, name, outDir string, report io.Writer) error {
+	in := s.input()
+	reads, ex, aerr := c.chooseReads(ctx, in)
+	if aerr != nil {
+		return fmt.Errorf("%s: step %s: %w", name, StepReads, aerr)
+	}
+	if ex == nil {
+		_, _ = fmt.Fprintf(report, "%s %s: skipped, nothing is unread\n", name, StepReads)
+	} else {
+		if err := write(outDir, name, StepReads, ex); err != nil {
+			return err
+		}
+		chose := "none"
+		if len(reads) > 0 {
+			chose = strings.Join(reads, ", ")
+		}
+		_, _ = fmt.Fprintf(report, "%s %s: chose %s\n", name, StepReads, chose)
+	}
+	s.addReads(&in, reads)
+	kept, dropped, ex, aerr := c.explain(ctx, in)
+	if aerr != nil {
+		return fmt.Errorf("%s: step %s: %w", name, StepHypotheses, aerr)
+	}
+	if ex == nil {
+		_, _ = fmt.Fprintf(report, "%s %s: skipped, no record is available\n", name, StepHypotheses)
+		return nil
+	}
+	if err := write(outDir, name, StepHypotheses, ex); err != nil {
+		return err
+	}
+	note := ""
+	if len(kept) == 0 {
+		note = " (every hypothesis failed the checks)"
+	}
+	_, _ = fmt.Fprintf(report, "%s %s: kept %d, dropped %d%s\n", name, StepHypotheses, len(kept), dropped, note)
 	return nil
 }
 

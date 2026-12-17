@@ -119,25 +119,43 @@ func TestRecordings(t *testing.T) {
 }
 
 func TestEveryScenarioIsRecorded(t *testing.T) {
-	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
+	for _, m := range missingRecordings(t, scenarioDir, loadRecordingsT(t)) {
+		t.Errorf("scenario %s", m)
+	}
+}
+
+// missingRecordings lists, as "<scenario> has no <step> recording", the
+// calls the scenarios in dir lead to that rec does not hold. A scenario
+// without an agent block needs both of the two steps. One with an agent
+// block needs the agent's conclusion and, when it has a question, the
+// answer, and neither of the two steps: the agent assesses instead of them,
+// and a second recording of a step under the same decision could not be
+// loaded.
+func missingRecordings(t *testing.T, dir string, rec []Exchange) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("scenarios: %v, %v", paths, err)
 	}
-	rec := loadRecordingsT(t)
+	var missing []string
 	for _, p := range paths {
 		name := filepath.Base(p[:len(p)-len(".json")])
-		steps := []string{StepReads, StepHypotheses}
 		s, err := loadScenario(p)
 		if err != nil {
 			t.Fatal(err)
 		}
+		steps := []string{StepReads, StepHypotheses}
 		if s.Agent != nil {
-			steps = append(steps, StepConclude)
+			steps = []string{StepConclude}
+			if s.Question != "" {
+				steps = append(steps, StepAnswer)
+			}
 		}
 		for _, step := range steps {
 			if !slices.ContainsFunc(rec, func(e Exchange) bool { return e.Scenario == name && e.Step == step }) {
-				t.Errorf("scenario %s has no %s recording", name, step)
+				missing = append(missing, name+" has no "+step+" recording")
 			}
 		}
 	}
+	return missing
 }
