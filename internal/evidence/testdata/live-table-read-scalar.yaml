@@ -1,0 +1,8 @@
+queries:
+  - id: worker.events
+    description: Events about the workload, by reason
+    unit: events
+    aggregate: last
+    source: kubernetes
+    read: events.byReason
+    shape: scalar

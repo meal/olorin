@@ -23,14 +23,6 @@ const (
 // series is reported as missing rather than passed off as current.
 const DefaultMaxAge = 2 * time.Minute
 
-// kubernetesReads are the values a kubernetes query may read from a Deployment.
-var kubernetesReads = map[string]bool{
-	"deployment.readyReplicas":       true,
-	"deployment.desiredReplicas":     true,
-	"deployment.updatedReplicas":     true,
-	"deployment.unavailableReplicas": true,
-}
-
 // Query is one catalogue entry: a fixed ID, unit and aggregate. Source, Expr
 // and Read matter only to live collection; the replay ignores them.
 type Query struct {
@@ -41,9 +33,11 @@ type Query struct {
 	Description string `yaml:"description"`
 	Source      string `yaml:"source"`
 	Expr        string `yaml:"expr"` // PromQL template with {{namespace}}, {{service}}, {{deployment}}
-	Read        string `yaml:"read"` // Deployment field for kubernetes queries
-	// Shape is "" or "scalar" (one value) or "table" (one row per series,
-	// labelled by the By label; Prometheus only).
+	Read        string `yaml:"read"` // what a kubernetes query reads: one of KubernetesReads
+	// Shape is "" or "scalar" (one value) or "table" (rows). A Prometheus
+	// table has one row per series, labelled by the By label. A Kubernetes
+	// table is a read that yields rows (IsTableRead); the read names them,
+	// so it takes no By.
 	Shape string `yaml:"shape"`
 	By    string `yaml:"by"`
 	// MaxAge comes from the `maxAge` key; DefaultMaxAge when absent.
@@ -61,7 +55,9 @@ const (
 
 var labelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// checkShape applies the rules for shape and by.
+// checkShape applies the rules for shape and by. That a read which yields
+// rows must be a table is left to CheckLive: a catalogue that is only
+// replayed may leave its live fields unfinished.
 func (q Query) checkShape() error {
 	switch q.Shape {
 	case "", ShapeScalar:
@@ -69,13 +65,22 @@ func (q Query) checkShape() error {
 			return fmt.Errorf("query %q: by needs shape: table", q.ID)
 		}
 	case ShapeTable:
+		if q.Source == SourceKubernetes {
+			switch {
+			case !IsTableRead(q.Read):
+				return fmt.Errorf("query %q: shape table on source kubernetes needs a read that yields rows; read %q does not", q.ID, q.Read)
+			case q.By != "":
+				return fmt.Errorf("query %q: read %q names its own rows and takes no by", q.ID, q.Read)
+			}
+			return nil
+		}
 		switch {
 		case q.By == "":
 			return fmt.Errorf("query %q: shape table needs by", q.ID)
 		case !labelName.MatchString(q.By):
 			return fmt.Errorf("query %q: by %q is not a Prometheus label name", q.ID, q.By)
 		case q.Source != "" && q.Source != SourcePrometheus:
-			return fmt.Errorf("query %q: shape table is only supported for source prometheus", q.ID)
+			return fmt.Errorf("query %q: shape table is only supported for source prometheus and the kubernetes reads that yield rows", q.ID)
 		}
 	default:
 		return fmt.Errorf("query %q: unknown shape %q, want scalar or table", q.ID, q.Shape)
@@ -160,6 +165,20 @@ func (c *Catalog) Queries() []Query {
 	return out
 }
 
+// WorkloadQueries returns the kubernetes entries whose read is a workload
+// read (IsWorkloadRead), in file order: the ones the operator may only read
+// with triage enabled, because the permissions to list pods, ReplicaSets and
+// autoscalers come with it.
+func (c *Catalog) WorkloadQueries() []Query {
+	var out []Query
+	for _, id := range c.order {
+		if q := c.byID[id]; q.Source == SourceKubernetes && IsWorkloadRead(q.Read) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
 // Revision identifies the catalogue file's exact content: "sha256:" and the
 // first 12 hex digits of the digest of its bytes.
 func (c *Catalog) Revision() string { return c.revision }
@@ -198,8 +217,10 @@ func knownAt(s string, at func(s, p string) bool) bool {
 }
 
 // CheckLive applies the rules only the operator needs: every query names a
-// source, carries what that source reads and has a description. The error
-// names the query.
+// source, carries what that source reads and has a description. A kubernetes
+// read that yields rows must have shape table; LoadCatalog has already
+// refused a by on it, and shape table on any other kubernetes read. The
+// error names the query.
 func (c *Catalog) CheckLive() error {
 	for _, id := range c.order {
 		q := c.byID[id]
@@ -226,8 +247,11 @@ func (c *Catalog) CheckLive() error {
 			if q.Expr != "" {
 				return fmt.Errorf("query %q: has both expr and read", id)
 			}
-			if !kubernetesReads[q.Read] {
+			if !IsKubernetesRead(q.Read) {
 				return fmt.Errorf("query %q: unknown read %q", id, q.Read)
+			}
+			if IsTableRead(q.Read) && !q.IsTable() {
+				return fmt.Errorf("query %q: read %q yields rows and needs shape: table", id, q.Read)
 			}
 		case "":
 			return fmt.Errorf("query %q: no source", id)
