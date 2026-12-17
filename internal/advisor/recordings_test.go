@@ -53,10 +53,14 @@ func normalise(t *testing.T, body []byte) any {
 
 func TestRecordings(t *testing.T) {
 	rec := loadRecordingsT(t)
-	if len(rec) != 8 {
-		t.Fatalf("%d recordings, want 8 (four scenarios, two steps)", len(rec))
+	// The agent's recordings, once a real model has made them, are checked
+	// against their scenarios as a whole; the two steps' one by one.
+	checkAgentRecordings(t, scenarioDir, recordingDir, rec)
+	twoStep := slices.DeleteFunc(slices.Clone(rec), func(ex Exchange) bool { return ex.Step != StepReads && ex.Step != StepHypotheses })
+	if len(twoStep) != 8 {
+		t.Fatalf("%d two-step recordings, want 8 (four scenarios, two steps)", len(twoStep))
 	}
-	for _, ex := range rec {
+	for _, ex := range twoStep {
 		t.Run(ex.Scenario+"."+ex.Step, func(t *testing.T) {
 			if ex.PromptRevision != PromptRevision() {
 				t.Fatalf("recorded with prompt revision %s, the code builds %s: the prompts or the schemas changed; "+
@@ -122,7 +126,15 @@ func TestEveryScenarioIsRecorded(t *testing.T) {
 	rec := loadRecordingsT(t)
 	for _, p := range paths {
 		name := filepath.Base(p[:len(p)-len(".json")])
-		for _, step := range []string{StepReads, StepHypotheses} {
+		steps := []string{StepReads, StepHypotheses}
+		s, err := loadScenario(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Agent != nil {
+			steps = append(steps, StepConclude)
+		}
+		for _, step := range steps {
 			if !slices.ContainsFunc(rec, func(e Exchange) bool { return e.Scenario == name && e.Step == step }) {
 				t.Errorf("scenario %s has no %s recording", name, step)
 			}

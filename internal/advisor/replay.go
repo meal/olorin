@@ -193,7 +193,9 @@ func parseRequest(body []byte) (requestInfo, error) {
 // user message that holds each and, for a plan request, the round from its
 // first line. What is not found is "" or 0. No text from outside can start a
 // line of the message, so these are the lines the operator wrote. The name
-// ends at the last " on " of the alert line: a service name holds no space.
+// ends at the first " on " of the alert line, whatever the service and the
+// environment hold; a name that holds " on " itself is matched up to there,
+// in the recording and in the request alike.
 func parseUser(content string, plan bool) (alert, decision string, round int) {
 	layout := strings.Split(layoutAlert, "%s") // "Alert: ", " on ", …
 	decisionPrefix := strings.TrimSuffix(layoutDecision, "%s\n")
@@ -208,9 +210,7 @@ func parseUser(content string, plan bool) (alert, decision string, round int) {
 	for _, line := range lines {
 		if rest, ok := strings.CutPrefix(line, layout[0]); ok && !haveAlert {
 			haveAlert = true
-			if i := strings.LastIndex(rest, layout[1]); i >= 0 {
-				alert = rest[:i]
-			}
+			alert, _, _ = strings.Cut(rest, layout[1])
 		}
 		if rest, ok := strings.CutPrefix(line, decisionPrefix); ok && !haveDecision {
 			haveDecision, decision = true, rest
