@@ -104,7 +104,10 @@ The name of the ConfigMap that holds the CA bundle, or empty. The chart mounts
 one file of it, /etc/olorin/ca/ca.crt, in the operator pod. A caFile of the
 configuration that points into that directory but at no file the chart mounts
 would make every call to that source fail at the first incident, so it fails
-the render. A caFile elsewhere is the installer's own business.
+the render. So does the directory itself, and so does any other spelling of a
+path in it (a doubled slash, a . or .. element): the path is cleaned before it
+is compared, and the operator takes none but the clean spelling of the mounted
+file. A caFile elsewhere is the installer's own business.
 */}}
 {{- define "olorin.caBundle" -}}
 {{- $bundle := .Values.caBundle.existingConfigMap -}}
@@ -121,7 +124,9 @@ the render. A caFile elsewhere is the installer's own business.
 {{- end -}}
 {{- end -}}
 {{- range $field, $file := $files -}}
-{{- if and (kindIs "string" $file) (hasPrefix "/etc/olorin/ca/" $file) -}}
+{{- if and (kindIs "string" $file) $file -}}
+{{- $clean := clean $file -}}
+{{- if or (eq $clean "/etc/olorin/ca") (hasPrefix "/etc/olorin/ca/" $clean) -}}
 {{- if not $bundle -}}
 {{- fail (printf "%s is %s, but nothing is mounted there: set caBundle.existingConfigMap to the ConfigMap that holds the CA bundle" $field $file) -}}
 {{- end -}}
@@ -130,7 +135,21 @@ the render. A caFile elsewhere is the installer's own business.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
 {{- $bundle -}}
+{{- end -}}
+
+{{/*
+The names of the metrics Services. A Service name holds at most 63
+characters and the full name may already fill them, so the full name is cut
+to leave room for the suffix: a long release name still installs.
+*/}}
+{{- define "olorin.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "olorin.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "olorin.slackMetricsServiceName" -}}
+{{- printf "%s-slack-metrics" (include "olorin.fullname" . | trunc 49 | trimSuffix "-") -}}
 {{- end -}}
 
 {{/*

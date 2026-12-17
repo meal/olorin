@@ -3,13 +3,14 @@ The Services a ServiceMonitor scrapes: one for the operator and, when the
 Slack process runs, one for it. They are rendered only with the
 ServiceMonitor, which selects them by their component label; the webhook
 Service has none and is never scraped. Each sends to the metrics port of its
-own pods only. Metrics are served as plain HTTP at /metrics.
+own pods only. Metrics are served as plain HTTP at /metrics. Their names
+are cut to fit the 63 characters of a Service name.
 */ -}}
 {{- if .Values.metrics.serviceMonitor.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "olorin.fullname" . }}-metrics
+  name: {{ include "olorin.metricsServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "olorin.labels" . | nindent 4 }}
@@ -27,7 +28,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "olorin.fullname" . }}-slack-metrics
+  name: {{ include "olorin.slackMetricsServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "olorin.labels" . | nindent 4 }}

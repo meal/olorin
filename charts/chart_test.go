@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -2167,7 +2168,8 @@ func TestCABundleIsMountedInTheOperatorOnly(t *testing.T) {
 
 // TestCABundleMisconfigurationFailsRender: a caFile under /etc/olorin/ca/
 // that the chart does not mount would make every query of that source fail
-// at the first incident. It does not install. A bundle that lies elsewhere
+// at the first incident. It does not install, however the directory is
+// spelled, and neither does the directory itself. A bundle that lies elsewhere
 // needs no ConfigMap, and a mounted bundle need not be used.
 func TestCABundleMisconfigurationFailsRender(t *testing.T) {
 	requireHelm(t)
@@ -2186,6 +2188,25 @@ func TestCABundleMisconfigurationFailsRender(t *testing.T) {
 			[]string{"config.advisor.caFile", caFile}},
 		{"Prometheus with another file of the directory", append([]string{"-f", caFileValues(t, caFile, other)}, bundle...),
 			[]string{"config.evidence.prometheus.caFile", caFile}},
+		// Another spelling of the directory names the same place.
+		{"the advisor with a doubled slash, without the bundle", []string{"-f", caFileValues(t, "/"+other, "")},
+			[]string{"config.advisor.caFile", "caBundle.existingConfigMap"}},
+		{"Prometheus with a dot segment, without the bundle", []string{"-f", caFileValues(t, "", "/etc/./olorin/ca/ca.crt")},
+			[]string{"config.evidence.prometheus.caFile", "caBundle.existingConfigMap"}},
+		{"the advisor with a parent segment, without the bundle", []string{"-f", caFileValues(t, "/etc/olorin/tokens/../ca/ca.crt", "")},
+			[]string{"config.advisor.caFile", "caBundle.existingConfigMap"}},
+		{"the advisor with the directory itself, without the bundle", []string{"-f", caFileValues(t, caDir, "")},
+			[]string{"config.advisor.caFile", "caBundle.existingConfigMap"}},
+		{"Prometheus with the directory and a slash, without the bundle", []string{"-f", caFileValues(t, "", caDir+"/")},
+			[]string{"config.evidence.prometheus.caFile", "caBundle.existingConfigMap"}},
+		{"the advisor with the directory itself", append([]string{"-f", caFileValues(t, caDir, caFile)}, bundle...),
+			[]string{"config.advisor.caFile", caFile}},
+		{"Prometheus with another file, spelled with a doubled slash", append([]string{"-f", caFileValues(t, caFile, caDir+"//other.pem")}, bundle...),
+			[]string{"config.evidence.prometheus.caFile", caFile}},
+		// The operator takes a clean path only, so the mounted file under
+		// another spelling is not a file it would read.
+		{"the advisor with the mounted file under another spelling", append([]string{"-f", caFileValues(t, "//etc/olorin//ca/./ca.crt", caFile)}, bundle...),
+			[]string{"config.advisor.caFile", caFile}},
 	}
 	for _, tt := range fails {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2202,6 +2223,8 @@ func TestCABundleMisconfigurationFailsRender(t *testing.T) {
 	for _, args := range [][]string{
 		{"-f", caFileValues(t, inTokens, clusterCA)},
 		append([]string{"-f", caFileValues(t, clusterCA, inTokens)}, bundle...),
+		// A path that only starts like the directory is another place.
+		{"-f", caFileValues(t, caDir+"-other/ca.crt", "/etc/olorin/ca.crt")},
 		bundle,
 	} {
 		loadConfig(t, renderWith(t, "any", append(args, knowledgeArgs(testKnowledge)...)...))
@@ -2564,6 +2587,74 @@ func TestServiceMonitorScrapesTheMetricsServices(t *testing.T) {
 				if got := named(onlyContainer(t, dep)["ports"], "metrics"); !reflect.DeepEqual(got, want) {
 					t.Errorf("Deployment %s: metrics port = %v, want %v", dep.GetName(), got, want)
 				}
+			}
+		})
+	}
+}
+
+// TestMetricsServiceNamesFitALongReleaseName: a Service name holds at most
+// 63 characters, and Helm allows a release name of 53. The suffix of a
+// metrics Service is added to a name cut short enough to leave room for it,
+// so the longest release name still installs with the ServiceMonitor on, the
+// two Services keep apart and each still ends in its suffix.
+func TestMetricsServiceNamesFitALongReleaseName(t *testing.T) {
+	requireHelm(t)
+	const ns, maxName = "olorin-system", 63
+	for _, tt := range []struct {
+		what, name string
+	}{
+		{"the longest release name", strings.Repeat("r", 53)},
+		{"a cut that ends in a hyphen", strings.Repeat("r", 48) + "-" + strings.Repeat("s", 4)},
+		{"a release name that holds the chart name", strings.Repeat("r", 47) + "olorin"},
+	} {
+		t.Run(tt.what, func(t *testing.T) {
+			args := []string{"template", tt.name, "olorin", "--namespace", ns, "--set", "tokens.existingSecret=" + secretName,
+				"--set", "metrics.serviceMonitor.enabled=true"}
+			out, err := helm(t, append(args, withSlackOr(t, true)...)...)
+			if err != nil {
+				t.Fatalf("helm template: %v", err)
+			}
+			objs := objects(t, out)
+			sm := ofKind(objs, "ServiceMonitor")
+			if sm == nil {
+				t.Fatal("no ServiceMonitor rendered")
+			}
+			selector, _, _ := unstructured.NestedStringMap(sm.Object, "spec", "selector", "matchLabels")
+			seen := map[string]bool{}
+			var scraped []string
+			for _, svc := range objs {
+				if svc.GetKind() != "Service" {
+					continue
+				}
+				name := svc.GetName()
+				if len(name) > maxName {
+					t.Errorf("Service %s has a name of %d characters, want at most %d", name, len(name), maxName)
+				}
+				if problems := validation.IsDNS1035Label(name); len(problems) != 0 {
+					t.Errorf("Service %s: %v", name, problems)
+				}
+				if seen[name] {
+					t.Errorf("two Services are named %s", name)
+				}
+				seen[name] = true
+				if selects(selector, svc.GetLabels()) {
+					scraped = append(scraped, name)
+				}
+			}
+			if len(scraped) != 2 {
+				t.Fatalf("the ServiceMonitor selects %v, want the two metrics Services", scraped)
+			}
+			slack := 0
+			for _, name := range scraped {
+				if strings.Contains(name, "--") || !strings.HasSuffix(name, "-metrics") {
+					t.Errorf("metrics Service %s: want a name that ends in -metrics after a single hyphen", name)
+				}
+				if strings.HasSuffix(name, "-slack-metrics") {
+					slack++
+				}
+			}
+			if slack != 1 {
+				t.Errorf("%d of the metrics Services %v end in -slack-metrics, want one", slack, scraped)
 			}
 		})
 	}
