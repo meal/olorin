@@ -2,7 +2,9 @@
 // connection pool with metrics) or one of its clients. Two further roles work
 // with a language model's answers for the advisor scenarios: advisor-capture
 // records them and advisor-replay serves the recordings. slack-fake serves a
-// strict fake of Slack's Web API.
+// strict fake of Slack's Web API. crasher stands in for a service that a bad
+// rollout breaks: it runs until stopped, or, told that a setting is missing,
+// fails at start-up.
 package main
 
 import (
@@ -31,6 +33,7 @@ const usage = `usage: demo backend [flags]
        demo advisor-capture --url <url> --model <name> --scenarios <dir> --out <dir> [flags]
        demo advisor-replay --recordings <dir> [flags]
        demo slack-fake --token <token> --channel <id> [flags]
+       demo crasher [flags]
 
 roles:
   backend     serve the queue, the connection pool and /metrics
@@ -44,6 +47,8 @@ roles:
               serve the recorded answers as an OpenAI-compatible server
   slack-fake  serve a strict fake of Slack's chat.postMessage and chat.update,
               with GET /messages and POST /fail for tests
+  crasher     run until stopped; with --fail, log a start-up that fails
+              because that setting is not set, and exit with status 1
 
 flags of backend:
   --listen <addr>        listen address (default :8080)
@@ -80,6 +85,10 @@ flags of slack-fake:
   --listen <addr>        listen address (default :8080)
   --token <token>        the bot token the fake accepts
   --channel <id>         the only channel the fake posts to
+
+flags of crasher:
+  --fail <setting>       name of the setting to report as not set, e.g.
+                         DATABASE_URL (default $DEMO_FAIL; empty: do not fail)
 `
 
 const shutdownTimeout = 5 * time.Second
@@ -114,6 +123,7 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		scenarios, out      string
 		recordings          string
 		token, channel      string
+		fail                string
 	)
 	switch role {
 	case "backend":
@@ -145,6 +155,8 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		fs.StringVar(&listen, "listen", ":8080", "")
 		fs.StringVar(&token, "token", "", "")
 		fs.StringVar(&channel, "channel", "", "")
+	case "crasher":
+		fs.StringVar(&fail, "fail", os.Getenv("DEMO_FAIL"), "")
 	default:
 		return usageError(stderr, fmt.Sprintf("unknown command %q", role))
 	}
@@ -162,6 +174,9 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	if role == "slack-fake" {
 		return runSlackFake(ctx, listen, token, channel, stderr)
+	}
+	if role == "crasher" {
+		return runCrasher(ctx, fail, stderr)
 	}
 	if role != "backend" {
 		if u, err := url.Parse(backend); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -262,6 +277,20 @@ func runSlackFake(ctx context.Context, listen, token, channel string, stderr io.
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "demo: slack-fake: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// runCrasher runs the crasher until ctx ends or, with fail naming a setting,
+// until its start-up has failed. The role logs that failure itself, so
+// nothing more is printed: a crash leaves the same lines every time. A fail
+// that is not a setting's name is not printed either, as it may be a value.
+func runCrasher(ctx context.Context, fail string, stderr io.Writer) int {
+	if fail != "" && !demo.ValidSetting(fail) {
+		return usageError(stderr, "--fail (or $DEMO_FAIL) must be the name of a setting in upper case, such as DATABASE_URL")
+	}
+	if err := demo.RunCrasher(ctx, demo.CrasherOptions{Fail: fail}); err != nil {
 		return 1
 	}
 	return 0

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,7 @@ const (
 	acquireWait       = 30 * time.Second
 	cleanupTimeout    = 5 * time.Second
 	defaultClientWait = acquireWait + 15*time.Second
+	crashAfter        = 200 * time.Millisecond
 )
 
 // WorkerOptions configures RunWorker.
@@ -60,6 +63,13 @@ type ReportingOptions struct {
 	// every third of it.
 	LeaseTTL time.Duration
 	Client   *http.Client
+}
+
+// CrasherOptions configures RunCrasher.
+type CrasherOptions struct {
+	// Fail names a setting, e.g. DATABASE_URL, that the role reports as not
+	// set: its start-up then fails. Empty: it starts and runs until stopped.
+	Fail string
 }
 
 // caller sends requests to the backend, retrying transport errors.
@@ -353,4 +363,46 @@ func RunReporting(ctx context.Context, o ReportingOptions) error {
 		}
 	}
 	return nil
+}
+
+// settingName is what a setting may be called: an environment variable's
+// usual name, short enough for a log line.
+var settingName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,62}$`)
+
+// ValidSetting reports whether name can be CrasherOptions.Fail: an upper-case
+// letter followed by at most 62 upper-case letters, digits and underscores.
+func ValidSetting(name string) bool {
+	return settingName.MatchString(name)
+}
+
+// RunCrasher stands in for a service that a bad rollout breaks. It talks to
+// nothing. With no Fail it logs that it started and returns nil when ctx is
+// cancelled. With Fail it logs a start-up that fails after 200 ms because
+// that setting is not set, and returns an error:
+//
+//	INFO starting
+//	INFO loading configuration
+//	ERROR configuration is incomplete missing=DATABASE_URL
+//	ERROR cannot start err="required setting DATABASE_URL is not set"
+//
+// Only the timestamps differ from one run to the next, so the restarts of a
+// crash loop log the same lines. A cancelled ctx shortens the 200 ms and
+// changes nothing else. A Fail that is not a ValidSetting is an error, and is
+// not logged.
+func RunCrasher(ctx context.Context, o CrasherOptions) error {
+	if o.Fail == "" {
+		slog.Info("started")
+		<-ctx.Done()
+		return nil
+	}
+	if !ValidSetting(o.Fail) {
+		return errors.New("demo: crasher can only fail on a setting's name")
+	}
+	slog.Info("starting")
+	slog.Info("loading configuration")
+	pause(ctx, crashAfter)
+	err := fmt.Errorf("required setting %s is not set", o.Fail)
+	slog.Error("configuration is incomplete", "missing", o.Fail)
+	slog.Error("cannot start", "err", err)
+	return err
 }
