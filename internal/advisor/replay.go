@@ -17,8 +17,9 @@ import (
 
 // LoadRecordings reads every *.json file of dir, in name order, as an Exchange
 // written by Capture. It fails on a file it cannot read or that is not a
-// complete exchange, on two exchanges answering the same step and decision, and
-// on a directory without recordings.
+// complete exchange, on two exchanges answering the same request (the same
+// step and decision; for a step of the agent also the same alert name and
+// round), and on a directory without recordings.
 func LoadRecordings(dir string) ([]Exchange, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil {
@@ -48,8 +49,11 @@ func LoadRecordings(dir string) ([]Exchange, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
-		key := parsed.step + "\x00" + parsed.decision
+		key := parsed.key()
 		if prev, ok := seen[key]; ok {
+			if parsed.agent() {
+				return nil, fmt.Errorf("%s and %s answer the same request (%s)", prev, p, parsed.requestInfo)
+			}
 			return nil, fmt.Errorf("%s and %s answer the same step and decision (%q)", prev, p, parsed.decision)
 		}
 		seen[key] = p
@@ -58,19 +62,75 @@ func LoadRecordings(dir string) ([]Exchange, error) {
 	return out, nil
 }
 
-var errUnknownSchema = errors.New("the schema is neither a reads nor a hypotheses schema")
+var errUnknownSchema = errors.New("the schema is not one the client sends")
 
-// requestInfo is what the replay reads from a request body.
+// requestInfo is what the replay reads from a request body. Alert and round
+// are read for every request and matched only for the agent's steps.
 type requestInfo struct {
 	step     string
+	alert    string // the alert's name
 	decision string
+	round    int      // of a plan request, else 0
 	enum     []string // the IDs the schema allows
 }
 
-// parseRequest reads the step (the schema's one top-level property), the
-// decision line and the enum of IDs from a chat-completion request body. It
-// fails when the body is not JSON, has no json_schema, or the schema is not
-// one of the two the client sends.
+// agent says whether the request is one of the agent's.
+func (i requestInfo) agent() bool {
+	return i.step == StepPlan || i.step == StepConclude || i.step == StepAnswer
+}
+
+// key is equal for two requests exactly when the same recording answers
+// them, the offered IDs aside.
+func (i requestInfo) key() string {
+	if !i.agent() {
+		return i.step + "\x00" + i.decision
+	}
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%d", i.step, i.alert, i.decision, i.round)
+}
+
+// String names the request in an error or a refusal.
+func (i requestInfo) String() string {
+	switch {
+	case i.step == StepPlan:
+		return fmt.Sprintf("step %q, alert %q, decision %q, round %d", i.step, i.alert, i.decision, i.round)
+	case i.agent():
+		return fmt.Sprintf("step %q, alert %q, decision %q", i.step, i.alert, i.decision)
+	}
+	return fmt.Sprintf("step %q, decision %q", i.step, i.decision)
+}
+
+// attrs are the log attributes that name the request.
+func (i requestInfo) attrs() []any {
+	a := []any{"step", i.step, "decision", i.decision}
+	if i.agent() {
+		a = append(a, "alert", i.alert, "round", i.round)
+	}
+	return a
+}
+
+// idEnum is a schema property that is an array of offered IDs.
+type idEnum struct {
+	Items struct {
+		Enum []string `json:"enum"`
+	} `json:"items"`
+}
+
+// citing is a schema property that is an array of texts, each with the
+// records it cites.
+type citing struct {
+	Items struct {
+		Properties struct {
+			Evidence idEnum `json:"evidence"`
+		} `json:"properties"`
+	} `json:"items"`
+}
+
+// parseRequest reads the step, the alert's name, the decision line, the round
+// and the enum of IDs from a chat-completion request body. The step is told
+// by the schema's top-level properties: reads; hypotheses; reads and done
+// (plan); hypotheses and ruledOut (conclude); answer and evidence (answer).
+// It fails when the body is not JSON, has no json_schema, or the schema is
+// not one of those the client sends.
 func parseRequest(body []byte) (requestInfo, error) {
 	var req struct {
 		Messages []struct {
@@ -80,24 +140,7 @@ func parseRequest(body []byte) (requestInfo, error) {
 		ResponseFormat struct {
 			JSONSchema *struct {
 				Schema struct {
-					Properties struct {
-						Reads *struct {
-							Items struct {
-								Enum []string `json:"enum"`
-							} `json:"items"`
-						} `json:"reads"`
-						Hypotheses *struct {
-							Items struct {
-								Properties struct {
-									Evidence struct {
-										Items struct {
-											Enum []string `json:"enum"`
-										} `json:"items"`
-									} `json:"evidence"`
-								} `json:"properties"`
-							} `json:"items"`
-						} `json:"hypotheses"`
-					} `json:"properties"`
+					Properties map[string]json.RawMessage `json:"properties"`
 				} `json:"schema"`
 			} `json:"json_schema"`
 		} `json:"response_format"`
@@ -109,40 +152,84 @@ func parseRequest(body []byte) (requestInfo, error) {
 	if js == nil {
 		return requestInfo{}, errors.New("the request has no json_schema")
 	}
-	var info requestInfo
 	props := js.Schema.Properties
-	switch {
-	case props.Reads != nil && props.Hypotheses == nil:
-		info.step, info.enum = StepReads, props.Reads.Items.Enum
-	case props.Hypotheses != nil && props.Reads == nil:
-		info.step, info.enum = StepHypotheses, props.Hypotheses.Items.Properties.Evidence.Items.Enum
+	names := make([]string, 0, len(props))
+	for name := range props {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var info requestInfo
+	var ids idEnum
+	var texts citing
+	var err error
+	switch strings.Join(names, ",") {
+	case "reads":
+		info.step, err = StepReads, json.Unmarshal(props["reads"], &ids)
+	case "done,reads":
+		info.step, err = StepPlan, json.Unmarshal(props["reads"], &ids)
+	case "hypotheses":
+		info.step, err = StepHypotheses, json.Unmarshal(props["hypotheses"], &texts)
+	case "hypotheses,ruledOut":
+		info.step, err = StepConclude, json.Unmarshal(props["hypotheses"], &texts)
+	case "answer,evidence":
+		info.step, err = StepAnswer, json.Unmarshal(props["evidence"], &ids)
 	default:
 		return requestInfo{}, errUnknownSchema
 	}
-	prefix := strings.TrimSuffix(layoutDecision, "%s\n")
+	if err != nil {
+		return requestInfo{}, errUnknownSchema
+	}
+	info.enum = append(ids.Items.Enum, texts.Items.Properties.Evidence.Items.Enum...)
 	for _, m := range req.Messages {
-		if m.Role != "user" {
-			continue
-		}
-		for _, line := range strings.Split(m.Content, "\n") {
-			if rest, ok := strings.CutPrefix(line, prefix); ok {
-				info.decision = rest
-				return info, nil
-			}
+		if m.Role == "user" {
+			info.alert, info.decision, info.round = parseUser(m.Content, info.step == StepPlan)
+			break
 		}
 	}
 	return info, nil
 }
 
-// recorded is an Exchange indexed for matching.
-type recorded struct {
-	step, decision string
-	answerIDs      []string // every ID the recorded answer names
-	response       []byte
+// parseUser reads the alert's name and the decision from the first line of a
+// user message that holds each and, for a plan request, the round from its
+// first line. What is not found is "" or 0. No text from outside can start a
+// line of the message, so these are the lines the operator wrote. The name
+// ends at the last " on " of the alert line: a service name holds no space.
+func parseUser(content string, plan bool) (alert, decision string, round int) {
+	layout := strings.Split(layoutAlert, "%s") // "Alert: ", " on ", …
+	decisionPrefix := strings.TrimSuffix(layoutDecision, "%s\n")
+	lines := strings.Split(content, "\n")
+	if plan {
+		var last int
+		if n, err := fmt.Sscanf(lines[0], strings.TrimSuffix(layoutRound, "\n"), &round, &last); n != 2 || err != nil {
+			round = 0
+		}
+	}
+	var haveAlert, haveDecision bool
+	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, layout[0]); ok && !haveAlert {
+			haveAlert = true
+			if i := strings.LastIndex(rest, layout[1]); i >= 0 {
+				alert = rest[:i]
+			}
+		}
+		if rest, ok := strings.CutPrefix(line, decisionPrefix); ok && !haveDecision {
+			haveDecision, decision = true, rest
+		}
+	}
+	return alert, decision, round
 }
 
-// parseExchange indexes an Exchange: its request's step and decision and the
-// IDs its answer names. It fails when the request or the answer cannot be read.
+// recorded is an Exchange indexed for matching.
+type recorded struct {
+	requestInfo          // of the recorded request
+	answerIDs   []string // every ID the recorded answer names
+	response    []byte
+}
+
+// parseExchange indexes an Exchange: what its request says and the IDs its
+// answer names. It fails when the request or the answer cannot be read, and
+// when a request of the agent lacks the alert line or a plan request its
+// round.
 func parseExchange(ex Exchange) (recorded, error) {
 	info, err := parseRequest(ex.Request)
 	if err != nil {
@@ -154,40 +241,41 @@ func parseExchange(ex Exchange) (recorded, error) {
 	if ex.Step != info.step {
 		return recorded{}, fmt.Errorf("step is %q but the request is a %q request", ex.Step, info.step)
 	}
+	if info.agent() && info.alert == "" {
+		return recorded{}, errors.New("recorded request has no alert line")
+	}
+	if info.step == StepPlan && info.round < 1 {
+		return recorded{}, errors.New("recorded request has no round line")
+	}
 	var cr completionResponse
 	if err := json.Unmarshal(ex.Response, &cr); err != nil || len(cr.Choices) == 0 || cr.Choices[0].Message.Content == nil {
 		return recorded{}, errors.New("recorded response has no message content")
 	}
-	var ids []string
-	content := *cr.Choices[0].Message.Content
-	switch info.step {
-	case StepReads:
-		var a struct {
-			Reads []string `json:"reads"`
-		}
-		if err := json.Unmarshal([]byte(content), &a); err != nil {
-			return recorded{}, fmt.Errorf("recorded answer: %w", err)
-		}
-		ids = a.Reads
-	case StepHypotheses:
-		var a struct {
-			Hypotheses []Hypothesis `json:"hypotheses"`
-		}
-		if err := json.Unmarshal([]byte(content), &a); err != nil {
-			return recorded{}, fmt.Errorf("recorded answer: %w", err)
-		}
-		for _, h := range a.Hypotheses {
-			ids = append(ids, h.Evidence...)
-		}
+	// Every shape the client asks for, read at once: a step's answer holds
+	// only its own fields.
+	var a struct {
+		Reads      []string     `json:"reads"`
+		Hypotheses []Hypothesis `json:"hypotheses"`
+		RuledOut   []Hypothesis `json:"ruledOut"`
+		Evidence   []string     `json:"evidence"`
 	}
-	return recorded{step: info.step, decision: info.decision, answerIDs: ids, response: ex.Response}, nil
+	if err := json.Unmarshal([]byte(*cr.Choices[0].Message.Content), &a); err != nil {
+		return recorded{}, fmt.Errorf("recorded answer: %w", err)
+	}
+	ids := append(a.Reads, a.Evidence...)
+	for _, h := range append(a.Hypotheses, a.RuledOut...) {
+		ids = append(ids, h.Evidence...)
+	}
+	return recorded{requestInfo: info, answerIDs: ids, response: ex.Response}, nil
 }
 
 // NewReplay serves recorded answers instead of a model: POST /chat/completions
 // and GET /healthz. A request is matched by step (from its schema) and the
-// decision line of its message; the recording with the same step and decision
-// is answered, unchanged, only if every ID in the recorded answer is in the
-// request's enum. Anything else gets 422 naming the step and decision, and a
+// decision line of its message, and a request of the agent also by the
+// alert's name and, for a plan, the round. The recording that matches is
+// answered, unchanged, only if every ID in the recorded answer is in the
+// request's enum. Measured values are never compared: live ones differ from
+// the recorded ones. Anything else gets 422 naming what was matched on, and a
 // body that is not JSON or has no json_schema gets 400. Request bodies are
 // never logged. NewReplay expects recordings as LoadRecordings returns them;
 // an exchange that cannot be indexed is skipped with a warning naming its
@@ -225,26 +313,25 @@ func NewReplay(rec []Exchange) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		key := info.key()
 		for _, c := range index {
-			if c.step != info.step || c.decision != info.decision {
+			if c.key() != key {
 				continue
 			}
 			if !allIn(c.answerIDs, info.enum) {
-				slog.Info("advisor replay", "step", info.step, "decision", info.decision,
-					"status", http.StatusUnprocessableEntity, "error", "recorded answer names an ID the request does not offer")
-				http.Error(w, fmt.Sprintf("the recorded answer for step %q, decision %q names an ID the request does not offer",
-					info.step, info.decision), http.StatusUnprocessableEntity)
+				slog.Info("advisor replay", append(info.attrs(),
+					"status", http.StatusUnprocessableEntity, "error", "recorded answer names an ID the request does not offer")...)
+				http.Error(w, fmt.Sprintf("the recorded answer for %s names an ID the request does not offer", info),
+					http.StatusUnprocessableEntity)
 				return
 			}
-			slog.Info("advisor replay", "step", info.step, "decision", info.decision, "status", http.StatusOK)
+			slog.Info("advisor replay", append(info.attrs(), "status", http.StatusOK)...)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(c.response)
 			return
 		}
-		slog.Info("advisor replay", "step", info.step, "decision", info.decision,
-			"status", http.StatusUnprocessableEntity, "error", "no recording")
-		http.Error(w, fmt.Sprintf("no recorded answer for step %q, decision %q", info.step, info.decision),
-			http.StatusUnprocessableEntity)
+		slog.Info("advisor replay", append(info.attrs(), "status", http.StatusUnprocessableEntity, "error", "no recording")...)
+		http.Error(w, fmt.Sprintf("no recorded answer for %s", info), http.StatusUnprocessableEntity)
 	})
 	return mux
 }
