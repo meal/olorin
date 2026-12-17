@@ -81,7 +81,7 @@ missing.
 | `pods.crashLooping` | Pods with a container waiting in `CrashLoopBackOff`. |
 | `pods.imagePullFailing` | Pods with a container waiting because its image cannot be pulled. |
 | `pods.oomKilled` | Pods with a container that was `OOMKilled` in the window. |
-| `rollout.ageSeconds` | Seconds from the creation of the Deployment's newest ReplicaSet to the end of the window. Missing without a ReplicaSet. |
+| `rollout.ageSeconds` | Seconds from the creation of the Deployment's newest ReplicaSet to the end of the window; one created after the window does not count. Missing without a ReplicaSet. |
 | `rollout.revisionsInWindow` | ReplicaSets of the Deployment created in the window. |
 | `hpa.currentReplicas` | Current replicas of the autoscaler that scales the Deployment. |
 | `hpa.desiredReplicas` | The replicas that autoscaler wants. |

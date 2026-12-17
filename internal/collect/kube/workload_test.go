@@ -483,12 +483,17 @@ func TestRollout(t *testing.T) {
 			replicaSet("demo-worker-3", ago(5*time.Minute), d),
 			replicaSet("demo-worker-4", win.End, d),
 		}, 0, 3},
-		// The read happens after the window closed: a rollout since then
-		// has no age yet and is not in the window.
+		// The read happens after the window closed: a rollout since then is
+		// not in the window, and the age is that of the newest ReplicaSet
+		// the window saw.
 		{"a rollout after the window", []client.Object{
 			replicaSet("demo-worker-1", ago(time.Hour), d),
 			replicaSet("demo-worker-2", win.End.Add(10*time.Second), d),
-		}, 0, 0},
+		}, 3600, 0},
+		// Never a zero that looks measured: nothing existed in the window.
+		{"only a rollout after the window", []client.Object{
+			replicaSet("demo-worker-1", win.End.Add(10*time.Second), d),
+		}, -1, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -320,13 +320,19 @@ func rollout(read string, created []time.Time, w evidence.Window) result {
 		}
 		return result{value: float64(n)}
 	}
-	if len(created) == 0 {
+	// A ReplicaSet created after the window closed (the read comes later)
+	// is not the window's: it has no age there, and a zero for it would
+	// look measured. The age is that of the newest one the window saw.
+	var newest time.Time
+	for _, at := range created {
+		if !at.After(w.End) && at.After(newest) {
+			newest = at
+		}
+	}
+	if newest.IsZero() {
 		return result{missing: true}
 	}
-	// A ReplicaSet created after the window closed (the read comes later)
-	// has no age yet.
-	newest := slices.MaxFunc(created, time.Time.Compare)
-	return result{value: max(0, w.End.Sub(newest).Seconds())}
+	return result{value: w.End.Sub(newest).Seconds()}
 }
 
 // hpa is what the reads use of the target's autoscaler.
