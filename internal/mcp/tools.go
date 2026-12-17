@@ -1,16 +1,20 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"strconv"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/meal/olorin/api/v1alpha1"
@@ -126,6 +130,132 @@ const listResult = `{
     "matched": {"type": "integer", "description": "How many incidents fit the filters; more than the rows when the limit cut the list."}
   }
 }`
+
+// refusal is what a client is told when a call fails: one of this package's
+// own sentences. Every error a tool returns is one, which is how checked
+// tells them from the SDK's errors.
+type refusal string
+
+func (r refusal) Error() string { return string(r) }
+
+// What a client is told about arguments a tool does not take as they are.
+// The sentences are fixed: they never repeat an argument or its name, which
+// may be as long and as hostile as the caller likes.
+const (
+	notAnObject  refusal = "the arguments must be a JSON object"
+	listTakes    refusal = toolList + " takes only phase, service and limit"
+	nameTakes    refusal = "the tool takes only name"
+	phaseMustBe  refusal = "phase must be Firing, Resolved or Superseded"
+	serviceMust  refusal = "service must be a string: the whole name of a service"
+	limitMustBe  refusal = "limit must be a whole number from 1 to 100"
+	nameMustBe   refusal = "name is required and must be a string: use a name that list_incidents returned"
+	notAName     refusal = "name is not the name of an incident: use a name that list_incidents returned"
+	listInvalid  refusal = "the arguments are not valid: " + toolList + " takes phase (Firing, Resolved or Superseded), service (a string) and limit (a whole number from 1 to 100)"
+	namedInvalid refusal = "the arguments are not valid: the tool takes name (a string), the name of an incident as list_incidents returns it"
+)
+
+// checked refuses the arguments of a tool call that do not fit the tool's
+// schema, before the SDK does. The SDK's own refusal quotes the value or the
+// argument name it refused, in full: megabytes, if the caller sent as much.
+// Whatever checkArguments lets through and the SDK still refuses is answered
+// with one sentence for the tool, so that no text of the SDK reaches the
+// client.
+func (s *server) checked(next sdk.MethodHandler) sdk.MethodHandler {
+	return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+		call, ok := req.(*sdk.CallToolRequest)
+		if method != "tools/call" || !ok || call.Params == nil {
+			return next(ctx, method, req)
+		}
+		tool := call.Params.Name
+		if tool != toolList && tool != toolBrief && tool != toolReport && tool != toolGet {
+			return next(ctx, method, req)
+		}
+		if err := checkArguments(tool, call.Params.Arguments); err != nil {
+			return toolError(err), nil
+		}
+		res, err := next(ctx, method, req)
+		if result, ok := res.(*sdk.CallToolResult); err == nil && ok && result != nil && result.IsError {
+			var ours refusal
+			if !errors.As(result.GetError(), &ours) {
+				s.log.V(1).Info("tool call refused by the SDK", "tool", tool)
+				if tool == toolList {
+					return toolError(listInvalid), nil
+				}
+				return toolError(namedInvalid), nil
+			}
+		}
+		return res, err
+	}
+}
+
+// toolError is a failed call as the client sees it.
+func toolError(err error) *sdk.CallToolResult {
+	res := &sdk.CallToolResult{}
+	res.SetError(err)
+	return res
+}
+
+// checkArguments says what is wrong with the arguments of a call to tool, as
+// its schema has it: nil when nothing is.
+func checkArguments(tool string, raw json.RawMessage) error {
+	args := map[string]json.RawMessage{}
+	if len(raw) > 0 {
+		// null leaves the map empty: no arguments.
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return notAnObject
+		}
+	}
+	if tool != toolList {
+		name, given := args["name"]
+		if len(args) > 1 || len(args) == 1 && !given {
+			return nameTakes
+		}
+		if _, ok := stringOf(name); !ok {
+			return nameMustBe
+		}
+		return nil
+	}
+	for key, value := range args {
+		switch key {
+		case "phase":
+			phase, ok := stringOf(value)
+			switch v1alpha1.IncidentPhase(phase) {
+			case "", v1alpha1.PhaseFiring, v1alpha1.PhaseResolved, v1alpha1.PhaseSuperseded:
+			default:
+				ok = false
+			}
+			if !ok {
+				return phaseMustBe
+			}
+		case "service":
+			if _, ok := stringOf(value); !ok {
+				return serviceMust
+			}
+		case "limit":
+			// As the schema counts: 20.0 is a whole number too.
+			n, err := strconv.ParseFloat(string(bytes.TrimSpace(value)), 64)
+			if err != nil || n != math.Trunc(n) || n < 1 || n > MaxLimit {
+				return limitMustBe
+			}
+		default:
+			return listTakes
+		}
+	}
+	return nil
+}
+
+// stringOf is the JSON string in raw, if it is one. null is not.
+func stringOf(raw json.RawMessage) (string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
 
 // describe is the tool as the client sees it. Every tool only reads, reads
 // the same thing when asked again, and reaches nothing but the incidents of
@@ -288,7 +418,7 @@ func (s *server) get(ctx context.Context, _ *sdk.CallToolRequest, in nameInput) 
 // reaches the store. The refusal does not repeat the argument.
 func checkName(name string) error {
 	if len(validation.IsDNS1123Subdomain(name)) > 0 {
-		return errors.New("name is not the name of an incident: use a name that list_incidents returned")
+		return notAName
 	}
 	return nil
 }
@@ -302,7 +432,7 @@ func (s *server) failure(tool, name string, err error) error {
 	} else {
 		s.log.Error(err, "tool call failed", "tool", tool, "incident", name, "told", told)
 	}
-	return errors.New(told)
+	return refusal(told)
 }
 
 // expected reports whether err is an answer rather than a fault: the
@@ -320,7 +450,7 @@ func explain(tool, name string, err error) string {
 	switch {
 	case errors.Is(err, investigate.ErrNoInvestigation):
 		return fmt.Sprintf("incident %q has no investigation yet, so there is no brief; %s and %s still describe it", name, toolReport, toolGet)
-	case apierrors.IsNotFound(err) && name != "":
+	case notFound(err, name):
 		return fmt.Sprintf("incident %q not found", name)
 	case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
 		return "the cluster does not serve Olorin's incidents (incidents.olorin.io)"
@@ -342,4 +472,23 @@ func explain(tool, name string, err error) string {
 		return fmt.Sprintf("the report of incident %q could not be rendered", name)
 	}
 	return fmt.Sprintf("incident %q could not be read", name)
+}
+
+// notFound reports whether err says that the incident called name does not
+// exist. A NotFound alone does not: the API server also answers one for a
+// resource it does not serve, and a client that had no reason to look the
+// resource up first passes that on. The API server's NotFound for an object
+// names the object in its details. client-go's own NotFound, made from a 404
+// that was not a status, names what was asked for too, and is told apart by
+// its cause: the response was not the one expected.
+func notFound(err error, name string) bool {
+	var status apierrors.APIStatus
+	if name == "" || !apierrors.IsNotFound(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	if details == nil || details.Name != name {
+		return false
+	}
+	return !apierrors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse)
 }

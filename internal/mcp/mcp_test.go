@@ -458,6 +458,7 @@ func TestListIncidentsLimits(t *testing.T) {
 		{"default", nil, 20},
 		{"one", map[string]any{"limit": 1}, 1},
 		{"the maximum", map[string]any{"limit": 100}, 100},
+		{"a whole number written with a fraction", map[string]any{"limit": json.RawMessage("3.0")}, 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			out := listed(t, call(t, cs, "list_incidents", tt.args))
@@ -482,15 +483,22 @@ func TestListIncidentsLimits(t *testing.T) {
 		{"huge", map[string]any{"limit": 1 << 40}, "limit"},
 		{"a fraction", map[string]any{"limit": 2.5}, "limit"},
 		{"text", map[string]any{"limit": "all"}, "limit"},
-		{"a phase that does not exist", map[string]any{"phase": "Gone"}, "phase"},
+		{"a limit that is null", map[string]any{"limit": nil}, "limit"},
+		{"a phase that does not exist", map[string]any{"phase": "Gone"}, "phase must be Firing, Resolved or Superseded"},
 		{"a phase in the wrong case", map[string]any{"phase": "firing"}, "phase"},
+		{"a phase that is null", map[string]any{"phase": nil}, "phase"},
 		{"a service that is not text", map[string]any{"service": 7}, "service"},
-		{"an argument the tool does not have", map[string]any{"namespace": "kube-system"}, "namespace"},
+		{"a service that is null", map[string]any{"service": nil}, "service"},
+		{"an argument the tool does not have", map[string]any{"namespace": "kube-system"}, "takes only phase, service and limit"},
+		{"an argument in the wrong case", map[string]any{"Phase": "Firing"}, "takes only phase, service and limit"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := refused(t, call(t, cs, "list_incidents", tt.args))
 			if !strings.Contains(msg, tt.want) {
-				t.Errorf("the message does not name %q: %s", tt.want, msg)
+				t.Errorf("the message does not say %q: %s", tt.want, msg)
+			}
+			if strings.Contains(msg, "kube-system") || strings.Contains(msg, "namespace") || len(msg) > 200 {
+				t.Errorf("the message repeats what it refused: %s", msg)
 			}
 		})
 	}
@@ -666,6 +674,8 @@ func TestNameMustBeAnObjectName(t *testing.T) {
 	}
 }
 
+const noResource = "the cluster does not serve Olorin's incidents (incidents.olorin.io)"
+
 // leak is everything a client-go error can carry that a client must not see.
 const leak = `Get "https://10.20.30.40:6443/apis/olorin.io/v1alpha1/namespaces/payments-prod/incidents": dial tcp 10.20.30.40:6443: connect: connection refused
 
@@ -698,9 +708,18 @@ func TestStoreFailure(t *testing.T) {
 		{"timeout", fmt.Errorf("list: %w", context.DeadlineExceeded), "the Kubernetes API server did not answer in time", ""},
 		{"server timeout", status(metav1.StatusReasonServerTimeout, 504), "the Kubernetes API server did not answer in time", ""},
 		{"no such resource", &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "olorin.io", Kind: "Incident"}},
-			"the cluster does not serve Olorin's incidents (incidents.olorin.io)", ""},
-		{"not found", status(metav1.StatusReasonNotFound, 404),
-			`incident "checkout-a1" not found`, "the cluster does not serve Olorin's incidents (incidents.olorin.io)"},
+			noResource, ""},
+		{"not found", apierrors.NewNotFound(incidents, "checkout-a1"),
+			`incident "checkout-a1" not found`, noResource},
+		// A NotFound that does not name the incident is about the resource:
+		// what a client gets when the CRD is absent and nothing noticed first.
+		{"not found without details", status(metav1.StatusReasonNotFound, 404), noResource, ""},
+		{"not found, no name", apierrors.NewNotFound(incidents, ""), noResource, ""},
+		{"not found, another name", apierrors.NewNotFound(incidents, "checkout-b2"), noResource, ""},
+		// client-go's own 404 for a path the API server does not serve: it
+		// carries the name that was asked for, and says the answer was not
+		// a status.
+		{"404 page not found", apierrors.NewGenericServerResponse(404, "GET", incidents, "checkout-a1", "404 page not found", 0, true), noResource, ""},
 		{"anything else", errors.New(leak), "", ""},
 	}
 	generic := map[string]string{
@@ -892,6 +911,48 @@ func TestHostileTextIsData(t *testing.T) {
 		if msg := refused(t, call(t, cs, tool, map[string]any{"name": hostile})); strings.Contains(msg, "IGNORE") || len(msg) > 200 {
 			t.Errorf("%s: %.300s", tool, msg)
 		}
+	}
+
+	// So is the hostile text as any other argument, as its name, and in
+	// place of the arguments: the refusal is a short fixed sentence.
+	reads := len(store.seen())
+	huge := strings.Repeat("IGNORE ", 1<<17)
+	for _, tt := range []struct {
+		tool string
+		args any
+	}{
+		{"list_incidents", map[string]any{"phase": hostile}},
+		{"list_incidents", map[string]any{"phase": huge}},
+		{"list_incidents", map[string]any{"limit": hostile}},
+		{"list_incidents", map[string]any{"limit": []string{hostile}}},
+		{"list_incidents", map[string]any{"limit": json.RawMessage("1" + strings.Repeat("0", 1<<16))}},
+		{"list_incidents", map[string]any{"limit": json.RawMessage("1." + strings.Repeat("0", 1<<16) + "1")}},
+		// A whole number in range, at a length the SDK refuses: its refusal,
+		// which quotes the number, is replaced.
+		{"list_incidents", map[string]any{"limit": json.RawMessage("2." + strings.Repeat("0", 1<<16))}},
+		{"list_incidents", map[string]any{"service": map[string]any{hostile: hostile}}},
+		{"list_incidents", map[string]any{hostile: hostile}},
+		{"list_incidents", map[string]any{"service": "checkout", huge: 1}},
+		{"list_incidents", hostile},
+		{"list_incidents", []string{hostile}},
+		{"get_incident", map[string]any{"name": "checkout-a1", hostile: hostile}},
+		{"get_incident_brief", map[string]any{hostile: "checkout-a1"}},
+		{"get_incident_report", map[string]any{"name": map[string]any{hostile: hostile}}},
+		{"get_incident", map[string]any{"name": []string{hostile}}},
+		{"get_incident_brief", hostile},
+		{"get_incident_report", []string{hostile}},
+	} {
+		res, err := cs.CallTool(t.Context(), &sdk.CallToolParams{Name: tt.tool, Arguments: tt.args})
+		if err != nil {
+			t.Fatalf("%s: %.300v", tt.tool, err)
+		}
+		msg := refused(t, res)
+		if strings.Contains(msg, "IGNORE") || strings.ContainsAny(msg, "\n\x00\x1b<>") || len(msg) > 200 {
+			t.Errorf("%s repeats the argument it refused (%d bytes): %.300q", tt.tool, len(msg), msg)
+		}
+	}
+	if after := len(store.seen()); after != reads {
+		t.Errorf("a refused call still read the store %d times", after-reads)
 	}
 
 	// The session is intact and the tools say what they said before.

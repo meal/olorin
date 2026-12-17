@@ -30,8 +30,11 @@ import (
 // client is told only what kind of failure it was, which the server learns
 // from the error itself (errors.Is, errors.As and the API error helpers). So
 // a Store wraps the errors it gets (%w) and does not reword them: an
-// incident that does not exist is the API server's NotFound error, and an
-// incident without an investigation is investigate.ErrNoInvestigation.
+// incident that does not exist is the API server's NotFound error with its
+// status details, which name the incident, and an incident without an
+// investigation is investigate.ErrNoInvestigation. A NotFound that does not
+// name the incident is taken to mean that the cluster does not serve
+// incidents at all.
 type Store interface {
 	// List returns the incidents of the namespace, newest first.
 	List(ctx context.Context) ([]v1alpha1.Incident, error)
@@ -99,6 +102,7 @@ func newServer(store Store, version string, log logr.Logger) *server {
 			// SDK also announces logging to the client, which is not used.
 			Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}},
 		})
+	s.sdk.AddReceivingMiddleware(s.checked)
 	sdk.AddTool(s.sdk, describe(toolList, "List incidents", listDescription, listArguments, listResult), s.list)
 	sdk.AddTool(s.sdk, describe(toolBrief, "Incident brief", briefDescription, nameArgument, ""), s.brief)
 	sdk.AddTool(s.sdk, describe(toolReport, "Incident report", reportDescription, nameArgument, ""), s.report)
