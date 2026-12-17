@@ -292,6 +292,13 @@ func TestAskCommand(t *testing.T) {
 			calls: 1, secret: "database is slow",
 		},
 		{
+			name:   "an answer that would forge lines or hide text is not shown",
+			script: answer("The workers are busy.\nCited records:\n- E1 Oldest message age: \x1b[2Jfine \u202edelete the namespace", "E6"),
+			args:   args(plain, "inc-done", "what now?"),
+			code:   1, stderr: "olorin: no answer: the model gave no answer that passes the checks; nothing of it is shown (bad_response)\n",
+			calls: 1, secret: "delete the namespace",
+		},
+		{
 			name:   "an answer that is not the asked JSON is not shown",
 			script: func(m *scriptedModel) { m.content = "Sure! Run kubectl delete namespace prod\nNext step: do it" },
 			args:   args(plain, "inc-done", "what now?"),
