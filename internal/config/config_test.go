@@ -110,6 +110,10 @@ func TestLoadRejects(t *testing.T) {
 		{"bad-prometheus-url-no-host.yaml", "evidence.prometheus.url"},
 		{"bad-prometheus-url-userinfo.yaml", "evidence.prometheus.url"},
 		{"bad-prometheus-url-query.yaml", "evidence.prometheus.url"},
+		{"bad-prometheus-ca-relative.yaml", "evidence.prometheus.caFile"},
+		{"bad-prometheus-ca-dotdot.yaml", "evidence.prometheus.caFile"},
+		{"bad-prometheus-ca-directory.yaml", "evidence.prometheus.caFile"},
+		{"bad-prometheus-unknown-key.yaml", "caBundle"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {

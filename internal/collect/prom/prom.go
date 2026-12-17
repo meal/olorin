@@ -5,6 +5,7 @@ package prom
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,11 +17,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/tlsca"
 )
 
 const (
@@ -33,12 +36,23 @@ const (
 	maxDetail = 512
 )
 
-// Source reads catalogue queries from one Prometheus.
+// Source reads catalogue queries from one Prometheus. It is used through a
+// pointer and must not be copied after its first query.
 type Source struct {
-	URL          string        // base address, from configuration
-	TokenFile    string        // optional; read on every query
+	URL       string // base address, from configuration
+	TokenFile string // optional; read on every query
+	// CAFile is an optional PEM bundle of certificate authorities the
+	// server's certificate may be signed by, besides the system's. It is
+	// used only when Client is nil. A bundle that cannot be read, or holds
+	// no certificate, fails every query as unreachable. The first query
+	// that can read it builds the client, which is then kept: a bundle that
+	// changes later is not read again.
+	CAFile       string
 	Client       *http.Client  // nil: a client with sane dial/TLS timeouts
 	QueryTimeout time.Duration // 0: 5s
+
+	mu       sync.Mutex
+	caClient *http.Client // built from CAFile; nil until that succeeded
 }
 
 var _ evidence.LiveSource = (*Source)(nil)
@@ -58,12 +72,45 @@ func gridStart(w evidence.Window, step time.Duration) time.Time {
 	return w.End.Add(-steps * step)
 }
 
-// defaultClient has dial and TLS timeouts; the per-query context bounds the rest.
-var defaultClient = &http.Client{Transport: &http.Transport{
-	Proxy:               http.ProxyFromEnvironment,
-	DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-	TLSHandshakeTimeout: 5 * time.Second,
-}}
+// newClient returns a client with dial and TLS timeouts; the per-query
+// context bounds the rest. A nil tlsConfig trusts the system's authorities.
+func newClient(tlsConfig *tls.Config) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+		TLSClientConfig:     tlsConfig,
+	}}
+}
+
+// defaultClient is the client of a Source that has neither Client nor CAFile.
+var defaultClient = newClient(nil)
+
+// client returns the HTTP client to query with: Client when set, else the
+// default one, or with a CAFile one that differs from it only in also
+// trusting the bundle's authorities. A bundle that cannot be used is an
+// error, and the next query reads it again, so a bundle corrected in place
+// starts to work.
+func (s *Source) client() (*http.Client, error) {
+	if s.Client != nil {
+		return s.Client, nil
+	}
+	if s.CAFile == "" {
+		return defaultClient, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.caClient == nil {
+		// Only the TLS configuration of tlsca's transport is taken: the
+		// rest stays what the default client has.
+		t, err := tlsca.Transport(s.CAFile)
+		if err != nil {
+			return nil, err
+		}
+		s.caClient = newClient(t.TLSClientConfig)
+	}
+	return s.caClient, nil
+}
 
 // Collect runs the query over the window and reduces the series to one value.
 func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window) evidence.Evidence {
@@ -232,9 +279,9 @@ func (s *Source) fetch(ctx context.Context, expr string, w evidence.Window, tabl
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := s.Client
-	if client == nil {
-		client = defaultClient
+	client, err := s.client()
+	if err != nil {
+		return nil, fail(evidence.ClassUnreachable, "%v", err)
 	}
 	c := *client // never follow a redirect: the address is configuration only
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

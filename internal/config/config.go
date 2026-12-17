@@ -174,17 +174,22 @@ type Source struct {
 // file is the on-disk shape; retention is a string so a bad value is reported
 // by field name.
 type file struct {
-	Retention        string   `yaml:"retention"`
-	MaxOpenIncidents int      `yaml:"maxOpenIncidents"`
-	Sources          []Source `yaml:"sources"`
-	Evidence         *struct {
-		Prometheus *Prometheus `yaml:"prometheus"`
-	} `yaml:"evidence"`
-	Advisor *advisorFile `yaml:"advisor"`
-	Triage  *triageFile  `yaml:"triage"`
+	Retention        string        `yaml:"retention"`
+	MaxOpenIncidents int           `yaml:"maxOpenIncidents"`
+	Sources          []Source      `yaml:"sources"`
+	Evidence         *evidenceFile `yaml:"evidence"`
+	Advisor          *advisorFile  `yaml:"advisor"`
+	Triage           *triageFile   `yaml:"triage"`
 	// Slack is decoded on its own (see slackBlock), so that nothing wrong
 	// inside it fails the load of the file.
 	Slack yaml.Node `yaml:"slack"`
+}
+
+// evidenceFile is the on-disk evidence block. The on-disk blocks are named
+// types because the decoder names the type in its errors: an unknown key
+// then reads "not found in type config.evidenceFile", not a struct literal.
+type evidenceFile struct {
+	Prometheus *Prometheus `yaml:"prometheus"`
 }
 
 // slackFile is the on-disk slack block. Its fields are strings.
@@ -197,16 +202,20 @@ type slackFile struct {
 // advisorFile is the on-disk advisor block; budget is a string so a bad value
 // is reported by field name.
 type advisorFile struct {
-	URL       string `yaml:"url"`
-	Model     string `yaml:"model"`
-	TokenFile string `yaml:"tokenFile"`
-	Budget    string `yaml:"budget"`
-	Reasoning struct {
-		Reads      string `yaml:"reads"`
-		Hypotheses string `yaml:"hypotheses"`
-	} `yaml:"reasoning"`
-	CAFile string     `yaml:"caFile"`
-	Agent  *agentFile `yaml:"agent"`
+	URL       string        `yaml:"url"`
+	Model     string        `yaml:"model"`
+	TokenFile string        `yaml:"tokenFile"`
+	Budget    string        `yaml:"budget"`
+	Reasoning reasoningFile `yaml:"reasoning"`
+	CAFile    string        `yaml:"caFile"`
+	Agent     *agentFile    `yaml:"agent"`
+}
+
+// reasoningFile is the on-disk advisor.reasoning block: the levels of the
+// two-step assessment. The agent's level is advisor.agent.reasoning.
+type reasoningFile struct {
+	Reads      string `yaml:"reads"`
+	Hypotheses string `yaml:"hypotheses"`
 }
 
 // agentFile is the on-disk advisor.agent block. The counts are pointers so
@@ -221,11 +230,16 @@ type agentFile struct {
 
 // triageFile is the on-disk triage block.
 type triageFile struct {
-	Enabled bool `yaml:"enabled"`
-	Logs    *struct {
-		Enabled   bool `yaml:"enabled"`
-		TailLines *int `yaml:"tailLines"`
-	} `yaml:"logs"`
+	Enabled bool            `yaml:"enabled"`
+	Logs    *triageLogsFile `yaml:"logs"`
+}
+
+// triageLogsFile is the on-disk triage.logs block. The count is a pointer
+// so that an explicit zero is rejected rather than read as "use the
+// default".
+type triageLogsFile struct {
+	Enabled   bool `yaml:"enabled"`
+	TailLines *int `yaml:"tailLines"`
 }
 
 // Load reads and validates the configuration at path. Every error names the
@@ -341,15 +355,16 @@ func (p *Prometheus) validate() error {
 	return CheckCAFile("evidence.prometheus.caFile", p.CAFile)
 }
 
-// CheckCAFile accepts "" (the system's authorities only) or an absolute,
-// clean file path. The file is read when the first connection is made, not
-// here. The error starts with field.
+// CheckCAFile accepts "" (the system's authorities only) or the absolute,
+// clean path of a file: no ".", ".." or empty element, and no trailing
+// slash, which would name a directory. The file is read when the first
+// connection is made, not here. The error starts with field.
 func CheckCAFile(field, p string) error {
 	if p == "" {
 		return nil
 	}
-	if !path.IsAbs(p) || path.Clean(p) != p {
-		return fmt.Errorf("%s: %q must be an absolute path without . or .. elements", field, p)
+	if !path.IsAbs(p) || path.Clean(p) != p || strings.HasSuffix(p, "/") {
+		return fmt.Errorf("%s: %q must be the absolute path of a file, without ., .. or empty elements and without a trailing slash", field, p)
 	}
 	return nil
 }

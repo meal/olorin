@@ -2,7 +2,16 @@ package prom
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +19,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,6 +335,28 @@ func failures() []failure {
 			t.Cleanup(srv.Close)
 			return &Source{URL: srv.URL}, context.Background()
 		}},
+		{"TLS certificate of an authority outside the bundle", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			srv, _ := serveTLS(t, 200, capture(t, "range-healthy.json"))
+			return &Source{URL: srv.URL, CAFile: bundle(t, otherAuthority(t))}, context.Background()
+		}},
+		{"CA bundle unreadable", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			srv, _ := serveTLS(t, 200, capture(t, "range-healthy.json"))
+			return &Source{URL: srv.URL, CAFile: filepath.Join(t.TempDir(), "absent.crt")}, context.Background()
+		}},
+		{"CA bundle without a certificate", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
+			srv, _ := serveTLS(t, 200, capture(t, "range-healthy.json"))
+			return &Source{URL: srv.URL, CAFile: bundleFile(t, []byte("not a certificate\n"))}, context.Background()
+		}},
+		{"timeout with a CA bundle", evidence.ClassTimeout, func(t *testing.T) (*Source, context.Context) {
+			release := make(chan struct{})
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+			t.Cleanup(func() { close(release); srv.Close() })
+			return &Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate()), QueryTimeout: 50 * time.Millisecond}, context.Background()
+		}},
+		{"http 500 with a CA bundle", evidence.ClassBadResponse, func(t *testing.T) (*Source, context.Context) {
+			srv, _ := serveTLS(t, 500, []byte(`{"status":"error"}`))
+			return &Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate())}, context.Background()
+		}},
 		{"empty token file", evidence.ClassUnreachable, func(t *testing.T) (*Source, context.Context) {
 			file := filepath.Join(t.TempDir(), "token")
 			if err := os.WriteFile(file, []byte(" \n"), 0o600); err != nil {
@@ -390,7 +423,10 @@ func TestFailureDetail(t *testing.T) {
 	details := map[string]string{
 		"http 401": "401", "http 403": "403", "http 404": "404", "http 500": "500",
 		"TLS certificate not trusted": "certificate", "empty token file": "empty",
-		"unreadable token": "token", "connection refused": "refused", "bad query": "400",
+		"TLS certificate of an authority outside the bundle": "certificate",
+		"CA bundle unreadable":                               "read CA file", "CA bundle without a certificate": "holds no PEM certificate",
+		"http 500 with a CA bundle": "500",
+		"unreadable token":          "token", "connection refused": "refused", "bad query": "400",
 		"multiple": "series",
 	}
 	w := windowEndingAt(time.Unix(1796318647, 0))
@@ -609,5 +645,352 @@ func TestTableObservedAtOfKeptRows(t *testing.T) {
 	}
 	if ev.ObservedAt.Unix() != end-30 {
 		t.Errorf("ObservedAt = %d, want %d (latest among the kept rows)", ev.ObservedAt.Unix(), end-30)
+	}
+}
+
+// The TLS tests below are constructed. Their Prometheus is a
+// net/http/httptest server: it presents that package's built-in certificate,
+// which is its own authority and which no system trusts.
+
+// serveTLS starts an https server that answers every request with status and
+// body, and counts the requests that reach its handler.
+func serveTLS(t *testing.T, status int, body []byte) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	hits := &atomic.Int32{}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // refused handshakes are expected
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, hits
+}
+
+// bundleFile writes content as a CA file and returns its path.
+func bundleFile(t *testing.T, content []byte) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(file, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func certPEM(certs ...*x509.Certificate) []byte {
+	var out []byte
+	for _, c := range certs {
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})...)
+	}
+	return out
+}
+
+// bundle writes the certificates as a PEM CA file and returns its path.
+func bundle(t *testing.T, certs ...*x509.Certificate) string {
+	t.Helper()
+	return bundleFile(t, certPEM(certs...))
+}
+
+// otherAuthority is a self-signed authority made here. No server presents a
+// certificate it signed.
+func otherAuthority(t *testing.T) *x509.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "another authority"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// unreachable fails the test unless ev is an unreachable error whose Detail
+// holds detail.
+func unreachable(t *testing.T, ev evidence.Evidence, detail string) {
+	t.Helper()
+	if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassUnreachable {
+		t.Errorf("got state %v class %q, want error/unreachable (%+v)", ev.State, ev.ErrorClass, ev)
+	}
+	if !strings.Contains(ev.Detail, detail) {
+		t.Errorf("Detail = %q, want the reason (containing %q)", ev.Detail, detail)
+	}
+}
+
+// healthy fails the test unless ev is the last value of range-healthy.json.
+func healthy(t *testing.T, ev evidence.Evidence) {
+	t.Helper()
+	if ev.State != evidence.StateAvailable || ev.Value != 109 || ev.ErrorClass != "" || ev.Detail != "" {
+		t.Errorf("got %+v, want available 109", ev)
+	}
+}
+
+// TestCAFile: a Prometheus whose certificate a private authority signed is
+// unreachable without that authority, answers with a bundle that holds it,
+// and stays unreachable with a bundle that holds only another.
+func TestCAFile(t *testing.T) {
+	srv, hits := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	collect := func(caFile string) evidence.Evidence {
+		return (&Source{URL: srv.URL, CAFile: caFile}).Collect(context.Background(), query("last"), target, w)
+	}
+
+	unreachable(t, collect(""), "certificate")
+	if n := hits.Load(); n != 0 {
+		t.Errorf("without the bundle %d requests reached the server, want 0", n)
+	}
+
+	healthy(t, collect(bundle(t, srv.Certificate())))
+	if n := hits.Load(); n != 1 {
+		t.Errorf("with the bundle %d requests reached the server, want 1", n)
+	}
+
+	unreachable(t, collect(bundle(t, otherAuthority(t))), "certificate")
+	if n := hits.Load(); n != 1 {
+		t.Errorf("with another authority's bundle a request reached the server (%d in total, want 1)", n)
+	}
+
+	healthy(t, collect(bundle(t, otherAuthority(t), srv.Certificate())))
+	if n := hits.Load(); n != 2 {
+		t.Errorf("with a bundle of two authorities %d requests reached the server in total, want 2", n)
+	}
+}
+
+// TestCAFileUnusable: a bundle that cannot be read, or holds no certificate,
+// makes every query unreachable with the reason in Detail, and no request is
+// sent: not over TLS and not to an http address either.
+func TestCAFileUnusable(t *testing.T) {
+	tlsSrv, tlsHits := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	var plainHits atomic.Int32
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainHits.Add(1)
+		_, _ = w.Write(capture(t, "range-healthy.json"))
+	}))
+	t.Cleanup(plainSrv.Close)
+	w := windowEndingAt(time.Unix(1796318647, 0))
+
+	absent := filepath.Join(t.TempDir(), "absent.crt")
+	dir := t.TempDir()
+	empty := bundleFile(t, nil)
+	text := bundleFile(t, []byte("-----BEGIN CERTIFICATE-----\nnot a certificate\n"))
+	for _, tc := range []struct{ name, file, detail string }{
+		{"absent file", absent, "read CA file: open " + absent},
+		{"directory", dir, "read CA file: read " + dir},
+		{"empty file", empty, "CA file " + empty + " holds no PEM certificate"},
+		{"no certificate", text, "CA file " + text + " holds no PEM certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, url := range []string{tlsSrv.URL, plainSrv.URL} {
+				s := &Source{URL: url, CAFile: tc.file}
+				for range 3 { // every query, not only the first
+					unreachable(t, s.Collect(context.Background(), query("last"), target, w), tc.detail)
+				}
+			}
+		})
+	}
+	if tlsHits.Load() != 0 || plainHits.Load() != 0 {
+		t.Errorf("%d https and %d http requests were sent with an unusable bundle, want none", tlsHits.Load(), plainHits.Load())
+	}
+}
+
+// TestCAFileBuiltOnce: the first query that can read the bundle builds the
+// client; later queries use that client and do not read the file again.
+func TestCAFileBuiltOnce(t *testing.T) {
+	srv, hits := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	file := bundle(t, srv.Certificate())
+	s := &Source{URL: srv.URL, CAFile: file}
+
+	healthy(t, s.Collect(context.Background(), query("last"), target, w))
+	first, err := s.client()
+	if err != nil || first == nil || first == defaultClient {
+		t.Fatalf("client() = %v, %v; want the client built from the bundle", first, err)
+	}
+
+	if err := os.WriteFile(file, []byte("no longer a bundle\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	healthy(t, s.Collect(context.Background(), query("last"), target, w))
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	healthy(t, s.Collect(context.Background(), query("last"), target, w))
+
+	if again, err := s.client(); err != nil || again != first {
+		t.Errorf("client() = %p, %v after three queries; want the first client %p", again, err, first)
+	}
+	if n := hits.Load(); n != 3 {
+		t.Errorf("%d requests reached the server, want 3", n)
+	}
+}
+
+// TestCAFileRepairedInPlace: a failed build is not kept. The next query
+// reads the file again, so a bundle corrected in its ConfigMap starts to
+// work without a restart of the operator.
+func TestCAFileRepairedInPlace(t *testing.T) {
+	srv, hits := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	file := bundleFile(t, []byte("not a certificate\n"))
+	s := &Source{URL: srv.URL, CAFile: file}
+
+	unreachable(t, s.Collect(context.Background(), query("last"), target, w), "holds no PEM certificate")
+	unreachable(t, s.Collect(context.Background(), query("last"), target, w), "holds no PEM certificate")
+	if err := os.WriteFile(file, certPEM(srv.Certificate()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	healthy(t, s.Collect(context.Background(), query("last"), target, w))
+	if n := hits.Load(); n != 1 {
+		t.Errorf("%d requests reached the server, want 1", n)
+	}
+}
+
+// TestCAFileOnlyWithoutClient: a Client that was set is used as it is; the
+// bundle is not read.
+func TestCAFileOnlyWithoutClient(t *testing.T) {
+	srv, _ := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	absent := filepath.Join(t.TempDir(), "absent.crt")
+
+	s := &Source{URL: srv.URL, CAFile: absent, Client: srv.Client()}
+	healthy(t, s.Collect(context.Background(), query("last"), target, w))
+
+	// The other way round: a Client that does not trust the server is not
+	// given the bundle's authorities.
+	s = &Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate()), Client: &http.Client{Transport: &http.Transport{}}}
+	unreachable(t, s.Collect(context.Background(), query("last"), target, w), "certificate")
+}
+
+// TestCAFileClientIsTheDefaultOne: the client built from a bundle differs
+// from the default client in the authorities it trusts and in nothing a
+// query depends on: the same timeouts, the same proxy rule, HTTP/1.1.
+func TestCAFileClientIsTheDefaultOne(t *testing.T) {
+	srv, _ := serveTLS(t, 200, nil)
+	c, err := (&Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate())}).client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", c.Transport)
+	}
+	def := defaultClient.Transport.(*http.Transport)
+	if got == def {
+		t.Fatal("the default client's transport was changed in place")
+	}
+	if def.TLSClientConfig != nil {
+		t.Errorf("the default client got a TLS configuration: %+v", def.TLSClientConfig)
+	}
+	if got.TLSClientConfig == nil || got.TLSClientConfig.RootCAs == nil || got.TLSClientConfig.InsecureSkipVerify {
+		t.Errorf("TLSClientConfig = %+v, want RootCAs and verification", got.TLSClientConfig)
+	}
+	if got.TLSHandshakeTimeout != def.TLSHandshakeTimeout || got.TLSHandshakeTimeout != 5*time.Second {
+		t.Errorf("TLSHandshakeTimeout = %v, want the default client's %v", got.TLSHandshakeTimeout, def.TLSHandshakeTimeout)
+	}
+	if got.Proxy == nil || got.DialContext == nil {
+		t.Error("the transport has no proxy rule or no dialer")
+	}
+	if got.ForceAttemptHTTP2 != def.ForceAttemptHTTP2 || got.Protocols != nil || def.Protocols != nil {
+		t.Errorf("ForceAttemptHTTP2 %v, Protocols %v; want the default client's %v, %v", got.ForceAttemptHTTP2, got.Protocols, def.ForceAttemptHTTP2, def.Protocols)
+	}
+	if got.MaxIdleConns != def.MaxIdleConns || got.MaxIdleConnsPerHost != def.MaxIdleConnsPerHost || got.MaxConnsPerHost != def.MaxConnsPerHost ||
+		got.IdleConnTimeout != def.IdleConnTimeout || got.ResponseHeaderTimeout != def.ResponseHeaderTimeout ||
+		got.DisableKeepAlives != def.DisableKeepAlives || got.DisableCompression != def.DisableCompression {
+		t.Errorf("connection settings differ from the default client's:\n got %+v\nwant %+v", got, def)
+	}
+	if c.Timeout != defaultClient.Timeout {
+		t.Errorf("Timeout = %v, want the default client's %v", c.Timeout, defaultClient.Timeout)
+	}
+
+	// A server that offers HTTP/2 (its own client is answered with it) is
+	// spoken to with HTTP/1.1, as the default client does.
+	h2 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	proto := func(c *http.Client) string {
+		t.Helper()
+		resp, err := c.Get(h2.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := proto(h2.Client()); got != "HTTP/2.0" {
+		t.Fatalf("the test server answered its own client with %s, want HTTP/2.0", got)
+	}
+	if got := proto(c); got != "HTTP/1.1" {
+		t.Errorf("the client built from a bundle spoke %s, want HTTP/1.1", got)
+	}
+}
+
+// TestCAFileNoRedirect: the client built from a bundle follows no redirect
+// either.
+func TestCAFileNoRedirect(t *testing.T) {
+	var otherHits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		_, _ = w.Write(capture(t, "range-healthy.json"))
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewTLSServer(http.RedirectHandler(other.URL, http.StatusFound))
+	t.Cleanup(srv.Close)
+
+	s := &Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate())}
+	ev := s.Collect(context.Background(), query("last"), target, windowEndingAt(time.Unix(1796318647, 0)))
+	if ev.State != evidence.StateError || ev.ErrorClass != evidence.ClassBadResponse {
+		t.Errorf("got %+v, want error/bad_response", ev)
+	}
+	if n := otherHits.Load(); n != 0 {
+		t.Errorf("the redirect was followed: %d requests reached the other server", n)
+	}
+}
+
+// TestCAFileConcurrent: queries may run at the same time, also the first
+// ones; they share one client.
+func TestCAFileConcurrent(t *testing.T) {
+	srv, hits := serveTLS(t, 200, capture(t, "range-healthy.json"))
+	w := windowEndingAt(time.Unix(1796318647, 0))
+	s := &Source{URL: srv.URL, CAFile: bundle(t, srv.Certificate())}
+
+	const n = 16
+	clients := make([]*http.Client, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			healthy(t, s.Collect(context.Background(), query("last"), target, w))
+			clients[i], _ = s.client()
+		})
+	}
+	wg.Wait()
+	for i, c := range clients {
+		if c == nil || c != clients[0] {
+			t.Errorf("query %d used client %p, want the one client %p", i, c, clients[0])
+		}
+	}
+	if got := hits.Load(); got != n {
+		t.Errorf("%d requests reached the server, want %d", got, n)
 	}
 }
