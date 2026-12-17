@@ -573,6 +573,21 @@ func TestWorkloadFindings(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a finding about the alert does not hide that the workload was not read", func(t *testing.T) {
+		b := triageBrief()
+		b.Triage = lose(healthy(), "", workload...)
+		b.Triage[11].Value = 2
+		b.Findings = triageFindings()[3:]
+		want := `
+- This alert has fired for this service before. \[T12\]
+  - T12 triage.earlier\_episodes: 2 episodes
+
+This list is not complete: triage could not read the workload. Not available: T1 (missing), T2 (missing).
+`
+		if got := section(t, render(t, triageIncident(), b), "Workload findings"); got != want {
+			t.Errorf("findings:\n%s\nwant:\n%s", got, want)
+		}
+	})
 	t.Run("triage did not run", func(t *testing.T) {
 		b := fullBrief()
 		b.Findings, b.Triage = nil, nil

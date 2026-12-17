@@ -244,7 +244,12 @@ func findings(b *brief.Brief) string {
 			lines = append(lines, item("  - ", id+" "+describe(b, e)+": "+what))
 		}
 	}
-	return strings.Join(lines, "\n")
+	out := strings.Join(lines, "\n")
+	// A finding about the alert's history is found without the workload.
+	if unread := unreadWorkload(b.Triage); unread != "" {
+		out += "\n\n" + esc("This list is not complete: triage could not read the workload. Not available: "+unread+".")
+	}
+	return out
 }
 
 // The triage records (spec, section 2) by what their absence means when
@@ -261,19 +266,14 @@ var (
 	countRecords = []string{"T3", "T6", "T8", "T12", "T13"}
 )
 
-// noFindings says what it means that triage, which ran, found nothing. That
-// is a result only for what was read: a workload that could not be read and
-// a read that failed are not a clean bill of health.
-func noFindings(triage []evidence.Evidence) string {
-	stored := map[string]evidence.Evidence{}
-	for _, e := range triage {
-		stored[e.ID] = e
-	}
+// unreadWorkload names the replica records that have no value, each with its
+// state. It is empty when the workload was read.
+func unreadWorkload(triage []evidence.Evidence) string {
 	var unread []string
 	for _, id := range replicaRecords {
-		e, ok := stored[id]
+		e := byID(triage, id)
 		switch {
-		case !ok:
+		case e.ID == "":
 			unread = append(unread, id+" (not stored)")
 		case e.State == evidence.StateError && e.ErrorClass != "":
 			unread = append(unread, id+" ("+string(e.State)+": "+e.ErrorClass+")")
@@ -281,9 +281,19 @@ func noFindings(triage []evidence.Evidence) string {
 			unread = append(unread, id+" ("+string(e.State)+")")
 		}
 	}
-	if len(unread) > 0 {
-		return esc("Triage could not read the workload, so that it found nothing says nothing about the workload. Not available: " +
-			strings.Join(unread, ", ") + ".")
+	return strings.Join(unread, ", ")
+}
+
+// noFindings says what it means that triage, which ran, found nothing. That
+// is a result only for what was read: a workload that could not be read and
+// a read that failed are not a clean bill of health.
+func noFindings(triage []evidence.Evidence) string {
+	if unread := unreadWorkload(triage); unread != "" {
+		return esc("Triage could not read the workload, so that it found nothing says nothing about the workload. Not available: " + unread + ".")
+	}
+	stored := map[string]bool{}
+	for _, e := range triage {
+		stored[e.ID] = true
 	}
 
 	var failed, empty []string
@@ -296,7 +306,7 @@ func noFindings(triage []evidence.Evidence) string {
 		}
 	}
 	for _, id := range countRecords {
-		if _, ok := stored[id]; !ok {
+		if !stored[id] {
 			empty = append(empty, id)
 		}
 	}
