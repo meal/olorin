@@ -23,13 +23,18 @@ const (
 	maxDetail  = 512      // bytes of server text kept in Error.Detail
 )
 
-// Reasoning holds the reasoning_effort sent with each step; "" omits the field.
-type Reasoning struct{ Reads, Hypotheses string }
+// Reasoning holds the reasoning_effort sent with each step; "" omits the
+// field. Agent is sent with every call of the agent and of Answer.
+type Reasoning struct{ Reads, Hypotheses, Agent string }
 
 // Client calls one OpenAI-compatible chat-completion API.
 type Client struct {
 	URL, Model, TokenFile string // URL is the API base, e.g. http://host:11434/v1
-	Reasoning             Reasoning
+	// CAFile is an optional PEM bundle of authorities the server's
+	// certificate may be signed by, besides the system's. It is used only
+	// when HTTP is nil.
+	CAFile    string
+	Reasoning Reasoning
 	// HTTP is the client to send with; nil means a default one. Redirects are
 	// never followed, whatever its policy.
 	HTTP *http.Client

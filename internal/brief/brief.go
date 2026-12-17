@@ -32,10 +32,39 @@ type Fact struct {
 	EvidenceRefs []string
 }
 
-// Hypothesis is an explanation with the evidence it rests on.
+// Hypothesis is an explanation with the evidence it rests on. Confidence is
+// set only on an agent's hypothesis: low, medium or high.
 type Hypothesis struct {
 	Text         string
 	EvidenceRefs []string
+	Confidence   string
+}
+
+// Finding is something triage found: a fixed sentence without numbers and
+// the triage records (T…) it follows from.
+type Finding struct {
+	Kind         string
+	Text         string
+	EvidenceRefs []string
+}
+
+// LogPattern is a group of similar log lines and the newest of them.
+type LogPattern struct {
+	Count  int
+	Sample string
+}
+
+// LogExcerpt is the reduced tail of one container's log. Its samples are
+// untrusted text.
+type LogExcerpt struct {
+	ID, Pod, Container string
+	Previous           bool
+	// Unavailable, when set, says why the log could not be read; Patterns
+	// is then empty.
+	Unavailable string
+	Lines       int
+	Truncated   bool
+	Patterns    []LogPattern
 }
 
 // Assessment is a language model's reading of the evidence. It is shown
@@ -48,6 +77,12 @@ type Assessment struct {
 	Unavailable string
 	Withheld    bool
 	Hypotheses  []Hypothesis
+	// Agent is set for an agent's assessment; Rounds is then how often it
+	// was asked for reads and RuledOut what it says the evidence speaks
+	// against.
+	Agent    bool
+	Rounds   int
+	RuledOut []Hypothesis
 }
 
 // Who asked for a record read for the assessment (Evidence.RequestedBy).
@@ -102,6 +137,14 @@ type Brief struct {
 	// replay's), TimelineTruncated or TimelineUnavailable.
 	TimelineState string
 	Evidence      []evidence.Evidence
+	// Findings, Triage and Logs are what triage stored: the findings, the
+	// triage records they cite (IDs T…, also resolvable through Evidence's
+	// rules) and the log excerpts (IDs L…). All empty without triage.
+	Findings []Finding
+	Triage   []evidence.Evidence
+	Logs     []LogExcerpt
+	// Run is the investigation's number when it is not the first.
+	Run int
 }
 
 // Timeline states other than complete.
