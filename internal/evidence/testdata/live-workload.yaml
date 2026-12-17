@@ -1,0 +1,48 @@
+# Every kind of entry a live catalogue may hold once the Kubernetes source
+# answers workload reads: file order is what WorkloadQueries keeps.
+queries:
+  - id: queue.depth
+    description: Queue depth
+    unit: messages
+    aggregate: last
+    source: prometheus
+    expr: sum(queue_depth{namespace="{{namespace}}",service="{{service}}"})
+  - id: worker.restarts
+    description: Container restarts
+    unit: restarts
+    aggregate: last
+    source: kubernetes
+    read: pods.restarts
+    shape: scalar
+  - id: worker.ready
+    description: Ready workers
+    unit: replicas
+    aggregate: last
+    source: kubernetes
+    read: deployment.readyReplicas
+  - id: worker.waiting
+    description: Pods waiting, by reason
+    unit: pods
+    aggregate: last
+    source: kubernetes
+    read: pods.waitingByReason
+    shape: table
+  - id: worker.events
+    description: Events about the workload, by reason
+    unit: events
+    aggregate: last
+    source: kubernetes
+    read: events.byReason
+    shape: table
+  - id: worker.rollout_age
+    description: Age of the newest rollout
+    unit: s
+    aggregate: last
+    source: kubernetes
+    read: rollout.ageSeconds
+  - id: worker.autoscaler_max
+    description: Autoscaler maximum
+    unit: replicas
+    aggregate: last
+    source: kubernetes
+    read: hpa.maxReplicas

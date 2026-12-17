@@ -1,0 +1,8 @@
+queries:
+  - id: worker.restarts
+    description: Container restarts
+    unit: restarts
+    aggregate: last
+    source: kubernetes
+    read: pods.restarts
+    shape: table

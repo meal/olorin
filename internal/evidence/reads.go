@@ -46,6 +46,7 @@ const (
 	// the target when the Deployment is its controller owner.
 	// ReadRolloutAge is the seconds from the creation of the newest
 	// ReplicaSet to the end of the window; missing without a ReplicaSet.
+	// A ReplicaSet created after the end of the window does not count.
 	ReadRolloutAge = "rollout.ageSeconds"
 	// ReadRolloutRevisionsInWindow counts the ReplicaSets created inside
 	// the window.

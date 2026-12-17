@@ -37,10 +37,10 @@ A top-level `queries` list. Each entry:
 | `description` | yes | The label of the value in a brief. No standalone number. |
 | `source` | yes | `prometheus` or `kubernetes`. |
 | `expr` | for `prometheus` | PromQL. May use `{{namespace}}`, `{{service}}` and `{{deployment}}`, and no other `{{...}}`. |
-| `read` | for `kubernetes` | One of `deployment.readyReplicas`, `deployment.desiredReplicas`, `deployment.updatedReplicas`, `deployment.unavailableReplicas`. |
+| `read` | for `kubernetes` | One of the reads listed under "Kubernetes reads" below, such as `deployment.readyReplicas` or `pods.restarts`. |
 | `maxAge` | no | How old the newest point may be before the value counts as missing. A duration; default `2m`. |
 | `shape` | no | `scalar` (default) or `table`. |
-| `by` | for `table` | The label whose values name the table's rows. |
+| `by` | for a `prometheus` `table` | The label whose values name the table's rows. A `kubernetes` table takes none: its read names the rows. |
 | `series` | no | Only for the offline replay's recorded fixtures. Leave it out. |
 
 An entry has `expr` or `read`, never both.
@@ -49,11 +49,59 @@ An entry has `expr` or `read`, never both.
 as the error `multiple_series` at incident time, and the playbook then
 proposes nothing.
 
-**Table queries** (`shape: table`, Prometheus only) return one row per value
-of the `by` label. A table has no single number, so it cannot be listed under
-a playbook's `evidence`, used in a condition or used as impact evidence. Its
-one use is as an `otherwise.query`: the thing to read next when a condition
-fails.
+**Table queries** (`shape: table`) return rows. A `prometheus` table has one
+row per value of its `by` label. A `kubernetes` table is one of the four reads
+that yield rows (below); it needs `shape: table` and takes no `by`, and no
+other `kubernetes` read may have `shape: table`. A table keeps its ten largest
+rows. A table has no single number, so it cannot be listed under a playbook's
+`evidence`, used in a condition or used as impact evidence. Its one use is as
+an `otherwise.query`: the thing to read next when a condition fails.
+
+### Kubernetes reads
+
+Every read is about the service's `deployment` in its `namespace`, as it is at
+the time of the read; `aggregate` and `maxAge` do not apply. The pods of the
+Deployment are the pods its selector matches that have not finished (phase
+neither `Succeeded` nor `Failed`). "In the window" means inside the time span
+the incident is investigated over. Without the Deployment every read is
+missing.
+
+| `read` | Value |
+| --- | --- |
+| `deployment.readyReplicas` | The Deployment's ready replicas. |
+| `deployment.desiredReplicas` | The replicas its spec asks for. |
+| `deployment.updatedReplicas` | The replicas already on the newest revision. |
+| `deployment.unavailableReplicas` | The replicas that are not available. |
+| `pods.total` | The number of pods. |
+| `pods.ready` | Pods whose `Ready` condition is true. |
+| `pods.notReady` | Pods whose `Ready` condition is not true. |
+| `pods.pending` | Pods in phase `Pending`. |
+| `pods.unschedulable` | Pods the scheduler could not place. |
+| `pods.restarts` | Container restarts, summed over the pods; init containers included. |
+| `pods.crashLooping` | Pods with a container waiting in `CrashLoopBackOff`. |
+| `pods.imagePullFailing` | Pods with a container waiting because its image cannot be pulled. |
+| `pods.oomKilled` | Pods with a container that was `OOMKilled` in the window. |
+| `rollout.ageSeconds` | Seconds from the creation of the Deployment's newest ReplicaSet to the end of the window; one created after the window does not count. Missing without a ReplicaSet. |
+| `rollout.revisionsInWindow` | ReplicaSets of the Deployment created in the window. |
+| `hpa.currentReplicas` | Current replicas of the autoscaler that scales the Deployment. |
+| `hpa.desiredReplicas` | The replicas that autoscaler wants. |
+| `hpa.maxReplicas` | The most replicas that autoscaler allows. |
+| `pods.waitingByReason` | Table: waiting reason, and the pods with a container waiting for it. |
+| `pods.terminatedByReason` | Table: termination reason, and the pods with a container that ended for it in the window. |
+| `pods.restartsByPod` | Table: pod name, and its restarts, for the pods that have any. |
+| `events.byReason` | Table: event reason, and how often it occurred, for the events about the Deployment, its ReplicaSets and its pods in the window. |
+
+A count of nothing is a measured zero. What cannot be counted is missing: a
+table without rows, the `hpa.` reads without an autoscaler. Several
+autoscalers for one Deployment are the error `multiple_series`. A namespace
+with more objects than the operator pages through (two thousand of a kind) is
+the error `bad_response`, never a count of a part.
+
+The `pods.`, `rollout.` and `hpa.` reads need triage (`triage.enabled` in the
+operator configuration): the chart grants the permission to list pods,
+ReplicaSets and autoscalers only with it. A catalogue that uses one of them
+without triage stops the operator at start and fails `olorin validate`. The
+`deployment.` reads and `events.byReason` need nothing more.
 
 **Placeholders** are replaced as plain text with the service's `name`,
 `namespace` and `deployment` from the operator configuration. Nothing from
@@ -180,6 +228,10 @@ system.
 | `which a brief may only print as a measurement` | A standalone number in a description, statement or hypothesis. |
 | `unknown placeholder` or `is not part of {{namespace}}` | Braces in an `expr` other than the three placeholders. |
 | `source prometheus needs expr`, `source kubernetes needs read`, `no source` | The entry does not say where it is answered from. |
+| `unknown read` | `read` is not one of the Kubernetes reads. |
+| `yields rows and needs shape: table` | One of the four table reads without `shape: table`. |
+| `needs a read that yields rows` | `shape: table` on a `kubernetes` read that is one number. |
+| `names its own rows and takes no by` | `by` on a `kubernetes` table. Remove it. |
 | `matches both playbook` | Two playbooks for the same alert and service. |
 | `can never be applied` | `action.target` is not the configured target of the service. |
 | `would be ignored` | A playbook file named `.yml`. Rename it to `.yaml`. |

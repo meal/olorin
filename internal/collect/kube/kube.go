@@ -1,6 +1,8 @@
-// Package kube answers catalogue queries from a Deployment's state and lists
-// the Kubernetes events about it. It only ever reads: a get of one Deployment
-// and a list of Events in the target namespace.
+// Package kube answers catalogue queries from the state of a target workload
+// (its Deployment, pods, ReplicaSets, autoscaler and events) and lists the
+// Kubernetes events about it. It only ever reads: a get of one Deployment and
+// lists of Pods, ReplicaSets, HorizontalPodAutoscalers and Events in the
+// target namespace.
 package kube
 
 import (
@@ -23,8 +25,8 @@ import (
 )
 
 const (
-	// listLimit is the page size of the event list; maxPages bounds how many
-	// pages Timeline follows (2,000 events).
+	// listLimit is the page size of every list; maxPages bounds how many
+	// pages of one list are followed (2,000 objects).
 	listLimit = 200
 	maxPages  = 10
 	// MaxEvents is the most events Timeline returns.
@@ -41,7 +43,11 @@ const (
 // the namespace holds more events than Timeline is willing to page through.
 var ErrTruncated = errors.New("event list truncated: more events than the page cap allows")
 
-// Source reads the Deployment of a target and events about it.
+// errMorePages is returned by list when the page cap is reached with pages
+// still to come.
+var errMorePages = errors.New("more pages than the page cap allows")
+
+// Source reads the workload of a target and events about it.
 type Source struct {
 	Reader client.Reader    // uncached: straight from the API server
 	Now    func() time.Time // nil: time.Now
@@ -60,8 +66,10 @@ func (s *Source) now() time.Time {
 	return time.Now()
 }
 
-// Collect reads one number from the target Deployment. The query's aggregate
-// does not apply: there is exactly one current value.
+// Collect answers one read (evidence.KubernetesReads) about the target. The
+// Deployment is read first: without it every read is missing. The query's
+// aggregate does not apply: there is exactly one current state, observed at
+// the time of the read.
 func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Target, w evidence.Window) evidence.Evidence {
 	ev := evidence.Evidence{
 		Source:  evidence.SourceKubernetes,
@@ -76,8 +84,7 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 		return ev
 	}
 
-	read, ok := reads[q.Read]
-	if !ok {
+	if !evidence.IsKubernetesRead(q.Read) {
 		return fail(evidence.ClassBadQuery, "unknown read "+strconv.Quote(q.Read))
 	}
 	var d appsv1.Deployment
@@ -89,16 +96,28 @@ func (s *Source) Collect(ctx context.Context, q evidence.Query, t evidence.Targe
 	case err != nil:
 		return fail(errorClass(ctx, err), err.Error())
 	}
-	ev.State, ev.Value, ev.ObservedAt = evidence.StateAvailable, float64(read(&d)), s.now()
+	a, err := s.answer(ctx, q.Read, &d, t, w)
+	var f *failure
+	switch {
+	case errors.As(err, &f):
+		return fail(f.class, f.detail)
+	case err != nil:
+		return fail(errorClass(ctx, err), err.Error())
+	case a.missing:
+		ev.State = evidence.StateMissing
+		return ev
+	}
+	ev.State, ev.ObservedAt = evidence.StateAvailable, s.now()
+	ev.Value, ev.Rows, ev.Truncated = a.value, a.rows, a.truncated
 	return ev
 }
 
-// reads maps a catalogue read to the Deployment field it names.
-var reads = map[string]func(*appsv1.Deployment) int32{
-	"deployment.readyReplicas":       func(d *appsv1.Deployment) int32 { return d.Status.ReadyReplicas },
-	"deployment.updatedReplicas":     func(d *appsv1.Deployment) int32 { return d.Status.UpdatedReplicas },
-	"deployment.unavailableReplicas": func(d *appsv1.Deployment) int32 { return d.Status.UnavailableReplicas },
-	"deployment.desiredReplicas": func(d *appsv1.Deployment) int32 {
+// deploymentFields maps a Deployment read to the field it names.
+var deploymentFields = map[string]func(*appsv1.Deployment) int32{
+	evidence.ReadDeploymentReady:       func(d *appsv1.Deployment) int32 { return d.Status.ReadyReplicas },
+	evidence.ReadDeploymentUpdated:     func(d *appsv1.Deployment) int32 { return d.Status.UpdatedReplicas },
+	evidence.ReadDeploymentUnavailable: func(d *appsv1.Deployment) int32 { return d.Status.UnavailableReplicas },
+	evidence.ReadDeploymentDesired: func(d *appsv1.Deployment) int32 {
 		if d.Spec.Replicas == nil {
 			return 1 // the API server's default
 		}
@@ -136,6 +155,53 @@ type Event struct {
 // followed. If more remain, the events found so far are returned together
 // with ErrTruncated (test with errors.Is). Any other failure returns no events.
 func (s *Source) Timeline(ctx context.Context, t evidence.Target, w evidence.Window) ([]Event, error) {
+	var out []Event
+	err := s.events(ctx, t, w, func(e *corev1.Event, at time.Time) {
+		out = append(out, Event{
+			Time:    at,
+			Type:    clean(e.Type, maxType),
+			Object:  clean(e.InvolvedObject.Kind+"/"+e.InvolvedObject.Name, maxObject),
+			Reason:  clean(e.Reason, maxReason),
+			Message: clean(e.Message, MaxMessage),
+		})
+	})
+	if err != nil && !errors.Is(err, errMorePages) {
+		return nil, err
+	}
+	slices.SortStableFunc(out, func(a, b Event) int { return a.Time.Compare(b.Time) })
+	out = out[max(0, len(out)-MaxEvents):]
+	if err != nil {
+		return out, ErrTruncated
+	}
+	return out, nil
+}
+
+// events hands visit every event about the target whose time lies in w
+// (bounds included), with that time, in the order the API server lists them.
+// It is the one reading of the event list: the timeline and the
+// events.byReason table are both made from it. The error is list's.
+func (s *Source) events(ctx context.Context, t evidence.Target, w evidence.Window, visit func(e *corev1.Event, at time.Time)) error {
+	return list(ctx, s, func(l *corev1.EventList) {
+		for i := range l.Items {
+			e := &l.Items[i]
+			if !about(e.InvolvedObject, t.Deployment) {
+				continue
+			}
+			if at := eventTime(e); inWindow(at, w) {
+				visit(e, at)
+			}
+		}
+	}, client.InNamespace(t.Namespace))
+}
+
+// list reads the objects of one kind page by page, 200 a page, and hands
+// each page to visit. At most 10 pages are followed: when more remain, list
+// returns errMorePages after the pages it has visited. Any other error is the
+// reader's, and what was visited before it is not the whole list either.
+func list[T any, L interface {
+	*T
+	client.ObjectList
+}](ctx context.Context, s *Source, visit func(L), opts ...client.ListOption) error {
 	limit, pages := s.pageLimit, s.pages
 	if limit <= 0 {
 		limit = listLimit
@@ -143,47 +209,25 @@ func (s *Source) Timeline(ctx context.Context, t evidence.Target, w evidence.Win
 	if pages <= 0 {
 		pages = maxPages
 	}
-	var out []Event
 	var token string
-	truncated := false
 	for page := 1; ; page++ {
-		var list corev1.EventList
-		opts := []client.ListOption{client.InNamespace(t.Namespace), client.Limit(limit), client.Continue(token)}
-		if err := s.Reader.List(ctx, &list, opts...); err != nil {
-			return nil, err
+		l := L(new(T))
+		if err := s.Reader.List(ctx, l, append(slices.Clone(opts), client.Limit(limit), client.Continue(token))...); err != nil {
+			return err
 		}
-		for i := range list.Items {
-			e := &list.Items[i]
-			if !about(e.InvolvedObject, t.Deployment) {
-				continue
-			}
-			at := eventTime(e)
-			if at.IsZero() || at.Before(w.Start) || at.After(w.End) {
-				continue
-			}
-			out = append(out, Event{
-				Time:    at,
-				Type:    clean(e.Type, maxType),
-				Object:  clean(e.InvolvedObject.Kind+"/"+e.InvolvedObject.Name, maxObject),
-				Reason:  clean(e.Reason, maxReason),
-				Message: clean(e.Message, MaxMessage),
-			})
-		}
-		token = list.Continue
-		if token == "" {
-			break
+		visit(l)
+		if token = l.GetContinue(); token == "" {
+			return nil
 		}
 		if page == pages {
-			truncated = true
-			break
+			return errMorePages
 		}
 	}
-	slices.SortStableFunc(out, func(a, b Event) int { return a.Time.Compare(b.Time) })
-	out = out[max(0, len(out)-MaxEvents):]
-	if truncated {
-		return out, ErrTruncated
-	}
-	return out, nil
+}
+
+// inWindow reports whether at is set and lies in w, bounds included.
+func inWindow(at time.Time, w evidence.Window) bool {
+	return !at.IsZero() && !at.Before(w.Start) && !at.After(w.End)
 }
 
 // about reports whether o is the Deployment, or a ReplicaSet or Pod it owns by name.

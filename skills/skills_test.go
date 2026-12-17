@@ -209,10 +209,18 @@ func TestTheReferenceListsEveryAllowedValue(t *testing.T) {
 		{"aggregate", []string{"first", "last", "min", "max", "avg", "sum", "median", "count", "mean", "rate"}, func(v string) (string, string) {
 			return swap(queries, "aggregate: avg", "aggregate: "+v), pb
 		}},
-		{"read", []string{
-			"deployment.readyReplicas", "deployment.desiredReplicas", "deployment.updatedReplicas",
-			"deployment.unavailableReplicas", "deployment.availableReplicas", "deployment.replicas",
-		}, func(v string) (string, string) {
+		// Every read the Kubernetes source answers, and some it does not. A
+		// read that yields rows cannot stand in for the example's scalar (a
+		// playbook lists that one as evidence), so it is tried as an entry of
+		// its own, with the shape such a read needs.
+		{"read", append(evidence.KubernetesReads(),
+			"deployment.availableReplicas", "deployment.replicas", "pods.running", "pods.byPhase",
+			"hpa.minReplicas", "rollout.revision", "events.byType",
+		), func(v string) (string, string) {
+			if evidence.IsTableRead(v) {
+				return strings.TrimRight(queries, "\n") + "\n  - id: api.probe\n    unit: pods\n    aggregate: last\n" +
+					"    description: Probe\n    source: kubernetes\n    read: " + v + "\n    shape: table\n", pb
+			}
 			return swap(queries, "read: deployment.readyReplicas", "read: "+v), pb
 		}},
 		{"op", []string{"==", ">=", "<=", ">", "<", "!=", "=", "=~"}, func(v string) (string, string) {
