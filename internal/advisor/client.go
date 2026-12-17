@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/tlsca"
 )
 
 // Size limits on an answer.
@@ -38,8 +40,8 @@ type Client struct {
 	// HTTP is the client to send with; nil means a default one. Redirects are
 	// never followed, whatever its policy.
 	HTTP *http.Client
-	// OnUsage, when set, is called with the step (StepReads or
-	// StepHypotheses) and the token counts of every response that reports
+	// OnUsage, when set, is called with the step (StepReads, StepHypotheses
+	// or one of the agent's) and the token counts of every response that reports
 	// them, whether or not its answer then passes the checks.
 	OnUsage func(step string, promptTokens, completionTokens int)
 }
@@ -164,6 +166,13 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 	client := c.HTTP
 	if client == nil {
 		client = http.DefaultClient
+		if c.CAFile != "" {
+			t, err := caTransport(c.CAFile)
+			if err != nil {
+				return nil, fail(evidence.ClassUnreachable, "%v", err)
+			}
+			client = &http.Client{Transport: t}
+		}
 	}
 	hc := *client // never follow a redirect: the address is configuration only
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -219,6 +228,33 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 		return nil, fail(evidence.ClassBadResponse, "message content has data after the answer: %s", cut([]byte(content)))
 	}
 	return &exchange{request: body, response: raw}, nil
+}
+
+// caTransports holds the transport built for each CA file path, so that
+// calls share its connections. A file that could not be used is not kept: the
+// next call reads it again.
+var caTransports struct {
+	sync.Mutex
+	byPath map[string]*http.Transport
+}
+
+// caTransport returns the transport that also trusts the authorities in
+// caFile, built once per path: a file that changes later is not read again.
+func caTransport(caFile string) (*http.Transport, error) {
+	caTransports.Lock()
+	defer caTransports.Unlock()
+	if t, ok := caTransports.byPath[caFile]; ok {
+		return t, nil
+	}
+	t, err := tlsca.Transport(caFile)
+	if err != nil {
+		return nil, err
+	}
+	if caTransports.byPath == nil {
+		caTransports.byPath = map[string]*http.Transport{}
+	}
+	caTransports.byPath[caFile] = t
+	return t, nil
 }
 
 // transportClass maps a failed request to timeout (deadline, cancellation) or

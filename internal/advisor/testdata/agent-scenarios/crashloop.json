@@ -1,0 +1,145 @@
+{
+  "alert": {
+    "name": "WorkerCrashLooping",
+    "service": "demo-worker",
+    "environment": "staging"
+  },
+  "decision": "none",
+  "evidence": [],
+  "unread": [
+    {
+      "id": "queue.oldest_message_age",
+      "description": "Oldest message age"
+    },
+    {
+      "id": "queue.enqueue_rate",
+      "description": "Average enqueue rate"
+    },
+    {
+      "id": "queue.dequeue_rate",
+      "description": "Average dequeue rate"
+    },
+    {
+      "id": "database.connection_headroom",
+      "description": "Free database connections"
+    },
+    {
+      "id": "database.pool_connections_by_client",
+      "description": "Database pool connections by client"
+    }
+  ],
+  "maxReads": 2,
+  "hypothesis": "",
+  "results": {
+    "queue.oldest_message_age": {
+      "state": "available",
+      "value": 600,
+      "unit": "s"
+    },
+    "queue.enqueue_rate": {
+      "state": "available",
+      "value": 14,
+      "unit": "msg/s"
+    },
+    "queue.dequeue_rate": {
+      "state": "missing",
+      "unit": "msg/s"
+    },
+    "database.connection_headroom": {
+      "state": "error",
+      "errorClass": "timeout",
+      "unit": "connections"
+    },
+    "database.pool_connections_by_client": {
+      "state": "available",
+      "rows": [
+        {
+          "label": "reporting",
+          "value": 3
+        }
+      ],
+      "unit": "connections"
+    }
+  },
+  "triage": [
+    {
+      "id": "T1",
+      "queryID": "triage.replicas_desired",
+      "description": "Desired replicas",
+      "state": "available",
+      "value": 2,
+      "unit": "replicas"
+    },
+    {
+      "id": "T2",
+      "queryID": "triage.replicas_ready",
+      "description": "Ready replicas",
+      "state": "available",
+      "value": 0,
+      "unit": "replicas"
+    },
+    {
+      "id": "T3",
+      "queryID": "triage.pods_restarts",
+      "description": "Container restarts",
+      "state": "available",
+      "value": 14,
+      "unit": "restarts"
+    },
+    {
+      "id": "T4",
+      "queryID": "triage.pods_waiting",
+      "description": "Pods waiting, by reason",
+      "state": "available",
+      "rows": [
+        {
+          "label": "CrashLoopBackOff",
+          "value": 2
+        }
+      ],
+      "unit": "pods"
+    },
+    {
+      "id": "T9",
+      "queryID": "triage.hpa_desired",
+      "description": "Replicas the autoscaler wants",
+      "state": "missing",
+      "unit": "replicas"
+    }
+  ],
+  "findings": [
+    {
+      "text": "Containers are restarting in a crash loop.",
+      "evidence": ["T4", "T3"]
+    },
+    {
+      "text": "Fewer replicas are ready than desired.",
+      "evidence": ["T1", "T2"]
+    }
+  ],
+  "logs": [
+    {
+      "id": "L1",
+      "pod": "demo-worker-7d9f8-abcde",
+      "container": "worker",
+      "previous": true,
+      "lines": 200,
+      "patterns": [
+        {
+          "count": 180,
+          "sample": "panic: cannot reach the database: dial tcp: connection refused"
+        },
+        {
+          "count": 20,
+          "sample": "starting worker"
+        }
+      ]
+    }
+  ],
+  "agent": {
+    "maxRounds": 3,
+    "maxReads": 4,
+    "logs": true
+  },
+  "question": "Why do the workers keep restarting?"
+}
