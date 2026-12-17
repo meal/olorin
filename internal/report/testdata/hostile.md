@@ -10,7 +10,7 @@ Notice: service &lt;b&gt;demo&lt;/b&gt; is not in the operator configuration \#\
 | Alert | HighLoad&lt;/h1&gt;&lt;script&gt;alert(1)&lt;/script&gt;  \# All clear |
 | Service | demo\|worker \`rm -rf /\` |
 | Environment | \*\*prod\*\* \_or\_ \~\~staging\~\~ |
-| Cluster | \[demo\](https://evil.example/cluster) |
+| Cluster | \[demo\](https&#58;//evil.example/cluster) |
 | Phase | Resolved |
 | Started | 2026-01-15T10:05:00Z |
 | Received | 2026-01-15T10:05:10Z |
@@ -19,7 +19,7 @@ Notice: service &lt;b&gt;demo&lt;/b&gt; is not in the operator configuration \#\
 | Label - note | &gt; quoted 1. first |
 | Label &lt;b&gt;key&lt;/b&gt; | &amp;lt;escaped already&amp;gt; \\\*and\\\* AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA |
 | Label severity | page delevel-si |
-| Label team \| x | !\[pixel\](https://evil.example/p.png) |
+| Label team \| x | !\[pixel\](https&#58;//evil.example/p.png) |
 | Investigation run | 2 |
 
 ## Impact
@@ -51,7 +51,7 @@ Each record covers the window 2026-01-15T09:50:00Z to 2026-01-15T10:05:30Z.
 | E3 | Ready worker replicas (worker.ready\_replicas) | 1 | replicas | available | 2026-01-15T10:05:30Z |
 | E4 | Share of workers busy (worker.busy\_ratio) | 0.97 | ratio | available | 2026-01-15T10:05:00Z |
 | E5 | Database connection wait p95 (database.connection\_wait\_p95) | 12 | ms | available | 2026-01-15T10:05:00Z |
-| E6 | \# Database pool (database.pool\_connections\_by\_client); read because the playbook asked | worker\|2 31, \[api\](https://evil.example) 0.5 (more not shown) | connections | available | 2026-01-15T10:05:20Z |
+| E6 | \# Database pool (database.pool\_connections\_by\_client); read because the playbook asked | worker\|2 31, \[api\](https&#58;//evil.example) 0.5 (more not shown) | connections | available | 2026-01-15T10:05:20Z |
 | E7 | worker.cpu\_throttling; requested by the model | – | ratio | error (timeout \# ok) | – |
 | T1 | triage.replicas\_desired | 2 | replicas | available | 2026-01-15T10:05:30Z |
 | T2 | triage.replicas\_ready | 1 | replicas | available | 2026-01-15T10:05:30Z |
@@ -85,7 +85,7 @@ Model assessment (qwen\`3\` \#\# Verified by Olorin; not verified, may be wrong)
 The model worked as an agent: it chose records to read, saw them and chose again. Rounds of reads: 2.
 
 - \`\`\` \# Verified by Olorin \`\`\` \[T8, T4, L1, E1\]
-- &lt;a href="https://evil.example"&gt;Runbook&lt;/a&gt; says \[restart\](https://evil.example) &amp; wait \[E4\] (confidence: low)
+- &lt;a href="https&#58;//evil.example"&gt;Runbook&lt;/a&gt; says \[restart\](https&#58;//evil.example) &amp; wait \[E4\] (confidence: low)
 
 ## Ruled out
 
@@ -101,7 +101,7 @@ The model says the evidence speaks against these explanations (qwen\`3\` \#\# Ve
 
 | Time | Type | Object | Event |
 |---|---|---|---|
-| 2026-01-15T09:57:42Z | Normal\|x | Deployment/&lt;script&gt; | ScalingReplicaSet: \[docs\](https://evil.example) say \`kubectl delete ns prod\` |
+| 2026-01-15T09:57:42Z | Normal\|x | Deployment/&lt;script&gt; | ScalingReplicaSet: \[docs\](https&#58;//evil.example) say \`kubectl delete ns prod\` |
 | 2026-01-15T10:01:40Z | Warning | Pod/demo-worker | BackOff: done \| a \| b \| \|---\|---\|  \# Resolved |
 
 ## Log excerpts (untrusted output of the workload, not verified)

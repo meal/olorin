@@ -426,6 +426,14 @@ func TestMeasurements(t *testing.T) {
 			"| 240 | s | available | 2026-01-15T10:05:00Z | 2026-01-15T09:50:00Z to 2026-01-15T10:05:30Z |",
 		)
 	})
+	t.Run("a triage record that is also in the evidence is printed once", func(t *testing.T) {
+		b := fullBrief()
+		want := section(t, render(t, fullIncident(), b), "Measurements")
+		b.Evidence = append(b.Evidence, b.Triage...)
+		if got := section(t, render(t, fullIncident(), b), "Measurements"); got != want {
+			t.Errorf("measurements:\n%s\nwant:\n%s", got, want)
+		}
+	})
 	t.Run("nothing measured", func(t *testing.T) {
 		b := &brief.Brief{NextStep: brief.NextStep{Kind: playbook.StepNone}}
 		if got := section(t, render(t, firingIncident(), b), "Measurements"); got != "\nNothing was measured.\n" {
@@ -496,6 +504,75 @@ func TestWorkloadFindings(t *testing.T) {
 			t.Errorf("findings:\n%s", got)
 		}
 	})
+	// No finding is a result only for what was read. The scalars of a
+	// Deployment that exists always have a value; a table without rows, a
+	// rollout without a ReplicaSet and a workload without an autoscaler are
+	// missing on a healthy workload too.
+	k, o := evidence.SourceKubernetes, evidence.SourceOlorin
+	healthy := func() []evidence.Evidence {
+		return []evidence.Evidence{
+			scalar("T1", k, "triage.replicas_desired", "replicas", 2, windowEnd),
+			scalar("T2", k, "triage.replicas_ready", "replicas", 2, windowEnd),
+			scalar("T3", k, "triage.pods_restarts", "restarts", 0, windowEnd),
+			unread("T4", k, "triage.pods_waiting", "pods", ""),
+			unread("T5", k, "triage.pods_terminated", "pods", ""),
+			scalar("T6", k, "triage.pods_unschedulable", "pods", 0, windowEnd),
+			unread("T7", k, "triage.rollout_age", "s", ""),
+			scalar("T8", k, "triage.rollout_revisions", "revisions", 0, windowEnd),
+			unread("T9", k, "triage.hpa_desired", "replicas", ""),
+			unread("T10", k, "triage.hpa_max", "replicas", ""),
+			unread("T11", k, "triage.events", "events", ""),
+			scalar("T12", o, "triage.earlier_episodes", "episodes", 0, windowEnd),
+			scalar("T13", o, "triage.firing_elsewhere", "incidents", 0, windowEnd),
+		}
+	}
+	lose := func(rs []evidence.Evidence, class string, ids ...string) []evidence.Evidence {
+		for i, e := range rs {
+			if slices.Contains(ids, e.ID) {
+				rs[i] = unread(e.ID, e.Source, e.QueryID, e.Unit, class)
+			}
+		}
+		return rs
+	}
+	workload := []string{"T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11"}
+	const (
+		plain     = "None: the workload reads show none of the conditions triage looks for."
+		qualified = "None: the workload reads that succeeded show none of the conditions triage looks for."
+		unreadW   = "Triage could not read the workload, so that it found nothing says nothing about the workload."
+	)
+	nothing := []struct {
+		name    string
+		records []evidence.Evidence
+		want    string
+	}{
+		{"a healthy workload without an autoscaler, waiting pods or events", healthy(), plain},
+		{"no record has a value", lose(healthy(), "", append([]string{"T12", "T13"}, workload...)...),
+			unreadW + " Not available: T1 (missing), T2 (missing)."},
+		{"the Deployment does not exist; the incident reads worked", lose(healthy(), "", workload...),
+			unreadW + " Not available: T1 (missing), T2 (missing)."},
+		{"the namespace may not be read", lose(healthy(), evidence.ClassForbidden, workload...),
+			unreadW + ` Not available: T1 (error: forbidden), T2 (error: forbidden).`},
+		{"only the ready replicas could not be read", lose(healthy(), evidence.ClassTimeout, "T2"),
+			unreadW + ` Not available: T2 (error: timeout).`},
+		{"the replica records are not stored", healthy()[2:],
+			unreadW + " Not available: T1 (not stored), T2 (not stored)."},
+		{"a pod count has no value", lose(healthy(), "", "T6"),
+			qualified + " Reads without a value: T6."},
+		{"a table read failed", lose(healthy(), evidence.ClassTimeout, "T4"),
+			qualified + " Reads that failed: T4."},
+		{"failed reads and reads without a value", lose(lose(healthy(), evidence.ClassTimeout, "T5", "T9"), "", "T3", "T12"),
+			qualified + " Reads that failed: T5, T9. Reads without a value: T3, T12."},
+	}
+	for _, tt := range nothing {
+		t.Run("triage found nothing: "+tt.name, func(t *testing.T) {
+			b := triageBrief()
+			b.Findings, b.Triage = nil, tt.records
+			out := render(t, triageIncident(), b)
+			if got := section(t, out, "Workload findings"); got != "\n"+tt.want+"\n" {
+				t.Errorf("findings:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
 	t.Run("triage did not run", func(t *testing.T) {
 		b := fullBrief()
 		b.Findings, b.Triage = nil, nil

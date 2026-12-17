@@ -28,7 +28,13 @@ func clean(s string) string {
 //   - <, > and & become entities, so no HTML tag, comment, autolink or
 //     entity of the text's own survives;
 //   - what would open a block at the start of a line (a bullet, a thematic
-//     break, a setext underline, an ordered-list marker) is escaped there.
+//     break, a setext underline, an ordered-list marker) is escaped there;
+//   - a bare address is not linked by a renderer that has GitHub's
+//     extensions: the colon of "://" and the dot after "www" are written as
+//     entities, and at signs in front of anything but a space go in a code
+//     span. An entity or a backslash does not stop the mail link, because
+//     the renderer looks for it in the text it has already decoded; and
+//     without this the backslashes above would end up inside the link.
 //
 // It does not shorten the text: the stored fields are bounded where they are
 // written.
@@ -53,7 +59,7 @@ func esc(s string) string {
 
 	// Every character handled here is ASCII, so the bytes of longer runes
 	// pass through untouched.
-	for i := range len(s) {
+	for i := 0; i < len(s); i++ {
 		switch c := s[i]; c {
 		case '\\', '`', '*', '_', '[', ']', '#', '|', '~':
 			b.WriteByte('\\')
@@ -70,10 +76,34 @@ func esc(s string) string {
 			}
 			b.WriteByte(c)
 		case '.', ')':
-			if i == marker {
+			switch {
+			case i == marker:
 				b.WriteByte('\\')
+				b.WriteByte(c)
+			case c == '.' && i >= 3 && strings.EqualFold(s[i-3:i], "www"):
+				b.WriteString("&#46;")
+			default:
+				b.WriteByte(c)
 			}
-			b.WriteByte(c)
+		case ':':
+			if strings.HasPrefix(s[i+1:], "//") {
+				b.WriteString("&#58;")
+			} else {
+				b.WriteByte(c)
+			}
+		case '@':
+			// The whole run goes in one span: two spans next to each other
+			// would read as one that holds backticks.
+			end := i + 1
+			for end < len(s) && s[end] == '@' {
+				end++
+			}
+			if end < len(s) && s[end] != ' ' {
+				b.WriteString("`" + s[i:end] + "`")
+			} else {
+				b.WriteString(s[i:end])
+			}
+			i = end - 1
 		default:
 			b.WriteByte(c)
 		}

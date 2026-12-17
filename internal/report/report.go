@@ -226,18 +226,7 @@ func findings(b *brief.Brief) string {
 		if len(b.Triage) == 0 {
 			return "Triage did not run for this incident."
 		}
-		// A read that failed is not a clean bill of health.
-		var failed []string
-		for _, e := range b.Triage {
-			if e.State == evidence.StateError {
-				failed = append(failed, e.ID)
-			}
-		}
-		if len(failed) == 0 {
-			return "None: the workload reads show none of the conditions triage looks for."
-		}
-		return esc("None: the workload reads that succeeded show none of the conditions triage looks for. Reads that failed: " +
-			strings.Join(failed, ", ") + ".")
+		return noFindings(b.Triage)
 	}
 	var lines []string
 	for _, f := range b.Findings {
@@ -258,11 +247,95 @@ func findings(b *brief.Brief) string {
 	return strings.Join(lines, "\n")
 }
 
+// The triage records (spec, section 2) by what their absence means when
+// triage found nothing.
+var (
+	// replicaRecords are read from the Deployment itself. Without them the
+	// workload was not read: the Deployment is read first, and without it
+	// every workload read is missing.
+	replicaRecords = []string{"T1", "T2"}
+	// countRecords always have a value when their read worked, so one that
+	// is missing was not read. The other records are missing on a healthy
+	// workload too: a table without rows, a rollout without a ReplicaSet, a
+	// workload without an autoscaler.
+	countRecords = []string{"T3", "T6", "T8", "T12", "T13"}
+)
+
+// noFindings says what it means that triage, which ran, found nothing. That
+// is a result only for what was read: a workload that could not be read and
+// a read that failed are not a clean bill of health.
+func noFindings(triage []evidence.Evidence) string {
+	stored := map[string]evidence.Evidence{}
+	for _, e := range triage {
+		stored[e.ID] = e
+	}
+	var unread []string
+	for _, id := range replicaRecords {
+		e, ok := stored[id]
+		switch {
+		case !ok:
+			unread = append(unread, id+" (not stored)")
+		case e.State == evidence.StateError && e.ErrorClass != "":
+			unread = append(unread, id+" ("+string(e.State)+": "+e.ErrorClass+")")
+		case e.State != evidence.StateAvailable:
+			unread = append(unread, id+" ("+string(e.State)+")")
+		}
+	}
+	if len(unread) > 0 {
+		return esc("Triage could not read the workload, so that it found nothing says nothing about the workload. Not available: " +
+			strings.Join(unread, ", ") + ".")
+	}
+
+	var failed, empty []string
+	for _, e := range triage {
+		switch {
+		case e.State == evidence.StateError:
+			failed = append(failed, e.ID)
+		case e.State != evidence.StateAvailable && slices.Contains(countRecords, e.ID):
+			empty = append(empty, e.ID)
+		}
+	}
+	for _, id := range countRecords {
+		if _, ok := stored[id]; !ok {
+			empty = append(empty, id)
+		}
+	}
+	if len(failed)+len(empty) == 0 {
+		return "None: the workload reads show none of the conditions triage looks for."
+	}
+	text := "None: the workload reads that succeeded show none of the conditions triage looks for."
+	if len(failed) > 0 {
+		text += " Reads that failed: " + strings.Join(failed, ", ") + "."
+	}
+	if len(empty) > 0 {
+		text += " Reads without a value: " + strings.Join(empty, ", ") + "."
+	}
+	return esc(text)
+}
+
+// records is every record of the brief once: the investigation's and the
+// ones read for the assessment, then the triage records. A triage record
+// that Evidence holds too (a brief may list the T records in both, so that
+// citations resolve) is taken from there.
+func records(b *brief.Brief) []evidence.Evidence {
+	seen := map[string]bool{}
+	for _, e := range b.Evidence {
+		seen[e.ID] = true
+	}
+	all := slices.Clone(b.Evidence)
+	for _, e := range b.Triage {
+		if !seen[e.ID] {
+			all = append(all, e)
+		}
+	}
+	return all
+}
+
 // measurements is the table of every record: the investigation's, the ones
 // read for the assessment and the triage records. The window is printed once
 // when all records share it.
 func measurements(b *brief.Brief) []string {
-	all := slices.Concat(b.Evidence, b.Triage)
+	all := records(b)
 	if len(all) == 0 {
 		return []string{"Nothing was measured."}
 	}
@@ -386,7 +459,7 @@ func missing(b *brief.Brief) string {
 	// The brief's helper looks a record up in Evidence; a triage record may
 	// be listed too.
 	view := *b
-	view.Evidence = slices.Concat(b.Evidence, b.Triage)
+	view.Evidence = records(b)
 	lines := make([]string, len(b.MissingEvidence))
 	for i, id := range b.MissingEvidence {
 		lines[i] = item("- ", brief.MissingText(view, id))
