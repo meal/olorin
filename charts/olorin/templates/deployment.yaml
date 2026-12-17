@@ -1,4 +1,5 @@
 {{- $knowledge := include "olorin.knowledgeEnabled" . -}}
+{{- $ca := include "olorin.caBundle" . -}}
 {{- $secret := required "tokens.existingSecret is required: name the Secret that holds the source tokens" .Values.tokens.existingSecret -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -88,6 +89,11 @@ spec:
               mountPath: /etc/olorin/knowledge
               readOnly: true
             {{- end }}
+            {{- if $ca }}
+            - name: ca
+              mountPath: /etc/olorin/ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -106,4 +112,14 @@ spec:
               - key: {{ printf "playbooks.%s" $name }}
                 path: {{ printf "playbooks/%s" $name }}
               {{- end }}
+        {{- end }}
+        {{- if $ca }}
+        # Only the CA bundle, under one name whatever its key is called:
+        # caFile in the configuration is /etc/olorin/ca/ca.crt.
+        - name: ca
+          configMap:
+            name: {{ $ca | quote }}
+            items:
+              - key: {{ .Values.caBundle.key | default "ca.crt" | quote }}
+                path: ca.crt
         {{- end }}

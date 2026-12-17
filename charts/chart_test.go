@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +26,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,6 +41,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/incident"
 	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/operator"
@@ -1558,4 +1563,1448 @@ func investigatedIncident(t *testing.T, c client.Client, ns string) *v1alpha1.In
 		t.Fatal(err)
 	}
 	return &inc
+}
+
+const (
+	metricsName      = release + "-metrics"
+	slackMetricsName = slackName + "-metrics"
+	dashboardName    = release + "-dashboard"
+	dashboardFile    = "olorin.json"
+	caConfigMap      = "olorin-ca"
+	caDir            = "/etc/olorin/ca"
+	caFile           = caDir + "/ca.crt"
+	monitoringGroup  = "monitoring.coreos.com/v1"
+)
+
+// The objects a render holds, as Kind/name: the operator's own, those that
+// come with knowledge and those of the Slack process.
+var (
+	operatorObjects = []string{
+		"ConfigMap/" + release, "Deployment/" + release, "Role/" + release,
+		"RoleBinding/" + release, "Service/" + release, "ServiceAccount/" + release,
+	}
+	knowledgeObjects = []string{"ConfigMap/" + knowledgeName, "Role/" + targetName, "RoleBinding/" + targetName}
+	slackObjects     = []string{"Deployment/" + slackName, "Role/" + slackName, "RoleBinding/" + slackName, "ServiceAccount/" + slackName}
+)
+
+// triageRules are what the target Role gains with config.triage.enabled,
+// and logRules what it gains when config.triage.logs.enabled is on as well.
+var (
+	triageRules = []any{
+		map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}, "verbs": []any{"list"}},
+		map[string]any{"apiGroups": []any{"apps"}, "resources": []any{"replicasets"}, "verbs": []any{"list"}},
+		map[string]any{"apiGroups": []any{"autoscaling"}, "resources": []any{"horizontalpodautoscalers"}, "verbs": []any{"list"}},
+	}
+	logRules = []any{
+		map[string]any{"apiGroups": []any{""}, "resources": []any{"pods/log"}, "verbs": []any{"get"}},
+	}
+)
+
+// targetRoleBeforeTriage is the document of the target Role as the chart
+// rendered it before it knew triage, for the service of the default values.
+// %[1]s is the chart's version and %[2]s its appVersion.
+const targetRoleBeforeTriage = `# Source: olorin/templates/target-roles.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: olorin-target
+  namespace: "example"
+  labels:
+    app.kubernetes.io/name: olorin
+    app.kubernetes.io/instance: olorin
+    app.kubernetes.io/version: "%[2]s"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: olorin-%[1]s
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list]`
+
+// valuesText writes text as a values file and returns its path.
+func valuesText(t *testing.T, text string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// renderText renders into ns with the tokens Secret and the extra arguments
+// and returns the text.
+func renderText(t *testing.T, ns string, extra ...string) string {
+	t.Helper()
+	out, err := render(t, ns, append([]string{"--set", "tokens.existingSecret=" + secretName}, extra...)...)
+	if err != nil {
+		t.Fatalf("helm template: %v", err)
+	}
+	return out
+}
+
+// renderFails renders into ns with the tokens Secret and the extra
+// arguments, expects a failure and returns its text.
+func renderFails(t *testing.T, ns string, extra ...string) string {
+	t.Helper()
+	_, err := render(t, ns, append([]string{"--set", "tokens.existingSecret=" + secretName}, extra...)...)
+	if err == nil {
+		t.Fatal("helm template succeeded, want a failure")
+	}
+	return err.Error()
+}
+
+// kindNames lists objects as Kind/name, sorted.
+func kindNames(objs []*unstructured.Unstructured) []string {
+	var out []string
+	for _, o := range objs {
+		out = append(out, o.GetKind()+"/"+o.GetName())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// sorted returns the lists joined into one, sorted.
+func sorted(lists ...[]string) []string {
+	out := slices.Concat(lists...)
+	slices.Sort(out)
+	return out
+}
+
+// docDiff compares two renders document by document. It returns, as
+// Kind/name and sorted, the objects whose document is only in after and
+// those whose document is only in before; an object that changed is in both.
+func docDiff(t *testing.T, before, after string) (added, removed []string) {
+	t.Helper()
+	b, a := documents(before), documents(after)
+	only := func(docs, other []string) []string {
+		var objs []*unstructured.Unstructured
+		for _, d := range docs {
+			if !slices.Contains(other, d) {
+				objs = append(objs, objects(t, d)[0])
+			}
+		}
+		return kindNames(objs)
+	}
+	return only(a, b), only(b, a)
+}
+
+// chartVersions reads the chart's version and its appVersion.
+func chartVersions(t *testing.T) (version, appVersion string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("olorin", "Chart.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chart struct {
+		Version    string `json:"version"`
+		AppVersion string `json:"appVersion"`
+	}
+	if err := yaml.Unmarshal(b, &chart); err != nil || chart.Version == "" || chart.AppVersion == "" {
+		t.Fatalf("Chart.yaml has no version or no appVersion: %v", err)
+	}
+	return chart.Version, chart.AppVersion
+}
+
+// volumeNames lists the volumes of the Deployment's pod.
+func volumeNames(t *testing.T, dep *unstructured.Unstructured) []string {
+	t.Helper()
+	var out []string
+	for _, v := range podSpec(t, dep)["volumes"].([]any) {
+		out = append(out, v.(map[string]any)["name"].(string))
+	}
+	return out
+}
+
+// everythingOff sets every value this stage added to what it is by default.
+var everythingOff = []string{
+	"--set", "caBundle.existingConfigMap=", "--set", "caBundle.key=ca.crt",
+	"--set", "metrics.serviceMonitor.enabled=false", "--set", "metrics.prometheusRule.enabled=false",
+	"--set", "metrics.dashboard.enabled=false",
+}
+
+// TestNothingNewByDefault: an installation that sets none of the values of
+// this stage gets the objects it got before and no other, the operator pod
+// mounts what it mounted, and the render equals the one with every new
+// switch explicitly off.
+func TestNothingNewByDefault(t *testing.T) {
+	requireHelm(t)
+	withKnowledge := knowledgeArgs(testKnowledge)
+	withSlack := append([]string{"-f", slackValues(t), "--set", "slack.enabled=true"}, withKnowledge...)
+	tests := []struct {
+		name    string
+		args    []string
+		want    []string
+		volumes []string
+	}{
+		{"defaults", nil, operatorObjects, []string{"config", "tokens"}},
+		{"knowledge", withKnowledge, sorted(operatorObjects, knowledgeObjects), []string{"config", "tokens", "knowledge"}},
+		{"knowledge and Slack", withSlack, sorted(operatorObjects, knowledgeObjects, slackObjects), []string{"config", "tokens", "knowledge"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			def := renderText(t, "any", tt.args...)
+			if off := renderText(t, "any", append(slices.Clone(tt.args), everythingOff...)...); off != def {
+				t.Errorf("the default render differs from the render with every new switch off:\n%s\n---\n%s", def, off)
+			}
+			objs := objects(t, def)
+			if got := kindNames(objs); !slices.Equal(got, tt.want) {
+				t.Errorf("objects = %v, want %v", got, tt.want)
+			}
+			for _, o := range objs {
+				if v := o.GetAPIVersion(); v == monitoringGroup {
+					t.Errorf("the default render has %s %s of %s", o.GetKind(), o.GetName(), v)
+				}
+			}
+			if got := volumeNames(t, one(t, objs, "Deployment", release)); !slices.Equal(got, tt.volumes) {
+				t.Errorf("the operator pod has volumes %v, want %v", got, tt.volumes)
+			}
+		})
+	}
+}
+
+// targetRoleDocument returns the text of the target Role's document in a
+// render.
+func targetRoleDocument(t *testing.T, rendered string) string {
+	t.Helper()
+	var found []string
+	for _, d := range documents(rendered) {
+		if o := objects(t, d)[0]; o.GetKind() == "Role" && o.GetName() == targetName {
+			found = append(found, d)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("render has %d target Roles, want one", len(found))
+	}
+	return found[0]
+}
+
+// TestTargetRoleUnchangedWithoutTriage: without triage the target Role is,
+// byte for byte, the one the chart rendered before, whether the triage block
+// is absent or says no.
+func TestTargetRoleUnchangedWithoutTriage(t *testing.T) {
+	requireHelm(t)
+	version, appVersion := chartVersions(t)
+	want := fmt.Sprintf(targetRoleBeforeTriage, version, appVersion)
+	for _, triage := range []string{"", "{}", "{enabled: false}", "{enabled: false, logs: {enabled: false, tailLines: 100}}"} {
+		args := knowledgeArgs(testKnowledge)
+		if triage != "" {
+			args = append(args, "-f", valuesText(t, "config:\n  triage: "+triage+"\n"))
+		}
+		if got := targetRoleDocument(t, renderText(t, "any", args...)); got != want {
+			t.Errorf("triage %q: the target Role is\n%s\nwant\n%s", triage, got, want)
+		}
+	}
+}
+
+// TestTriageAddsExactRulesToTheTargetRole: each switch adds its own rules to
+// every target Role and nothing else, and the operator's own loader reads the
+// same switches from the rendered configuration: the chart grants a read
+// exactly when the operator will make it.
+func TestTriageAddsExactRulesToTheTargetRole(t *testing.T) {
+	requireHelm(t)
+	tests := []struct {
+		name         string
+		triageBlock  string // the config.triage block; "" for none
+		triage, logs bool
+	}{
+		{"no block", "", false, false},
+		{"empty block", "{}", false, false},
+		{"null block", "null", false, false},
+		{"disabled", "{enabled: false}", false, false},
+		{"null switches", "{enabled: null, logs: {enabled: null}}", false, false},
+		{"disabled with a logs block", "{enabled: false, logs: {enabled: false, tailLines: 50}}", false, false},
+		{"enabled", "{enabled: true}", true, false},
+		{"enabled with null logs", "{enabled: true, logs: null}", true, false},
+		{"enabled with logs disabled", "{enabled: true, logs: {enabled: false, tailLines: 50}}", true, false},
+		{"enabled with logs", "{enabled: true, logs: {enabled: true}}", true, true},
+		{"enabled with logs and a tail", "{enabled: true, logs: {enabled: true, tailLines: 50}}", true, true},
+	}
+	for _, tt := range tests {
+		// No comma in a name: it becomes part of the values file's path, and
+		// helm splits -f at commas.
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"-f", valuesFile(t, []string{"team-a", "team-b"})}, knowledgeArgs(testKnowledge)...)
+			if tt.triageBlock != "" {
+				args = append(args, "-f", valuesText(t, "config:\n  triage: "+tt.triageBlock+"\n"))
+			}
+			objs := renderWith(t, "any", args...)
+
+			want := slices.Clone(targetRules)
+			if tt.triage {
+				want = append(want, triageRules...)
+			}
+			if tt.logs {
+				want = append(want, logRules...)
+			}
+			roles := ofKindNamed(objs, "Role", targetName)
+			if len(roles) != 2 {
+				t.Fatalf("%d target Roles, want one per service namespace", len(roles))
+			}
+			for _, role := range roles {
+				if rules, _, _ := unstructured.NestedSlice(role.Object, "rules"); !reflect.DeepEqual(rules, want) {
+					t.Errorf("target Role in %s has rules %v, want exactly %v", role.GetNamespace(), rules, want)
+				}
+			}
+			// The operator's own Role, in the release namespace, gains nothing.
+			own, _, _ := unstructured.NestedSlice(one(t, objs, "Role", release).Object, "rules")
+			plain, _, _ := unstructured.NestedSlice(one(t, renderWith(t, "any"), "Role", release).Object, "rules")
+			if !reflect.DeepEqual(own, plain) {
+				t.Errorf("the operator's Role in the release namespace changed: %v, want %v", own, plain)
+			}
+
+			cfg, text := loadConfig(t, objs)
+			if got := cfg.Triage != nil; got != tt.triage {
+				t.Errorf("the operator reads triage = %v from the rendered configuration, the chart %v:\n%s", got, tt.triage, text)
+			}
+			if got := cfg.Triage != nil && cfg.Triage.Logs != nil; got != tt.logs {
+				t.Errorf("the operator reads triage logs = %v from the rendered configuration, the chart %v:\n%s", got, tt.logs, text)
+			}
+		})
+	}
+}
+
+// TestTriageChangesOnlyWhatItMust: switching triage on changes the
+// configuration, the pod that reads it and the target Role. The bindings,
+// the operator's own Role and everything else stay byte for byte.
+func TestTriageChangesOnlyWhatItMust(t *testing.T) {
+	requireHelm(t)
+	off := renderText(t, "any", knowledgeArgs(testKnowledge)...)
+	for _, triage := range []string{"{enabled: true}", "{enabled: true, logs: {enabled: true}}"} {
+		on := renderText(t, "any", append([]string{"-f", valuesText(t, "config:\n  triage: "+triage+"\n")}, knowledgeArgs(testKnowledge)...)...)
+		added, removed := docDiff(t, off, on)
+		want := []string{"ConfigMap/" + release, "Deployment/" + release, "Role/" + targetName}
+		if !slices.Equal(added, want) || !slices.Equal(removed, want) {
+			t.Errorf("triage %s changed %v into %v, want only %v to change", triage, removed, added, want)
+		}
+	}
+}
+
+// TestTriageWithoutKnowledgeRendersNoRole: only an operator with knowledge
+// investigates, so triage alone reads nothing and no Role is rendered for it.
+func TestTriageWithoutKnowledgeRendersNoRole(t *testing.T) {
+	requireHelm(t)
+	objs := renderWith(t, "any", "-f", valuesText(t, "config:\n  triage: {enabled: true, logs: {enabled: true}}\n"))
+	if got := kindNames(objs); !slices.Equal(got, operatorObjects) {
+		t.Errorf("objects = %v, want %v and no target Role", got, operatorObjects)
+	}
+	for _, o := range objs {
+		if o.GetNamespace() != "any" {
+			t.Errorf("%s %s is in namespace %q, want the release namespace", o.GetKind(), o.GetName(), o.GetNamespace())
+		}
+	}
+	if cfg, _ := loadConfig(t, objs); cfg.Triage == nil || cfg.Triage.Logs == nil {
+		t.Errorf("the triage block did not reach the configuration: %+v", cfg.Triage)
+	}
+}
+
+// TestTriageMisconfigurationFailsRender: a switch that is not true or false
+// could mean one thing to the template and another to the operator, and logs
+// without triage stop the operator at start-up. Neither installs, with or
+// without knowledge.
+func TestTriageMisconfigurationFailsRender(t *testing.T) {
+	requireHelm(t)
+	file := func(triage string) []string {
+		return []string{"-f", valuesText(t, "config:\n  triage: "+triage+"\n")}
+	}
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"logs without triage", file("{logs: {enabled: true}}"), "config.triage.logs.enabled needs config.triage.enabled"},
+		{"logs with triage off", file("{enabled: false, logs: {enabled: true}}"), "config.triage.logs.enabled needs config.triage.enabled"},
+		{"a string that says false", []string{"--set-string", "config.triage.enabled=false"}, "config.triage.enabled must be true or false"},
+		{"a string that says true", file(`{enabled: "true"}`), "config.triage.enabled must be true or false"},
+		{"a number", file("{enabled: 1}"), "config.triage.enabled must be true or false"},
+		{"logs switch a string", file(`{enabled: true, logs: {enabled: "true"}}`), "config.triage.logs.enabled must be true or false"},
+		{"triage not an object", file("true"), "config.triage must be an object"},
+		{"logs not an object", file("{enabled: true, logs: true}"), "config.triage.logs must be an object"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, knowledge := range [][]string{nil, knowledgeArgs(testKnowledge)} {
+				if err := renderFails(t, "any", append(slices.Clone(tt.args), knowledge...)...); !strings.Contains(err, tt.want) {
+					t.Errorf("error does not say %q: %s", tt.want, err)
+				}
+			}
+		})
+	}
+}
+
+// allowed asks the API server whether the ServiceAccount sa of namespace
+// saNamespace may do verb on the resource in namespace ns.
+func allowed(t *testing.T, admin client.Client, saNamespace, sa, ns, verb, group, resource, subresource string) bool {
+	t.Helper()
+	review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+		User:   "system:serviceaccount:" + saNamespace + ":" + sa,
+		Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + saNamespace, "system:authenticated"},
+		ResourceAttributes: &authorizationv1.ResourceAttributes{
+			Namespace: ns, Verb: verb, Group: group, Resource: resource, Subresource: subresource,
+		},
+	}}
+	if err := admin.Create(context.Background(), review); err != nil {
+		t.Fatalf("SubjectAccessReview: %v", err)
+	}
+	return review.Status.Allowed
+}
+
+// TestTriageRoleIsSufficientAndNoWider asks a real API server what the
+// operator's ServiceAccount may do in a service namespace with the rendered
+// Role: without triage, with triage, and with triage and logs. Each switch
+// allows its reads and no other verb, resource or namespace. There is no
+// kubelet here, so a log is not read; the API server is asked whether it
+// would be.
+func TestTriageRoleIsSufficientAndNoWider(t *testing.T) {
+	requireHelm(t)
+	env, _, admin := testenv.Start(t)
+	ctx := context.Background()
+
+	const always, withTriage, withLogs, never = "always", "triage", "logs", "never"
+	matrix := []struct {
+		needs                              string
+		verb, group, resource, subresource string
+	}{
+		{always, "get", "apps", "deployments", ""},
+		{always, "list", "", "events", ""},
+		{withTriage, "list", "", "pods", ""},
+		{withTriage, "list", "apps", "replicasets", ""},
+		{withTriage, "list", "autoscaling", "horizontalpodautoscalers", ""},
+		{withLogs, "get", "", "pods", "log"},
+
+		{never, "get", "", "pods", ""},
+		{never, "watch", "", "pods", ""},
+		{never, "create", "", "pods", ""},
+		{never, "delete", "", "pods", ""},
+		{never, "list", "", "pods", "log"},
+		{never, "create", "", "pods", "exec"},
+		{never, "get", "", "pods", "exec"},
+		{never, "create", "", "pods", "portforward"},
+		{never, "create", "", "pods", "eviction"},
+		{never, "get", "", "secrets", ""},
+		{never, "list", "", "secrets", ""},
+		{never, "get", "", "configmaps", ""},
+		{never, "list", "", "configmaps", ""},
+		{never, "list", "", "services", ""},
+		{never, "watch", "", "events", ""},
+		{never, "create", "", "events", ""},
+		{never, "list", "apps", "deployments", ""},
+		{never, "update", "apps", "deployments", ""},
+		{never, "patch", "apps", "deployments", ""},
+		{never, "patch", "apps", "deployments", "scale"},
+		{never, "get", "apps", "replicasets", ""},
+		{never, "watch", "apps", "replicasets", ""},
+		{never, "delete", "apps", "replicasets", ""},
+		{never, "list", "apps", "statefulsets", ""},
+		{never, "get", "autoscaling", "horizontalpodautoscalers", ""},
+		{never, "watch", "autoscaling", "horizontalpodautoscalers", ""},
+		{never, "patch", "autoscaling", "horizontalpodautoscalers", ""},
+		{never, "list", "olorin.io", "incidents", ""},
+	}
+	variants := []struct {
+		name, block  string
+		triage, logs bool
+	}{
+		{"without triage", "", false, false},
+		{"triage", "{enabled: true}", true, false},
+		{"triage and logs", "{enabled: true, logs: {enabled: true}}", true, true},
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			ns, target, other := testenv.Namespace(t, admin), testenv.Namespace(t, admin), testenv.Namespace(t, admin)
+			args := append([]string{"-f", valuesFile(t, []string{target})}, knowledgeArgs(testKnowledge)...)
+			if v.block != "" {
+				args = append(args, "-f", valuesText(t, "config:\n  triage: "+v.block+"\n"))
+			}
+			objs := renderWith(t, ns, args...)
+			for _, o := range []*unstructured.Unstructured{
+				inNamespace(objs, "ServiceAccount", ns),
+				inNamespace(objs, "Role", target),
+				inNamespace(objs, "RoleBinding", target),
+			} {
+				if o == nil {
+					t.Fatal("chart renders no ServiceAccount, or no Role and RoleBinding in the service namespace")
+				}
+				if err := admin.Create(ctx, o); err != nil {
+					t.Fatalf("create %s: %v", o.GetKind(), err)
+				}
+			}
+
+			for _, m := range matrix {
+				want := m.needs == always || (m.needs == withTriage && v.triage) || (m.needs == withLogs && v.logs)
+				what := strings.TrimSuffix(m.verb+" "+strings.TrimPrefix(m.group+"/", "/")+m.resource+"/"+m.subresource, "/")
+				if got := allowed(t, admin, ns, release, target, m.verb, m.group, m.resource, m.subresource); got != want {
+					t.Errorf("%s in the service namespace: allowed = %v, want %v", what, got, want)
+				}
+				if allowed(t, admin, ns, release, other, m.verb, m.group, m.resource, m.subresource) {
+					t.Errorf("%s is allowed in a namespace that is not configured", what)
+				}
+			}
+
+			// The same through the ServiceAccount's own client: the lists
+			// triage makes succeed with it and are refused without it.
+			user, err := env.AddUser(envtest.User{
+				Name:   "system:serviceaccount:" + ns + ":" + release,
+				Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + ns, "system:authenticated"},
+			}, nil)
+			if err != nil {
+				t.Fatalf("add user: %v", err)
+			}
+			uc, err := client.New(user.Config(), client.Options{Scheme: admin.Scheme()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := uc.List(ctx, &corev1.EventList{}, client.InNamespace(target)); err != nil {
+				t.Fatalf("control: list events in the service namespace: %v", err)
+			}
+			for _, list := range []client.ObjectList{&corev1.PodList{}, &appsv1.ReplicaSetList{}, &autoscalingv2.HorizontalPodAutoscalerList{}} {
+				err := uc.List(ctx, list, client.InNamespace(target))
+				if v.triage && err != nil {
+					t.Errorf("list %T in the service namespace: %v", list, err)
+				}
+				if !v.triage && !apierrors.IsForbidden(err) {
+					t.Errorf("list %T in the service namespace without triage: err = %v, want Forbidden", list, err)
+				}
+				if err := uc.List(ctx, list, client.InNamespace(other)); !apierrors.IsForbidden(err) {
+					t.Errorf("list %T in a namespace that is not configured: err = %v, want Forbidden", list, err)
+				}
+			}
+			if err := uc.Get(ctx, client.ObjectKey{Namespace: target, Name: "x"}, &corev1.Pod{}); !apierrors.IsForbidden(err) {
+				t.Errorf("get a Pod in the service namespace: err = %v, want Forbidden", err)
+			}
+			if err := uc.List(ctx, &corev1.SecretList{}, client.InNamespace(target)); !apierrors.IsForbidden(err) {
+				t.Errorf("list Secrets in the service namespace: err = %v, want Forbidden", err)
+			}
+		})
+	}
+}
+
+// named returns the entry called name of a list of volumes or mounts, or nil.
+func named(list any, name string) map[string]any {
+	entries, _ := list.([]any)
+	for _, e := range entries {
+		if m, ok := e.(map[string]any); ok && m["name"] == name {
+			return m
+		}
+	}
+	return nil
+}
+
+// caFileValues writes values whose advisor and Prometheus name file as
+// their CA bundle; "" leaves the source out.
+func caFileValues(t *testing.T, advisor, prometheus string) string {
+	t.Helper()
+	text := "config:\n"
+	if advisor != "" {
+		text += "  advisor:\n    url: https://model.internal/v1\n    model: qwen-27b\n    caFile: " + advisor + "\n"
+	}
+	if prometheus != "" {
+		text += "  evidence:\n    prometheus:\n      url: https://prometheus.internal:9090\n      caFile: " + prometheus + "\n"
+	}
+	return valuesText(t, text)
+}
+
+// TestCABundleIsMountedInTheOperatorOnly: caBundle.existingConfigMap mounts
+// one key of that ConfigMap, read-only, as /etc/olorin/ca/ca.crt in the
+// operator pod, whatever the key is called, so the caFile of the
+// configuration is the same for every bundle. The Slack process contacts
+// Slack only and mounts nothing of it.
+func TestCABundleIsMountedInTheOperatorOnly(t *testing.T) {
+	requireHelm(t)
+	plain := append([]string{"-f", slackValues(t), "--set", "slack.enabled=true"}, knowledgeArgs(testKnowledge)...)
+	bundle := append(slices.Clone(plain), "--set", "caBundle.existingConfigMap="+caConfigMap)
+	tests := []struct {
+		name string
+		args []string
+		key  string
+	}{
+		{"default key", nil, "ca.crt"},
+		{"another key", []string{"--set", "caBundle.key=ca-bundle.pem"}, "ca-bundle.pem"},
+		{"empty key", []string{"--set", "caBundle.key="}, "ca.crt"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append(slices.Clone(bundle), "-f", caFileValues(t, caFile, caFile))
+			objs := renderWith(t, "any", append(args, tt.args...)...)
+			op, sl := one(t, objs, "Deployment", release), one(t, objs, "Deployment", slackName)
+
+			wantVolume := map[string]any{"name": "ca", "configMap": map[string]any{
+				"name":  caConfigMap,
+				"items": []any{map[string]any{"key": tt.key, "path": filepath.Base(caFile)}},
+			}}
+			if got := named(podSpec(t, op)["volumes"], "ca"); !reflect.DeepEqual(got, wantVolume) {
+				t.Errorf("ca volume = %v, want %v", got, wantVolume)
+			}
+			wantMount := map[string]any{"name": "ca", "mountPath": caDir, "readOnly": true}
+			if got := named(onlyContainer(t, op)["volumeMounts"], "ca"); !reflect.DeepEqual(got, wantMount) {
+				t.Errorf("ca mount = %v, want %v", got, wantMount)
+			}
+			if got, want := volumeNames(t, op), []string{"config", "tokens", "knowledge", "ca"}; !slices.Equal(got, want) {
+				t.Errorf("the operator pod has volumes %v, want %v", got, want)
+			}
+			if got, want := volumeNames(t, sl), []string{"config", "knowledge", "slack"}; !slices.Equal(got, want) {
+				t.Errorf("the Slack pod has volumes %v, want %v and no CA bundle", got, want)
+			}
+			if got := len(onlyContainer(t, sl)["volumeMounts"].([]any)); got != 3 {
+				t.Errorf("the Slack container has %d mounts, want 3", got)
+			}
+
+			// The file the configuration names is the file the volume holds.
+			cfg, text := loadConfig(t, objs)
+			if cfg.Advisor == nil || cfg.Advisor.CAFile != caFile || cfg.Prometheus == nil || cfg.Prometheus.CAFile != caFile {
+				t.Errorf("the configuration does not name %s for both sources:\n%s", caFile, text)
+			}
+		})
+	}
+
+	// Naming the ConfigMap changes the operator's Deployment and nothing else.
+	added, removed := docDiff(t, renderText(t, "any", plain...), renderText(t, "any", bundle...))
+	if want := []string{"Deployment/" + release}; !slices.Equal(added, want) || !slices.Equal(removed, want) {
+		t.Errorf("the CA bundle changed %v into %v, want only %v to change", removed, added, want)
+	}
+}
+
+// TestCABundleMisconfigurationFailsRender: a caFile under /etc/olorin/ca/
+// that the chart does not mount would make every query of that source fail
+// at the first incident. It does not install. A bundle that lies elsewhere
+// needs no ConfigMap, and a mounted bundle need not be used.
+func TestCABundleMisconfigurationFailsRender(t *testing.T) {
+	requireHelm(t)
+	bundle := []string{"--set", "caBundle.existingConfigMap=" + caConfigMap}
+	other := caDir + "/other.pem"
+	fails := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the advisor without the bundle", []string{"-f", caFileValues(t, caFile, "")},
+			[]string{"config.advisor.caFile", "caBundle.existingConfigMap"}},
+		{"Prometheus without the bundle", []string{"-f", caFileValues(t, "", caFile)},
+			[]string{"config.evidence.prometheus.caFile", "caBundle.existingConfigMap"}},
+		{"the advisor with another file of the directory", append([]string{"-f", caFileValues(t, other, caFile)}, bundle...),
+			[]string{"config.advisor.caFile", caFile}},
+		{"Prometheus with another file of the directory", append([]string{"-f", caFileValues(t, caFile, other)}, bundle...),
+			[]string{"config.evidence.prometheus.caFile", caFile}},
+	}
+	for _, tt := range fails {
+		t.Run(tt.name, func(t *testing.T) {
+			err := renderFails(t, "any", append(tt.args, knowledgeArgs(testKnowledge)...)...)
+			for _, want := range tt.want {
+				if !strings.Contains(err, want) {
+					t.Errorf("error does not name %s: %s", want, err)
+				}
+			}
+		})
+	}
+
+	const inTokens, clusterCA = "/etc/olorin/tokens/ca.crt", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	for _, args := range [][]string{
+		{"-f", caFileValues(t, inTokens, clusterCA)},
+		append([]string{"-f", caFileValues(t, clusterCA, inTokens)}, bundle...),
+		bundle,
+	} {
+		loadConfig(t, renderWith(t, "any", append(args, knowledgeArgs(testKnowledge)...)...))
+	}
+}
+
+// example returns the commented example of the config block name in
+// values.yaml as values: the line "  # <name>:" and the comment lines
+// indented under it, without their comment marks.
+func example(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("olorin", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		switch {
+		case len(out) == 0 && line == "  # "+name+":":
+			out = append(out, "  "+name+":")
+		case len(out) > 0 && strings.HasPrefix(line, "  #   "):
+			out = append(out, "  "+strings.TrimPrefix(line, "  # "))
+		case len(out) > 0:
+			return "config:\n" + strings.Join(out, "\n") + "\n"
+		}
+	}
+	t.Fatalf("values.yaml has no commented example of config.%s", name)
+	return ""
+}
+
+// TestValuesExamplesLoad: the commented examples of config.triage and
+// config.advisor in values.yaml, uncommented as they stand, render and load
+// as an operator configuration with triage, log excerpts, the agent and the
+// mounted CA bundle, and the target Role then holds every rule.
+func TestValuesExamplesLoad(t *testing.T) {
+	requireHelm(t)
+	args := append([]string{
+		"-f", valuesText(t, example(t, "triage")), "-f", valuesText(t, example(t, "advisor")),
+		"--set", "caBundle.existingConfigMap=" + caConfigMap,
+	}, knowledgeArgs(testKnowledge)...)
+	objs := renderWith(t, "any", args...)
+	cfg, text := loadConfig(t, objs)
+
+	if cfg.Triage == nil || cfg.Triage.Logs == nil || cfg.Triage.Logs.TailLines != config.DefaultLogTailLines {
+		t.Errorf("the triage example does not switch on triage and logs with the default tail:\n%s", text)
+	}
+	if cfg.Advisor == nil || cfg.Advisor.Agent == nil {
+		t.Fatalf("the advisor example does not switch on the agent:\n%s", text)
+	}
+	wantAgent := config.Agent{MaxRounds: config.DefaultAgentRounds, MaxReads: config.DefaultAgentReads, Reasoning: "low"}
+	if *cfg.Advisor.Agent != wantAgent {
+		t.Errorf("Agent = %+v, want the documented defaults %+v", *cfg.Advisor.Agent, wantAgent)
+	}
+	if cfg.Advisor.CAFile != caFile {
+		t.Errorf("advisor.caFile = %q, want %s, the file caBundle mounts", cfg.Advisor.CAFile, caFile)
+	}
+	want := slices.Concat(targetRules, triageRules, logRules)
+	if rules, _, _ := unstructured.NestedSlice(one(t, objs, "Role", targetName).Object, "rules"); !reflect.DeepEqual(rules, want) {
+		t.Errorf("target Role rules = %v, want %v", rules, want)
+	}
+}
+
+// descText reads the name and the label names out of a metric description.
+var descText = regexp.MustCompile(`^Desc\{fqName: "([^"]+)", .*variableLabels: \{([^}]*)\}\}$`)
+
+// olorinMetrics returns every metric the operator and the Slack process
+// register, with its label names. The names are built from a namespace, a
+// subsystem and a name, so they are read from the collectors themselves and
+// not from the source text.
+func olorinMetrics(t *testing.T) map[string][]string {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	receiver.NewMetrics(reg)
+	investigate.NewMetrics(reg)
+	slack.NewMetrics(reg)
+	descs := make(chan *prometheus.Desc)
+	go func() {
+		reg.Describe(descs)
+		close(descs)
+	}()
+	known := map[string][]string{}
+	for d := range descs {
+		m := descText.FindStringSubmatch(d.String())
+		if m == nil {
+			t.Errorf("cannot read the name and the labels of %s", d)
+			continue
+		}
+		known[m[1]] = nil
+		if m[2] != "" {
+			known[m[1]] = strings.Split(m[2], ",")
+		}
+	}
+	for name, labels := range map[string][]string{
+		"olorin_receiver_alerts_received_total":       nil,
+		"olorin_investigation_duration_seconds":       nil,
+		"olorin_investigation_evidence_records_total": {"source", "state"},
+		"olorin_slack_failures_total":                 {"class"},
+	} {
+		if got, ok := known[name]; !ok || !slices.Equal(got, labels) {
+			t.Fatalf("metric %s: labels %v (registered: %v), want %v", name, got, ok, labels)
+		}
+	}
+	return known
+}
+
+// matcherValues are the values a matcher of an alert or a panel may name
+// for a label of a metric, from the constants the code counts with.
+var matcherValues = map[string][]string{
+	"olorin_investigation_investigations_total outcome": {
+		string(v1alpha1.OutcomeComplete), string(v1alpha1.OutcomePartial),
+		string(v1alpha1.OutcomeNoProcedure), string(v1alpha1.OutcomeNoTarget),
+	},
+	"olorin_investigation_evidence_records_total state": {
+		string(evidence.StateAvailable), string(evidence.StateMissing), string(evidence.StateError),
+	},
+	"olorin_investigation_evidence_records_total source": {evidence.SourcePrometheus, evidence.SourceKubernetes},
+	"olorin_advice_assessments_total state": {
+		string(v1alpha1.AdviceComplete), string(v1alpha1.AdviceRejected),
+		string(v1alpha1.AdviceNoEvidence), string(v1alpha1.AdviceFailed),
+	},
+	"olorin_slack_failures_total class": {
+		slack.ClassUnreachable, slack.ClassTimeout, slack.ClassRateLimited,
+		slack.ClassAuth, slack.ClassChannel, slack.ClassRejected,
+	},
+}
+
+var (
+	// metricUse is one use of an Olorin metric: the series name as written
+	// and the selector after it, if any.
+	metricUse = regexp.MustCompile(`\b(olorin_[a-z_]+)(\{[^{}]*\})?`)
+	// labelMatcher is one matcher of a selector.
+	labelMatcher = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*"([^"]*)"`)
+	// grouping is the label list of a by or without clause.
+	grouping = regexp.MustCompile(`\b(?:by|without)\s*\(([^()]*)\)`)
+)
+
+// isHistogram: Olorin's histograms are its metrics of seconds.
+func isHistogram(name string) bool { return strings.HasSuffix(name, "_seconds") }
+
+// exprProblems checks a PromQL expression of an alert or a panel against the
+// metrics Olorin registers and returns the metrics it uses and what is wrong
+// with it. Every series is one of those metrics (a histogram by its _bucket,
+// _sum or _count), every selector limits the namespace with the matcher
+// given and names only labels the metric has, with values the code sets, and
+// every by clause groups by labels of the metrics used or by namespace, job
+// or le. There is no PromQL parser here: it reads names and brackets, not
+// grammar.
+func exprProblems(expr string, known map[string][]string, namespace string) (used, problems []string) {
+	problem := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	for _, pair := range []string{"()", "{}", "[]"} {
+		if strings.Count(expr, pair[:1]) != strings.Count(expr, pair[1:]) {
+			problem("unbalanced %s in %q", pair, expr)
+		}
+	}
+	groupable := map[string]bool{"namespace": true, "job": true}
+	for _, use := range metricUse.FindAllStringSubmatch(expr, -1) {
+		written, selector := use[1], use[2]
+		name, series := written, ""
+		for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+			if base := strings.TrimSuffix(written, suffix); base != written && isHistogram(base) {
+				name, series = base, suffix
+			}
+		}
+		labels, ok := known[name]
+		if !ok {
+			problem("%s is not a metric Olorin registers", written)
+			continue
+		}
+		if isHistogram(name) && series == "" {
+			problem("%s is a histogram and has no series of that name; use _bucket, _sum or _count", written)
+		}
+		used = append(used, name)
+		for _, l := range labels {
+			groupable[l] = true
+		}
+		if series == "_bucket" {
+			groupable["le"] = true
+		}
+		inNamespace := false
+		for _, m := range labelMatcher.FindAllStringSubmatch(selector, -1) {
+			label, op, value := m[1], m[2], m[3]
+			if label == "namespace" {
+				inNamespace = op+`"`+value+`"` == namespace
+				continue
+			}
+			if !slices.Contains(labels, label) {
+				problem("%s has no label %s (it has %v)", written, label, labels)
+				continue
+			}
+			values, listed := matcherValues[name+" "+label]
+			if !listed || (op != "=" && op != "=~") {
+				problem("%s%s%q: the test knows no values of %s for that matcher", label, op, value, written)
+				continue
+			}
+			for _, v := range strings.Split(value, "|") {
+				if !slices.Contains(values, v) {
+					problem("%s is never counted with %s=%q; the values are %v", written, label, v, values)
+				}
+			}
+		}
+		if !inNamespace {
+			problem("%s%s does not select namespace%s", written, selector, namespace)
+		}
+	}
+	if len(used) == 0 {
+		problem("%q uses no metric of Olorin", expr)
+	}
+	for _, g := range grouping.FindAllStringSubmatch(expr, -1) {
+		for _, l := range strings.Split(g[1], ",") {
+			if l = strings.TrimSpace(l); l != "" && !groupable[l] {
+				problem("groups by %s, which no metric of %q has", l, expr)
+			}
+		}
+	}
+	return used, problems
+}
+
+// checkExpr reports what exprProblems finds in the expression of the alert
+// or panel where, and returns the metrics the expression uses.
+func checkExpr(t *testing.T, where, expr string, known map[string][]string, namespace string) []string {
+	t.Helper()
+	used, problems := exprProblems(expr, known, namespace)
+	for _, p := range problems {
+		t.Errorf("%s: %s", where, p)
+	}
+	return used
+}
+
+// TestExprProblems: the checker of expressions accepts the forms the alerts
+// and panels use and finds each kind of mistake it is there for.
+func TestExprProblems(t *testing.T) {
+	known := olorinMetrics(t)
+	const ns = `="any"`
+	good := []string{
+		`absent(olorin_receiver_alerts_received_total{namespace="any"})`,
+		`sum by (namespace, job, source) (increase(olorin_investigation_evidence_records_total{namespace="any", state="error"}[30m])) > 0`,
+		`histogram_quantile(0.9, sum by (le, step) (rate(olorin_advice_model_call_duration_seconds_bucket{namespace="any"}[5m])))`,
+		`sum by (class) (olorin_slack_failures_total{namespace="any", class=~"auth|channel"})`,
+	}
+	for _, expr := range good {
+		if _, problems := exprProblems(expr, known, ns); len(problems) != 0 {
+			t.Errorf("the checker refuses %s: %v", expr, problems)
+		}
+	}
+	bad := map[string]string{
+		"an unknown metric":       `increase(olorin_receiver_no_such_series_total{namespace="any"}[5m])`,
+		"no metric":               `vector(1)`,
+		"no selector":             `increase(olorin_receiver_write_failures_total[5m])`,
+		"another namespace":       `increase(olorin_receiver_write_failures_total{namespace="other"}[5m])`,
+		"a label it has not":      `increase(olorin_receiver_write_failures_total{namespace="any", reason="x"}[5m])`,
+		"a value never set":       `increase(olorin_advice_assessments_total{namespace="any", state="failed"}[5m])`,
+		"values the test ignores": `increase(olorin_receiver_alerts_skipped_total{namespace="any", reason="malformed"}[5m])`,
+		"a bare histogram":        `olorin_investigation_duration_seconds{namespace="any"}`,
+		"a bucket of a counter":   `olorin_slack_posts_total_bucket{namespace="any"}`,
+		"grouping by a stranger":  `sum by (outcome) (olorin_slack_posts_total{namespace="any"})`,
+		"le without buckets":      `sum by (le) (olorin_investigation_duration_seconds_count{namespace="any"})`,
+		"an open bracket":         `sum(increase(olorin_slack_posts_total{namespace="any"}[5m])`,
+	}
+	for name, expr := range bad {
+		if _, problems := exprProblems(expr, known, ns); len(problems) == 0 {
+			t.Errorf("%s: the checker accepts %s", name, expr)
+		}
+	}
+}
+
+// withSlackOr returns the arguments of a render with knowledge and, when
+// asked, the Slack process.
+func withSlackOr(t *testing.T, withSlack bool) []string {
+	t.Helper()
+	args := knowledgeArgs(testKnowledge)
+	if withSlack {
+		args = append([]string{"-f", slackValues(t), "--set", "slack.enabled=true"}, args...)
+	}
+	return args
+}
+
+func podLabels(dep *unstructured.Unstructured) map[string]string {
+	l, _, _ := unstructured.NestedStringMap(dep.Object, "spec", "template", "metadata", "labels")
+	return l
+}
+
+// TestServiceMonitorScrapesTheMetricsServices: the ServiceMonitor comes with
+// a metrics Service for the operator, and one for the Slack process when
+// that runs, and with nothing else. It selects exactly those Services in the
+// release namespace, never the webhook Service; each sends to the metrics
+// port of its own pods only.
+func TestServiceMonitorScrapesTheMetricsServices(t *testing.T) {
+	requireHelm(t)
+	const ns = "olorin-system"
+	for _, withSlack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slack=%v", withSlack), func(t *testing.T) {
+			base := withSlackOr(t, withSlack)
+			off := renderText(t, ns, base...)
+			on := renderText(t, ns, append(slices.Clone(base), "--set", "metrics.serviceMonitor.enabled=true")...)
+			objs := objects(t, on)
+
+			pods := map[string]map[string]string{metricsName: podLabels(one(t, objs, "Deployment", release))}
+			wantAdded := []string{"Service/" + metricsName, "ServiceMonitor/" + release}
+			if withSlack {
+				pods[slackMetricsName] = podLabels(one(t, objs, "Deployment", slackName))
+				wantAdded = sorted(wantAdded, []string{"Service/" + slackMetricsName})
+			}
+			if added, removed := docDiff(t, off, on); !slices.Equal(added, wantAdded) || len(removed) != 0 {
+				t.Errorf("the ServiceMonitor adds %v and changes %v, want %v added and nothing changed", added, removed, wantAdded)
+			}
+
+			sm := one(t, objs, "ServiceMonitor", release)
+			if sm.GetAPIVersion() != monitoringGroup || sm.GetNamespace() != ns {
+				t.Errorf("ServiceMonitor is %s in %q, want %s in the release namespace", sm.GetAPIVersion(), sm.GetNamespace(), monitoringGroup)
+			}
+			if spaces, _, _ := unstructured.NestedStringSlice(sm.Object, "spec", "namespaceSelector", "matchNames"); !slices.Equal(spaces, []string{ns}) {
+				t.Errorf("namespaceSelector.matchNames = %v, want the release namespace only", spaces)
+			}
+			wantEndpoints := []any{map[string]any{"port": "metrics", "path": "/metrics"}}
+			if endpoints, _, _ := unstructured.NestedSlice(sm.Object, "spec", "endpoints"); !reflect.DeepEqual(endpoints, wantEndpoints) {
+				t.Errorf("endpoints = %v, want %v", endpoints, wantEndpoints)
+			}
+			selector, _, _ := unstructured.NestedStringMap(sm.Object, "spec", "selector", "matchLabels")
+			if len(selector) == 0 {
+				t.Fatal("the ServiceMonitor has no selector: it would scrape every Service of the namespace")
+			}
+
+			scraped := 0
+			for _, svc := range objs {
+				if svc.GetKind() != "Service" {
+					continue
+				}
+				_, isMetrics := pods[svc.GetName()]
+				if got := selects(selector, svc.GetLabels()); got != isMetrics {
+					t.Errorf("the ServiceMonitor selects Service %s: %v, want %v", svc.GetName(), got, isMetrics)
+				}
+				if !isMetrics {
+					continue
+				}
+				scraped++
+				if svc.GetNamespace() != ns {
+					t.Errorf("Service %s is in %q, want the release namespace", svc.GetName(), svc.GetNamespace())
+				}
+				ports, _, _ := unstructured.NestedSlice(svc.Object, "spec", "ports")
+				wantPorts := []any{map[string]any{"name": "metrics", "port": float64(8081), "targetPort": "metrics"}}
+				if !reflect.DeepEqual(ports, wantPorts) {
+					t.Errorf("Service %s has ports %v, want %v", svc.GetName(), ports, wantPorts)
+				}
+				to, _, _ := unstructured.NestedStringMap(svc.Object, "spec", "selector")
+				for name, labels := range pods {
+					if got := len(to) > 0 && selects(to, labels); got != (name == svc.GetName()) {
+						t.Errorf("Service %s sends to the pods behind %s: %v", svc.GetName(), name, got)
+					}
+				}
+			}
+			if scraped != len(pods) {
+				t.Errorf("%d metrics Services, want %d", scraped, len(pods))
+			}
+			// The port the Services send to is the one the containers name.
+			for _, dep := range objs {
+				if dep.GetKind() != "Deployment" {
+					continue
+				}
+				want := map[string]any{"name": "metrics", "containerPort": float64(8081)}
+				if got := named(onlyContainer(t, dep)["ports"], "metrics"); !reflect.DeepEqual(got, want) {
+					t.Errorf("Deployment %s: metrics port = %v, want %v", dep.GetName(), got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestMonitoringLabels: the labels a Prometheus or a Grafana sidecar selects
+// by are added to the chart's own as strings. A chart label is never
+// replaced, no key is written twice, and the dashboard carries the sidecar's
+// default label unless the values say otherwise.
+func TestMonitoringLabels(t *testing.T) {
+	requireHelm(t)
+	text := renderText(t, "any", "-f", valuesText(t, `metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+      tier: 1
+      app.kubernetes.io/name: another
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+      role: alert-rules
+      watched: true
+  dashboard:
+    enabled: true
+    labels:
+      grafana_dashboard: "2"
+      team: sre
+`))
+	for _, d := range documents(text) {
+		var m map[string]any
+		if err := yaml.UnmarshalStrict([]byte(d), &m); err != nil {
+			t.Errorf("a document does not decode strictly (a key written twice?): %v\n%s", err, d)
+		}
+	}
+	objs := objects(t, text)
+	own := one(t, objs, "Service", release).GetLabels()
+	if len(own) == 0 {
+		t.Fatal("test setup: the webhook Service has no labels")
+	}
+	with := func(extra map[string]string) map[string]string {
+		out := maps.Clone(own)
+		maps.Copy(out, extra)
+		return out
+	}
+	tests := []struct {
+		kind, name string
+		want       map[string]string
+	}{
+		{"ServiceMonitor", release, with(map[string]string{"release": "kube-prometheus-stack", "tier": "1"})},
+		{"PrometheusRule", release, with(map[string]string{"release": "kube-prometheus-stack", "role": "alert-rules", "watched": "true"})},
+		{"ConfigMap", dashboardName, with(map[string]string{"grafana_dashboard": "2", "team": "sre"})},
+	}
+	for _, tt := range tests {
+		if got := one(t, objs, tt.kind, tt.name).GetLabels(); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s %s has labels %v, want %v", tt.kind, tt.name, got, tt.want)
+		}
+	}
+
+	objs = renderWith(t, "any", "--set", "metrics.serviceMonitor.enabled=true",
+		"--set", "metrics.prometheusRule.enabled=true", "--set", "metrics.dashboard.enabled=true")
+	for _, tt := range tests {
+		want := maps.Clone(own)
+		if tt.kind == "ConfigMap" {
+			want["grafana_dashboard"] = "1"
+		}
+		if got := one(t, objs, tt.kind, tt.name).GetLabels(); !reflect.DeepEqual(got, want) {
+			t.Errorf("without values, %s %s has labels %v, want %v", tt.kind, tt.name, got, want)
+		}
+	}
+
+	// Labels that are not an object do not install.
+	for _, object := range []string{"serviceMonitor", "prometheusRule", "dashboard"} {
+		value := "metrics." + object + ".labels"
+		if err := renderFails(t, "any", "--set", "metrics."+object+".enabled=true", "--set", value+"=team"); !strings.Contains(err, value+" must be an object") {
+			t.Errorf("error does not say that %s must be an object: %s", value, err)
+		}
+	}
+}
+
+// alertRule is what the tests pin of an alert: its name, its severity and
+// whether it reads a metric of the Slack process.
+type alertRule struct {
+	name, severity string
+	slack          bool
+}
+
+// wantAlerts are the alerts of the PrometheusRule, in order. Those of the
+// Slack process are rendered only when it runs.
+var wantAlerts = []alertRule{
+	{"OlorinOperatorAbsent", "critical", false},
+	{"OlorinIncidentWritesFailing", "critical", false},
+	{"OlorinOpenIncidentLimitReached", "warning", false},
+	{"OlorinEvidenceErrors", "warning", false},
+	{"OlorinEventListFailing", "warning", false},
+	{"OlorinPlaybookNotApplied", "warning", false},
+	{"OlorinAssessmentsFailing", "warning", false},
+	{"OlorinSlackAbsent", "warning", true},
+	{"OlorinSlackDeliveryFailing", "warning", true},
+}
+
+var forDuration = regexp.MustCompile(`^[1-9][0-9]*m$`)
+
+// TestPrometheusRuleAlertsOnOlorinsOwnMetrics: the PrometheusRule is one
+// object more and changes nothing else. Its alerts are the pinned ones;
+// each reads only series Olorin registers, of the release namespace, by
+// labels and values the code sets, and says in fixed words what is wrong.
+// The alerts on the Slack process exist only when it runs.
+func TestPrometheusRuleAlertsOnOlorinsOwnMetrics(t *testing.T) {
+	requireHelm(t)
+	known := olorinMetrics(t)
+	const ns = "olorin-system"
+	for _, withSlack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slack=%v", withSlack), func(t *testing.T) {
+			base := withSlackOr(t, withSlack)
+			off := renderText(t, ns, base...)
+			on := renderText(t, ns, append(slices.Clone(base), "--set", "metrics.prometheusRule.enabled=true")...)
+			if added, removed := docDiff(t, off, on); !slices.Equal(added, []string{"PrometheusRule/" + release}) || len(removed) != 0 {
+				t.Errorf("the PrometheusRule adds %v and changes %v, want one object added and nothing changed", added, removed)
+			}
+			rule := one(t, objects(t, on), "PrometheusRule", release)
+			if rule.GetAPIVersion() != monitoringGroup || rule.GetNamespace() != ns {
+				t.Errorf("PrometheusRule is %s in %q, want %s in the release namespace", rule.GetAPIVersion(), rule.GetNamespace(), monitoringGroup)
+			}
+
+			var got []alertRule
+			groups, _, _ := unstructured.NestedSlice(rule.Object, "spec", "groups")
+			groupNames := map[string]bool{}
+			for _, g := range groups {
+				g := g.(map[string]any)
+				name, _ := g["name"].(string)
+				if name == "" || groupNames[name] {
+					t.Errorf("group name %q is empty or used twice", name)
+				}
+				groupNames[name] = true
+				rules, _ := g["rules"].([]any)
+				if len(rules) == 0 {
+					t.Errorf("group %s has no rules", name)
+				}
+				for _, r := range rules {
+					r := r.(map[string]any)
+					alert, _ := r["alert"].(string)
+					expr, _ := r["expr"].(string)
+					severity, _, _ := unstructured.NestedString(r, "labels", "severity")
+					a := alertRule{name: alert, severity: severity}
+					for _, m := range checkExpr(t, alert, expr, known, `="`+ns+`"`) {
+						a.slack = a.slack || strings.HasPrefix(m, "olorin_slack_")
+						if strings.HasPrefix(m, "olorin_slack_") != strings.Contains(name, "slack") {
+							t.Errorf("%s reads %s in group %s: the Slack process's metrics belong in its own group", alert, m, name)
+						}
+					}
+					got = append(got, a)
+					if f, ok := r["for"]; ok {
+						if s, _ := f.(string); !forDuration.MatchString(s) {
+							t.Errorf("%s: for = %v, want minutes such as 10m", alert, f)
+						}
+					}
+					for _, k := range []string{"summary", "description"} {
+						text, _, _ := unstructured.NestedString(r, "annotations", k)
+						if text == "" || text != strings.TrimSpace(text) || strings.Contains(text, "{{") {
+							t.Errorf("%s: annotation %s = %q, want fixed text without surrounding space", alert, k, text)
+						}
+					}
+					for k := range r {
+						if !slices.Contains([]string{"alert", "expr", "for", "labels", "annotations"}, k) {
+							t.Errorf("%s has an unknown field %s", alert, k)
+						}
+					}
+				}
+			}
+			var want []alertRule
+			for _, a := range wantAlerts {
+				if withSlack || !a.slack {
+					want = append(want, a)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("alerts = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// dashboard is what the tests read of the Grafana dashboard.
+type dashboard struct {
+	UID        string `json:"uid"`
+	Title      string `json:"title"`
+	Inputs     []any  `json:"__inputs"`
+	Templating struct {
+		List []struct {
+			Name  string `json:"name"`
+			Type  string `json:"type"`
+			Query any    `json:"query"`
+		} `json:"list"`
+	} `json:"templating"`
+	Panels []struct {
+		ID         int    `json:"id"`
+		Type       string `json:"type"`
+		Title      string `json:"title"`
+		Datasource struct {
+			Type string `json:"type"`
+			UID  string `json:"uid"`
+		} `json:"datasource"`
+		GridPos struct{ H, W, X, Y int } `json:"gridPos"`
+		Targets []struct {
+			RefID        string `json:"refId"`
+			Expr         string `json:"expr"`
+			LegendFormat string `json:"legendFormat"`
+		} `json:"targets"`
+		Panels []any `json:"panels"`
+	} `json:"panels"`
+}
+
+// legendLabel is a label a legend prints, in Grafana's {{label}} form, which
+// is also what a Helm template would try to evaluate.
+var legendLabel = regexp.MustCompile(`\{\{\s*([A-Za-z_]+)\s*\}\}`)
+
+// TestDashboard: the dashboard is one ConfigMap more, labelled for the
+// Grafana sidecar, and holds the dashboard file byte for byte, so Grafana's
+// own {{label}} legends survive the render. Every panel reads the chosen
+// data source, has its own place on the grid, and queries only series
+// Olorin registers, in the chosen namespaces, by labels the metrics have.
+func TestDashboard(t *testing.T) {
+	requireHelm(t)
+	known := olorinMetrics(t)
+	file, err := os.ReadFile(filepath.Join("olorin", "dashboards", dashboardFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, withSlack := range []bool{false, true} {
+		base := withSlackOr(t, withSlack)
+		off := renderText(t, "any", base...)
+		on := renderText(t, "any", append(slices.Clone(base), "--set", "metrics.dashboard.enabled=true")...)
+		if added, removed := docDiff(t, off, on); !slices.Equal(added, []string{"ConfigMap/" + dashboardName}) || len(removed) != 0 {
+			t.Errorf("the dashboard adds %v and changes %v, want one ConfigMap added and nothing changed", added, removed)
+		}
+		cm := one(t, objects(t, on), "ConfigMap", dashboardName)
+		if cm.GetNamespace() != "any" || cm.GetLabels()["grafana_dashboard"] != "1" {
+			t.Errorf("dashboard ConfigMap in %q with labels %v, want the release namespace and grafana_dashboard=1", cm.GetNamespace(), cm.GetLabels())
+		}
+		data, _, _ := unstructured.NestedStringMap(cm.Object, "data")
+		if len(data) != 1 || data[dashboardFile] != string(file) {
+			t.Errorf("the ConfigMap does not hold exactly %s as it is in the chart (keys %v, sha256 %s, want %s)",
+				dashboardFile, slices.Sorted(maps.Keys(data)), sha([]byte(data[dashboardFile])), sha(file))
+		}
+	}
+
+	var d dashboard
+	dec := json.NewDecoder(bytes.NewReader(file))
+	if err := dec.Decode(&d); err != nil {
+		t.Fatalf("%s is not JSON: %v", dashboardFile, err)
+	}
+	if dec.More() {
+		t.Errorf("%s holds more than one JSON value", dashboardFile)
+	}
+	if d.UID != "olorin" || d.Title != "Olorin" {
+		t.Errorf("uid %q, title %q, want olorin and Olorin", d.UID, d.Title)
+	}
+	// A sidecar does not ask for inputs: the data source is a variable.
+	if d.Inputs != nil {
+		t.Error("the dashboard declares __inputs, which only the import dialogue resolves")
+	}
+	variables := map[string]string{}
+	for _, v := range d.Templating.List {
+		variables[v.Name] = v.Type
+		if q, _ := json.Marshal(v.Query); v.Name == "namespace" {
+			for _, m := range metricUse.FindAllStringSubmatch(string(q), -1) {
+				if _, ok := known[m[1]]; !ok {
+					t.Errorf("the namespace variable reads %s, which is not a metric Olorin registers", m[1])
+				}
+			}
+		}
+	}
+	if want := map[string]string{"datasource": "datasource", "namespace": "query"}; !maps.Equal(variables, want) {
+		t.Errorf("variables = %v, want %v", variables, want)
+	}
+
+	ids := map[int]bool{}
+	taken := map[[2]int]string{} // grid cell -> panel
+	queries := 0
+	for _, p := range d.Panels {
+		if p.ID == 0 || ids[p.ID] {
+			t.Errorf("panel %q: id %d is missing or used twice", p.Title, p.ID)
+		}
+		ids[p.ID] = true
+		if p.Title == "" {
+			t.Errorf("panel %d has no title", p.ID)
+		}
+		g := p.GridPos
+		if g.W < 1 || g.H < 1 || g.X < 0 || g.Y < 0 || g.X+g.W > 24 {
+			t.Errorf("panel %q: grid position %+v does not lie on the 24 columns", p.Title, g)
+		}
+		for x := g.X; x < g.X+g.W; x++ {
+			for y := g.Y; y < g.Y+g.H; y++ {
+				if other, ok := taken[[2]int{x, y}]; ok && other != p.Title {
+					t.Errorf("panels %q and %q overlap at column %d, row %d", other, p.Title, x, y)
+				}
+				taken[[2]int{x, y}] = p.Title
+			}
+		}
+		if p.Type == "row" {
+			if len(p.Targets) != 0 || len(p.Panels) != 0 {
+				t.Errorf("row %q holds queries or collapsed panels", p.Title)
+			}
+			continue
+		}
+		if p.Datasource.Type != "prometheus" || p.Datasource.UID != "${datasource}" {
+			t.Errorf("panel %q reads data source %+v, want the datasource variable", p.Title, p.Datasource)
+		}
+		if len(p.Targets) == 0 {
+			t.Errorf("panel %q has no query", p.Title)
+		}
+		refs := map[string]bool{}
+		for _, target := range p.Targets {
+			if target.RefID == "" || refs[target.RefID] {
+				t.Errorf("panel %q: refId %q is missing or used twice", p.Title, target.RefID)
+			}
+			refs[target.RefID] = true
+			queries++
+			labels := map[string]bool{}
+			for _, m := range checkExpr(t, "panel "+p.Title, target.Expr, known, `=~"$namespace"`) {
+				for _, l := range known[m] {
+					labels[l] = true
+				}
+			}
+			for _, l := range legendLabel.FindAllStringSubmatch(target.LegendFormat, -1) {
+				if !labels[l[1]] {
+					t.Errorf("panel %q: the legend %q prints %s, which the query's metrics do not have", p.Title, target.LegendFormat, l[1])
+				}
+			}
+		}
+	}
+	if queries == 0 {
+		t.Error("the dashboard has no query")
+	}
+	if !legendLabel.Match(file) {
+		t.Error("test setup: no legend of the dashboard prints a label, so the render is not shown to keep {{label}}")
+	}
+}
+
+// everythingOn are the arguments that switch on everything the chart can
+// render, for services in the namespaces given.
+func everythingOn(t *testing.T, namespaces ...string) []string {
+	t.Helper()
+	values := valuesText(t, `config:
+  triage:
+    enabled: true
+    logs:
+      enabled: true
+  evidence:
+    prometheus:
+      url: https://prometheus.internal:9090
+      caFile: `+caFile+`
+  advisor:
+    url: https://model.internal/v1
+    model: qwen-27b
+    caFile: `+caFile+`
+    agent:
+      enabled: true
+      logs: true
+  slack:
+    channel: `+slackChannel+`
+    tokenFile: `+slackTokenFile+`
+slack:
+  enabled: true
+  existingSecret: `+slackSecret+`
+caBundle:
+  existingConfigMap: `+caConfigMap+`
+metrics:
+  serviceMonitor:
+    enabled: true
+  prometheusRule:
+    enabled: true
+  dashboard:
+    enabled: true
+`)
+	return append([]string{"-f", valuesFile(t, namespaces), "-f", values}, knowledgeArgs(testKnowledge)...)
+}
+
+// TestEverythingOn: with every switch on the chart lints, renders the known
+// objects and no other, keeps all of them in the release namespace but the
+// target Role and its binding, has no cluster-wide RBAC, and its
+// configuration loads in the operator with every feature on.
+func TestEverythingOn(t *testing.T) {
+	requireHelm(t)
+	args := everythingOn(t, "team-a")
+	if out, err := helm(t, append([]string{"lint", "olorin", "--set", "tokens.existingSecret=" + secretName}, args...)...); err != nil {
+		t.Fatalf("helm lint: %v\n%s", err, out)
+	}
+	text := renderText(t, "any", args...)
+	objs := objects(t, text)
+	want := sorted(operatorObjects, knowledgeObjects, slackObjects, []string{
+		"ConfigMap/" + dashboardName, "PrometheusRule/" + release, "Service/" + metricsName,
+		"Service/" + slackMetricsName, "ServiceMonitor/" + release,
+	})
+	if got := kindNames(objs); !slices.Equal(got, want) {
+		t.Errorf("objects = %v, want %v", got, want)
+	}
+	for _, kind := range []string{"ClusterRole", "ClusterRoleBinding"} {
+		if strings.Contains(text, "kind: "+kind) {
+			t.Errorf("rendered output contains a %s", kind)
+		}
+	}
+	for _, o := range objs {
+		isTarget := (o.GetKind() == "Role" || o.GetKind() == "RoleBinding") && o.GetName() == targetName
+		if wantNS := map[bool]string{true: "team-a", false: "any"}[isTarget]; o.GetNamespace() != wantNS {
+			t.Errorf("%s %s is in namespace %q, want %q", o.GetKind(), o.GetName(), o.GetNamespace(), wantNS)
+		}
+	}
+	cfg, text := loadConfig(t, objs)
+	switch {
+	case cfg.Triage == nil || cfg.Triage.Logs == nil:
+		t.Errorf("triage and its logs are not on:\n%s", text)
+	case cfg.Advisor == nil || cfg.Advisor.Agent == nil || !cfg.Advisor.Agent.Logs:
+		t.Errorf("the agent and its logs are not on:\n%s", text)
+	case cfg.Prometheus == nil || cfg.Slack == nil:
+		t.Errorf("Prometheus or Slack is missing:\n%s", text)
+	}
+}
+
+// TestEverythingOnIsAccepted: with every switch on, a real API server
+// accepts every object of the kinds it knows. The ServiceMonitor and the
+// PrometheusRule are the Prometheus Operator's, whose CRDs are not installed
+// here; their fields are checked by the tests above.
+func TestEverythingOnIsAccepted(t *testing.T) {
+	requireHelm(t)
+	_, _, c := testenv.Start(t)
+	ns, target := testenv.Namespace(t, c), testenv.Namespace(t, c)
+	created := 0
+	for _, o := range renderWith(t, ns, everythingOn(t, target)...) {
+		if o.GetAPIVersion() == monitoringGroup {
+			continue
+		}
+		if err := c.Create(context.Background(), o); err != nil {
+			t.Errorf("create %s %s: %v", o.GetKind(), o.GetName(), err)
+		}
+		created++
+	}
+	if want := len(operatorObjects) + len(knowledgeObjects) + len(slackObjects) + 3; created != want {
+		t.Errorf("%d objects sent to the API server, want %d", created, want)
+	}
 }

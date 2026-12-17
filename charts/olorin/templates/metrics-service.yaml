@@ -1,0 +1,44 @@
+{{- /*
+The Services a ServiceMonitor scrapes: one for the operator and, when the
+Slack process runs, one for it. They are rendered only with the
+ServiceMonitor, which selects them by their component label; the webhook
+Service has none and is never scraped. Each sends to the metrics port of its
+own pods only. Metrics are served as plain HTTP at /metrics.
+*/ -}}
+{{- if .Values.metrics.serviceMonitor.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "olorin.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "olorin.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 8081
+      targetPort: metrics
+{{- if .Values.slack.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "olorin.fullname" . }}-slack-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "olorin.slackSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 8081
+      targetPort: metrics
+{{- end }}
+{{- end }}

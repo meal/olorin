@@ -26,14 +26,46 @@ config:
   # (see "Model assessment" in the README). Absent by default. It needs the
   # knowledge below. Measurements are sent to this address: use a private
   # server. The token, if any, is key "advisor" of the tokens Secret.
+  # caFile is an optional PEM bundle of the authorities that signed an https
+  # server's certificate; /etc/olorin/ca/ca.crt is where caBundle below
+  # mounts one. The same key exists as evidence.prometheus.caFile.
+  # agent (off unless enabled is true) lets the model investigate in rounds:
+  # at most maxRounds times (1 to 6) it chooses catalogue reads, at most
+  # maxReads in total (1 to 12), sees their results, and then explains with
+  # a confidence. logs: true also shows it the log excerpts of triage; that
+  # needs triage.logs.enabled. reasoning is the reasoning_effort of the
+  # agent's calls.
   # advisor:
   #   url: http://model.internal:11434/v1
   #   model: qwen-27b
   #   tokenFile: /etc/olorin/tokens/advisor
   #   budget: 90s
+  #   caFile: /etc/olorin/ca/ca.crt
   #   reasoning:
   #     reads: low
   #     hypotheses: medium
+  #   agent:
+  #     enabled: true
+  #     maxRounds: 3
+  #     maxReads: 6
+  #     logs: false
+  #     reasoning: low
+  # Optional: triage. With enabled: true every investigation with a known
+  # target also reads the state of the workload itself (pods, rollout
+  # history, autoscaler, event reasons, earlier incidents) and states what it
+  # found, with or without a playbook. Absent by default. It needs the
+  # knowledge below. The chart then lets the operator list pods, ReplicaSets
+  # and HorizontalPodAutoscalers in the service namespaces, and only then.
+  # logs (off unless enabled is true) reads the last tailLines lines (10 to
+  # 1000) of at most two containers of a workload in trouble and keeps a few
+  # line patterns in the Incident; the chart then also lets the operator get
+  # pods/log there. Log text may hold personal data or secrets the redaction
+  # misses. Both switches must be true or false, unquoted.
+  # triage:
+  #   enabled: true
+  #   logs:
+  #     enabled: true
+  #     tailLines: 200
   # Optional: where the Slack process posts one message per incident (see
   # slack below). Absent by default. channel is a channel ID, not a name.
   # tokenFile must be /etc/olorin/slack/token, where the Slack Secret's token
@@ -57,6 +89,42 @@ tokens:
   # Name of an existing Secret holding one key per source token file.
   # The chart never creates a Secret. Required.
   existingSecret: ""
+
+# A CA bundle for the https servers the operator calls (the model, Prometheus)
+# when a private authority signed their certificates.
+caBundle:
+  # Name of an existing ConfigMap in the release namespace that holds the
+  # bundle, PEM encoded. The chart never creates it. Its one key is mounted
+  # read-only as /etc/olorin/ca/ca.crt in the operator pod only; name that
+  # file in config.advisor.caFile and config.evidence.prometheus.caFile.
+  # Empty (the default): nothing is mounted.
+  existingConfigMap: ""
+  # The key of the ConfigMap that holds the bundle.
+  key: ca.crt
+
+# Monitoring of Olorin itself, from the metrics both processes serve on port
+# 8081. All off by default.
+metrics:
+  # A ServiceMonitor (needs the Prometheus Operator's CRDs) and the metrics
+  # Services it scrapes: one for the operator and one for the Slack process
+  # when slack.enabled. labels are added to the ServiceMonitor, for a
+  # Prometheus that selects by label, e.g. {release: kube-prometheus-stack}.
+  serviceMonitor:
+    enabled: false
+    labels: {}
+  # A PrometheusRule (needs the Prometheus Operator's CRDs) with alerts on
+  # those metrics, for the release namespace. It needs them scraped, by the
+  # ServiceMonitor above or otherwise with a namespace label: without
+  # metrics its "absent" alerts fire. labels are added to the PrometheusRule.
+  prometheusRule:
+    enabled: false
+    labels: {}
+  # A ConfigMap that holds a Grafana dashboard, for a Grafana sidecar. It
+  # carries the label grafana_dashboard: "1" unless labels sets that key;
+  # labels are added to the ConfigMap.
+  dashboard:
+    enabled: false
+    labels: {}
 
 # The Slack process: a second Deployment, with its own ServiceAccount, that
 # posts one message per investigated incident to config.slack.channel and
