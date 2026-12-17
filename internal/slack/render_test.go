@@ -190,6 +190,10 @@ func TestRenderGoldens(t *testing.T) {
 			return resolvedAt(loadIncident(t, "advised-b", k), time.Date(2026, 1, 15, 10, 42, 10, 0, time.UTC))
 		}},
 		{"superseded", func() *v1alpha1.Incident { return superseded(scenarioA(t, k)) }},
+		{"triage-noprocedure", func() *v1alpha1.Incident { return triagedOnly(t, k) }},
+		{"triage-action", func() *v1alpha1.Incident { return actionWithTriage(t, k) }},
+		{"agent", func() *v1alpha1.Incident { return loadIncident(t, "triage-crashloop", k) }},
+		{"fullest", func() *v1alpha1.Incident { return fullest(t, k) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m := render(t, tt.inc(), k)

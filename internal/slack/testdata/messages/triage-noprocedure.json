@@ -1,0 +1,55 @@
+{
+  "text": "🔴 Firing: WorkerCrashLooping · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · WorkerCrashLooping · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: No procedure matches this alert, so its impact has not been assessed.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Workload findings:\n- Containers are restarting in a crash loop. [T4, T3]\n- Fewer replicas are ready than desired. [T1, T2]\n- A rollout started during the evidence window. [T8, T7]\n- This alert has fired for this service before. [T12]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Facts: none",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: none.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "No matching procedure · Incident inc-t · Full brief: olorin brief inc-t",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}

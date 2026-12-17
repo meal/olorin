@@ -28,6 +28,14 @@ const (
 	CutSuffix = "… (cut; see olorin brief)"
 )
 
+// maxLayout is the most blocks Render makes: the header, the notice, the
+// impact, the findings, the facts, the hypothesis, the assessment, the
+// missing evidence, the next step and the context line are ten parts, and
+// when a brief has all of them the findings give way: they lose their own
+// section and lead the facts' section, so nothing is left out and the facts
+// are what a cut shortens.
+const maxLayout = 9
+
 // Message is what is posted for an incident: the fallback text shown in
 // notifications and the blocks shown in the channel.
 type Message struct {
@@ -59,6 +67,13 @@ func Clean(s string) string {
 
 // Render turns a validated brief into the incident's message. Every text
 // object is plain_text and every piece of text in it passes through Clean.
+//
+// Of what triage stored the message shows the findings only, each as its
+// sentence and the IDs of its records: the triage records and their values
+// stay in the brief, and log text, which is the workload's own, is never
+// sent to Slack. An agent's assessment is shown with each hypothesis'
+// confidence and what the model rules out. The message has at most
+// maxLayout blocks.
 func Render(inc *v1alpha1.Incident, b brief.Brief) Message {
 	a := b.Alert
 	blocks := []slackapi.Block{header(inc, a.Alertname, a.Service, a.Environment)}
@@ -75,6 +90,19 @@ func Render(inc *v1alpha1.Incident, b brief.Brief) Message {
 		}
 		facts = strings.Join(lines, "\n")
 	}
+	if len(b.Findings) > 0 {
+		lines := []string{"Workload findings:"}
+		for _, f := range b.Findings {
+			lines = append(lines, "- "+Clean(brief.FindingSummary(f)))
+		}
+		findings := strings.Join(lines, "\n")
+		if b.Notice != "" && len(b.Hypotheses) > 0 && b.Assessment != nil && len(b.MissingEvidence) > 0 {
+			// Every other part is present: one section for both (maxLayout).
+			facts = findings + "\n" + facts
+		} else {
+			blocks = append(blocks, section(findings))
+		}
+	}
 	blocks = append(blocks, section(facts))
 
 	if len(b.Hypotheses) > 0 {
@@ -84,10 +112,9 @@ func Render(inc *v1alpha1.Incident, b brief.Brief) Message {
 		}
 		blocks = append(blocks, section("Hypothesis: "+strings.Join(hs, " ")))
 	}
-	if as := b.Assessment; as != nil {
-		lines := []string{Clean(brief.AssessmentHeading(as))}
-		for _, h := range as.Hypotheses {
-			lines = append(lines, "- "+Clean(brief.HypothesisText(h)))
+	if lines := brief.AssessmentLines(b); len(lines) > 0 {
+		for i := range lines {
+			lines[i] = Clean(lines[i])
 		}
 		blocks = append(blocks, section(strings.Join(lines, "\n")))
 	}
