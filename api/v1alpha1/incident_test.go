@@ -452,10 +452,13 @@ func TestAdviceIsBounded(t *testing.T) {
 				a.Hypotheses[0].Evidence = append(a.Hypotheses[0].Evidence, fmt.Sprintf("E%d", i+1))
 			}
 		}},
-		{"6 reads", func(a *v1alpha1.Advice) {
-			r := a.Reads[4]
-			r.ID = "E14"
-			a.Reads = append(a.Reads, r)
+		{"14 reads", func(a *v1alpha1.Advice) {
+			// The CRD allows what an agent's assessment may hold.
+			for i := len(a.Reads); i <= v1alpha1.MaxAgentReads; i++ {
+				r := a.Reads[4]
+				r.ID = fmt.Sprintf("E%d", 100+i)
+				a.Reads = append(a.Reads, r)
+			}
 		}},
 		{"unknown requester", func(a *v1alpha1.Advice) { a.Reads[0].RequestedBy = "operator" }},
 	}
