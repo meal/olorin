@@ -396,6 +396,81 @@ func TestAgentPlaybookReadComesFirst(t *testing.T) {
 	}
 }
 
+// TestAgentNothingToChoose: the investigation and the playbook's read already
+// cover the whole catalogue, so no round has anything to offer. The model is
+// asked for the explanation only, and the assessment is stored as an agent's
+// with no round: its mode says whose it is, and a read-back without rounds is
+// not taken for a CRD that pruned the field.
+func TestAgentNothingToChoose(t *testing.T) {
+	model := &scripted{plans: []string{`{"reads":[],"done":true}`}, conclude: plainConclusion} // the plan is never asked for
+	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
+	patches := d.countPatches(nil)
+	// b-pool stores E1 to E8 and its decision reads the pool by client; with
+	// the two entries stored here nothing of the catalogue is left.
+	rest := []string{"database.pool_connections_in_use", "worker.busy_workers"}
+	key := d.incident("inc-nothing-to-choose", "b-pool", func(inc *v1alpha1.Incident) {
+		withTriage(inc)
+		inv := inc.Status.Investigation
+		if inv == nil {
+			return
+		}
+		observed := metav1.NewTime(captureEnd.Add(-30 * time.Second))
+		for i, id := range rest {
+			q, ok := d.know.Catalog.Query(id)
+			if !ok {
+				t.Fatalf("%s is not in the test catalogue", id)
+			}
+			inv.Evidence = append(inv.Evidence, v1alpha1.EvidenceRecord{
+				ID: fmt.Sprintf("E%d", 9+i), QueryID: q.ID, Source: q.Source, Unit: q.Unit,
+				State: string(evidence.StateAvailable), Value: "2", ObservedAt: &observed,
+			})
+		}
+	})
+	read := map[string]bool{"database.pool_connections_by_client": true}
+	for _, r := range d.get(key).Status.Investigation.Evidence {
+		read[r.QueryID] = true
+	}
+	if left := unread(d.know.Catalog, read); len(left) != 0 {
+		t.Fatalf("test setup: %d catalogue entries are left to offer", len(left))
+	}
+
+	if err := d.reconcile(context.Background(), key); err != nil {
+		t.Fatalf("reconcile: %v, want no error (and no ErrOldCRD)", err)
+	}
+	adv := d.get(key).Status.Investigation.Advice
+	if adv == nil || adv.State != v1alpha1.AdviceComplete || adv.Mode != v1alpha1.AdviceModeAgent || adv.Rounds != 0 ||
+		adv.PromptRevision != advisor.AgentPromptRevision() {
+		t.Fatalf("advice = %+v, want a Complete agent assessment of no round", adv)
+	}
+	if len(adv.Reads) != 1 || adv.Reads[0].ID != "E11" || adv.Reads[0].RequestedBy != v1alpha1.RequestedByPlaybook {
+		t.Errorf("reads = %+v, want the playbook's read E11 only", adv.Reads)
+	}
+	if len(adv.Hypotheses) != 1 || adv.Hypotheses[0].Confidence != v1alpha1.ConfidenceHigh || len(adv.RuledOut) != 1 {
+		t.Errorf("hypotheses = %+v, ruled out = %+v", adv.Hypotheses, adv.RuledOut)
+	}
+	if got := model.steps(); !slices.Equal(got, []string{advisor.StepConclude}) {
+		t.Fatalf("model requests = %v, want the conclusion only", got)
+	}
+	if asked := model.requests()[0]; strings.Contains(asked.user, "Round ") || !strings.Contains(asked.user, "\nE11 ") {
+		t.Errorf("the conclude message names a round or lacks the playbook's read:\n%s", asked.user)
+	}
+	if got := testutil.ToFloat64(d.r.Metrics.assessments.WithLabelValues("Complete")); got != 1 {
+		t.Errorf("Complete assessments counted = %v, want 1", got)
+	}
+
+	// Another event: the stored assessment is taken as written, although it
+	// holds no rounds.
+	if err := d.reconcile(context.Background(), key); err != nil {
+		t.Fatalf("second reconcile: %v, want no error (and no ErrOldCRD)", err)
+	}
+	if got := model.steps(); len(got) != 1 {
+		t.Errorf("model requests after another event = %v, want no more", got)
+	}
+	if n := patches.Load(); n != 1 {
+		t.Errorf("status patches = %d, want one", n)
+	}
+}
+
 // TestAgentCitesTriageAndLogs: with advisor.agent.logs the model is shown the
 // available log excerpt; a hypothesis citing a triage record and one citing
 // the excerpt are stored with their confidence. Without it no request holds

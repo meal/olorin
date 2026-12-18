@@ -21,6 +21,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/config"
 )
 
 // numbered is a constructed two-step model: it chooses no read and explains
@@ -178,6 +179,91 @@ func TestAdviceOfReplacedInvestigationIsDropped(t *testing.T) {
 				t.Errorf("model requests after another event = %v, want no more", got)
 			}
 		})
+	}
+}
+
+// onFirst runs once, while the first request waits, and hands every request
+// on to next.
+func onFirst(once func(), next http.Handler) http.Handler {
+	var first sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first.Do(once)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// TestAgentAdviceOfReplacedInvestigationIsDropped is the same race for the
+// agent: the re-investigation arrives while the model chooses the reads of
+// the first round. The reads and the conclusion made for the investigation
+// that is gone are not written; the second assessment starts over, so what is
+// stored holds the read the second plan chose and not the first plan's.
+func TestAgentAdviceOfReplacedInvestigationIsDropped(t *testing.T) {
+	model := &scripted{
+		plans: []string{
+			`{"reads":["queue.enqueue_rate"],"done":true}`,
+			`{"reads":["queue.dequeue_rate"],"done":true}`,
+		},
+		conclude: plainConclusion,
+	}
+	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
+	var key client.ObjectKey
+	d.model = newModel(t, onFirst(func() {
+		if err := d.replaceInvestigation(key, secondRun); err != nil {
+			t.Errorf("replace the investigation: %v", err)
+		}
+	}, model))
+	d.r.Advisor = &advisor.Client{URL: d.model.URL, Model: "scripted"}
+	patches := d.countPatches(nil)
+	key = d.incident("inc-agent-replaced", "no-procedure", withTriage)
+
+	var lines []string
+	if err := d.reconcile(ctrl.LoggerInto(context.Background(), capture(&lines)), key); err != nil {
+		t.Fatal(err)
+	}
+	inv := d.get(key).Status.Investigation
+	if inv.Run != 2 {
+		t.Fatalf("test setup: the stored investigation is run %d, want the re-investigation", inv.Run)
+	}
+	adv := inv.Advice
+	if adv == nil || adv.State != v1alpha1.AdviceComplete || adv.Mode != v1alpha1.AdviceModeAgent || adv.Rounds != 1 {
+		t.Fatalf("advice = %+v, want run 2 assessed by the agent in one round", adv)
+	}
+	if len(adv.Reads) != 1 || adv.Reads[0].ID != "E1" || adv.Reads[0].QueryID != "queue.dequeue_rate" ||
+		adv.Reads[0].RequestedBy != v1alpha1.RequestedByModel {
+		t.Errorf("reads = %+v, want only the second plan's choice, numbered from E1", adv.Reads)
+	}
+	if got := hypothesisTexts(adv); !slices.Equal(got, []string{"The containers keep crashing."}) {
+		t.Errorf("hypotheses = %q", got)
+	}
+	if adv.StartedAt.Before(&inv.StartedAt) {
+		t.Errorf("the assessment started %v, before its investigation %v", adv.StartedAt, inv.StartedAt)
+	}
+	want := []string{advisor.StepPlan, advisor.StepConclude, advisor.StepPlan, advisor.StepConclude}
+	if got := model.steps(); !slices.Equal(got, want) {
+		t.Fatalf("model requests = %v, want two assessments", got)
+	}
+	// The second assessment is not shown what the first one read.
+	if second := model.requests()[2]; strings.Contains(second.user, "\nE1 ") || !strings.Contains(second.schema, `"queue.enqueue_rate"`) {
+		t.Errorf("the second assessment starts from the first one's read:\n%s\n%s", second.user, second.schema)
+	}
+	if n := patches.Load(); n != 1 {
+		t.Errorf("status patches = %d, want one: the first assessment is never sent", n)
+	}
+	if !slices.ContainsFunc(lines, func(l string) bool { return strings.Contains(l, "assessment dropped") }) {
+		t.Errorf("the drop is not logged: %q", lines)
+	}
+	d.r.mu.Lock()
+	kept := len(d.r.kept)
+	d.r.mu.Unlock()
+	if kept != 0 {
+		t.Errorf("assessments kept = %d, want none", kept)
+	}
+	// Nothing is left to do.
+	if err := d.reconcile(context.Background(), key); err != nil {
+		t.Fatal(err)
+	}
+	if got := model.steps(); len(got) != 4 {
+		t.Errorf("model requests after another event = %v, want no more", got)
 	}
 }
 
