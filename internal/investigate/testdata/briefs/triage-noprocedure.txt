@@ -1,0 +1,38 @@
+Incident: WorkerCrashLooping · demo-worker · staging
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:06:00Z
+
+Impact: No procedure matches this alert, so its impact has not been assessed.
+
+Facts: none
+
+Workload findings:
+- Containers are restarting in a crash loop. Pods waiting, by reason: CrashLoopBackOff 1 pods; Container restarts: 14 restarts [T4, T3]
+- Fewer replicas are ready than desired. Desired replicas: 2 replicas; Ready replicas: 1 replicas [T1, T2]
+- A rollout started during the evidence window. Rollouts started in the window: 1 revisions; Age of the newest rollout: 438 s [T8, T7]
+- This alert has fired for this service before. Earlier episodes of this alert: 2 episodes [T12]
+
+Hypothesis: none
+
+Missing evidence: none
+
+Timeline: none
+
+Procedure: no matching procedure.
+History: No verified precedent.
+
+Next step: none.
+
+Evidence:
+T1 triage.replicas_desired available 2 replicas observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T2 triage.replicas_ready available 1 replicas observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T3 triage.pods_restarts available 14 restarts observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T4 triage.pods_waiting available CrashLoopBackOff 1 pods observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T5 triage.pods_terminated available Error 1 pods observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T6 triage.pods_unschedulable available 0 pods observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T7 triage.rollout_age available 438 s observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T8 triage.rollout_revisions available 1 revisions observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T9 triage.hpa_desired missing window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T10 triage.hpa_max missing window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T11 triage.events available BackOff 9, Unhealthy 4, ScalingReplicaSet 1 events observed 2026-01-15T10:06:01Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z kubernetes:deployments/staging-demo/demo-worker
+T12 triage.earlier_episodes available 2 episodes observed 2026-01-15T10:06:02Z window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z olorin:incidents
+T13 triage.firing_elsewhere error (forbidden) window 2026-01-15T09:51:00Z/2026-01-15T10:06:00Z olorin:incidents

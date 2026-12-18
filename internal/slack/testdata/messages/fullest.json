@@ -1,0 +1,79 @@
+{
+  "text": "🔴 Firing: OldestMessageAgeHigh · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · OldestMessageAgeHigh · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Notice: the procedure changed after this incident was investigated: playbook test.worker-capacity revision sha256:000000000000 when investigated, sha256:32685a61a620 now; catalogue revision sha256:c3eb859951f0 when investigated, sha256:c3eb859951f0 now. Recorded measurements are shown; the procedure's details are not.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: Not shown, because the procedure changed after this incident was investigated. The size of the impact is not established.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Workload findings:\n- Containers are restarting in a crash loop. [T4, T3]\n- Fewer replicas are ready than desired. [T1, T2]\n- A rollout started during the evidence window. [T8, T7]\n- This alert has fired for this service before. [T12]\nFacts:\n- Oldest message age: 240 s (09:51:00–10:06:00 UTC) [E1]\n- Oldest message age at the start of the window: 20 s (09:51:00–10:06:00 UTC) [E2]\n- Average enqueue rate: 12 msg/s (09:51:00–10:06:00 UTC) [E3]\n- Average dequeue rate: 8 msg/s (09:51:00–10:06:00 UTC) [E4]\n- Ready worker replicas: 2 replicas (09:51:00–10:06:00 UTC) [E5]\n- Share of workers busy: 0.97 ratio (09:51:00–10:06:00 UTC) [E6]\n- Database connection wait p95: 100 ms (09:51:00–10:06:00 UTC) [E7]\n- Free database connections: 14 connections (09:51:00–10:06:00 UTC) [E8]\n- Database pool connections by client: reporting 41, worker-2 5 connections [E9] (read because the playbook asked)\n- Database connections in use: 46 connections (09:51:00–10:06:00 UTC) [E10] (requested by the model)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Hypothesis: Workers are waiting for database connections; adding workers would add contention.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Model assessment by the agent (qwen-27b; not verified, may be wrong):\n- The new version cannot reach its database and exits at start. [T4, T8, L1] (confidence: high)\n- The reporting client holds most pool connections. [E9] (confidence: low)\nRuled out by the evidence, according to the model:\n- The containers are not running out of memory, since none was terminated for it. [T5]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Missing evidence:\n- E11 worker.busy_workers: error (timeout) (requested by the model)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: Read: Database pool connections by client (query database.pool_connections_by_client).",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "Procedure test.worker-capacity v1 · Incident inc-f · Full brief: olorin brief inc-f",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}
