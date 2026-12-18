@@ -1,6 +1,8 @@
 // Package operator wires the webhook receiver, the Incident controller and,
-// with knowledge, the investigation controller and, with an advisor, the
-// advice controller into one controller-runtime manager.
+// with knowledge, the investigation controller (with its sources: Prometheus,
+// the Kubernetes API and, for triage, the incident store and container logs)
+// and, with an advisor, the advice controller into one controller-runtime
+// manager.
 package operator
 
 import (
@@ -14,6 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -27,7 +30,9 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/collect/incidents"
 	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/collect/logs"
 	"github.com/meal/olorin/internal/collect/prom"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/controller"
@@ -151,16 +156,18 @@ func New(restCfg *rest.Config, opts Options) (ctrl.Manager, error) {
 // setupInvestigation adds the investigation controller and, with an advisor
 // configured, the advice controller; both read with the same sources and
 // count in the same metrics. Kubernetes reads reach namespaces outside the
-// manager's cache, so they use the API reader.
+// manager's cache, so they use the API reader. With triage the investigation
+// controller also reads the operator's own incident store, through the
+// manager's client, and with triage.logs the container logs.
 func setupInvestigation(mgr ctrl.Manager, opts Options) error {
 	kubeSource := &kube.Source{Reader: mgr.GetAPIReader(), Now: opts.Now}
-	var promSource evidence.LiveSource = evidence.DisabledSource{Name: evidence.SourcePrometheus}
-	if p := opts.Config.Prometheus; p != nil {
-		promSource = &prom.Source{URL: p.URL, TokenFile: p.TokenFile}
-	}
 	sources := map[string]evidence.LiveSource{
-		evidence.SourcePrometheus: promSource,
+		evidence.SourcePrometheus: prometheusSource(opts.Config),
 		evidence.SourceKubernetes: kubeSource,
+	}
+	readLogs, err := logReader(opts.Config, mgr.GetConfig(), mgr.GetAPIReader())
+	if err != nil {
+		return err
 	}
 	metrics := investigate.NewMetrics(opts.Registerer)
 	r := &investigate.Reconciler{
@@ -169,6 +176,8 @@ func setupInvestigation(mgr ctrl.Manager, opts Options) error {
 		Knowledge: opts.Knowledge,
 		Sources:   sources,
 		Timeline:  kubeSource.Timeline,
+		Incidents: incidentStore(mgr.GetClient(), opts.Now),
+		Logs:      readLogs,
 		Now:       opts.Now,
 		Metrics:   metrics,
 	}
@@ -184,18 +193,67 @@ func setupInvestigation(mgr ctrl.Manager, opts Options) error {
 		Config:    opts.Config,
 		Knowledge: opts.Knowledge,
 		Sources:   sources,
-		Advisor: &advisor.Client{
-			URL: a.URL, Model: a.Model, TokenFile: a.TokenFile,
-			Reasoning: advisor.Reasoning{Reads: a.Reasoning.Reads, Hypotheses: a.Reasoning.Hypotheses},
-		},
-		Budget:  a.Budget,
-		Now:     opts.Now,
-		Metrics: metrics,
+		Advisor:   advisorClient(a),
+		Budget:    a.Budget,
+		Now:       opts.Now,
+		Metrics:   metrics,
 	}
 	if err := advice.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up advice controller: %w", err)
 	}
 	return nil
+}
+
+// prometheusSource is the configured Prometheus, with the CA bundle its
+// certificate may be signed by; without an evidence.prometheus block the
+// source is disabled. The source holds a lock, so it is built once and
+// passed by pointer.
+func prometheusSource(cfg *config.Config) evidence.LiveSource {
+	p := cfg.Prometheus
+	if p == nil {
+		return evidence.DisabledSource{Name: evidence.SourcePrometheus}
+	}
+	return &prom.Source{URL: p.URL, TokenFile: p.TokenFile, CAFile: p.CAFile}
+}
+
+// advisorClient is the client of the configured model, with its CA bundle
+// and the reasoning level of each step; the agent's level only with the
+// agent block.
+func advisorClient(a *config.Advisor) *advisor.Client {
+	c := &advisor.Client{
+		URL: a.URL, Model: a.Model, TokenFile: a.TokenFile, CAFile: a.CAFile,
+		Reasoning: advisor.Reasoning{Reads: a.Reasoning.Reads, Hypotheses: a.Reasoning.Hypotheses},
+	}
+	if a.Agent != nil {
+		c.Reasoning.Agent = a.Agent.Reasoning
+	}
+	return c
+}
+
+// incidentStore returns, for one Incident, the source of the operator's own
+// incident store. It lists Incidents in that Incident's namespace only,
+// which the reader's cache covers.
+func incidentStore(reader client.Reader, now func() time.Time) func(*v1alpha1.Incident) evidence.LiveSource {
+	return func(inc *v1alpha1.Incident) evidence.LiveSource {
+		return &incidents.Source{Reader: reader, Incident: inc, Now: now}
+	}
+}
+
+// logReader returns what reads the log excerpts of a target, or nil without
+// a triage.logs block: no client for pods/log is built then, and the chart
+// grants no permission for it. pods finds the target's pods around the
+// cache; the logs themselves need a clientset, because pods/log is not an
+// object a controller-runtime client reads.
+func logReader(cfg *config.Config, restCfg *rest.Config, pods client.Reader) (func(context.Context, evidence.Target) []logs.Excerpt, error) {
+	if cfg.Triage == nil || cfg.Triage.Logs == nil {
+		return nil, nil
+	}
+	clientset, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return nil, fmt.Errorf("build the client for container logs: %w", err)
+	}
+	src := &logs.Source{Pods: pods, Logs: logs.ClientTailer{Client: clientset}, TailLines: cfg.Triage.Logs.TailLines}
+	return src.Excerpts, nil
 }
 
 // webhookServer serves the receiver. It runs on every replica, not only the
