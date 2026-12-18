@@ -465,3 +465,50 @@ func TestFindingAndAssessmentHelpers(t *testing.T) {
 		t.Errorf("AssessmentLines without an assessment = %q", got)
 	}
 }
+
+// TestDescribePrefersTheCatalogue covers a catalogue that names one of its
+// queries like a built-in triage query; nothing reserves the prefix. A record
+// of the catalogue's query is labelled with the catalogue's description, and
+// a triage record, which is described without a catalogue, keeps its own.
+func TestDescribePrefersTheCatalogue(t *testing.T) {
+	raw, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const from, to = "id: worker.busy_ratio\n", "id: triage.pods_restarts\n"
+	if strings.Count(string(raw), from) != 1 {
+		t.Fatalf("%s does not define worker.busy_ratio once", catalogPath)
+	}
+	path := filepath.Join(t.TempDir(), "queries.yaml")
+	if err := os.WriteFile(path, []byte(strings.Replace(string(raw), from, to, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := evidence.LoadCatalog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Describe(cat, "triage.pods_restarts"); got != "Share of workers busy" {
+		t.Errorf("Describe of a catalogue query named like a triage query = %q, want the catalogue's description", got)
+	}
+	if got := Describe(cat, "triage.pods_waiting"); got != "Pods waiting, by reason" {
+		t.Errorf("Describe(triage.pods_waiting) = %q", got)
+	}
+	if got := Describe(nil, "triage.pods_restarts"); got != "Container restarts" {
+		t.Errorf("Describe without a catalogue = %q", got)
+	}
+
+	b := Brief{Triage: triageRecords()}
+	var restarts evidence.Evidence
+	for _, e := range b.Triage {
+		if e.QueryID == "triage.pods_restarts" {
+			restarts = e
+		}
+	}
+	if restarts.ID == "" {
+		t.Fatal("the triage records hold no triage.pods_restarts")
+	}
+	got := FindingText(b, Finding{Text: "A container restarted.", EvidenceRefs: []string{restarts.ID}})
+	if !strings.HasPrefix(got, "A container restarted. Container restarts: ") {
+		t.Errorf("FindingText = %q, want the built-in description of the triage record", got)
+	}
+}

@@ -291,18 +291,20 @@ var triageDescriptions = map[string]string{
 	"triage.firing_elsewhere":   "Other incidents firing in this environment",
 }
 
-// Describe is the description of a query: the fixed one of a built-in triage
-// query, else the catalogue's, or the query's ID when the catalogue has none.
-// cat may be nil; only the built-in queries are then described.
+// Describe is the description of a query: the catalogue's when the catalogue
+// defines the query, else the fixed one of a built-in triage query, or the
+// query's ID when neither has one. The catalogue comes first because nothing
+// keeps it from naming a query like a built-in one, and whoever passes a
+// catalogue describes a record of a catalogue query; a triage record is
+// described with a nil cat, which leaves only the built-in queries.
 func Describe(cat *evidence.Catalog, queryID string) string {
+	if cat != nil {
+		if q, ok := cat.Query(queryID); ok && q.Description != "" {
+			return q.Description
+		}
+	}
 	if d, ok := triageDescriptions[queryID]; ok {
 		return d
-	}
-	if cat == nil {
-		return queryID
-	}
-	if q, ok := cat.Query(queryID); ok && q.Description != "" {
-		return q.Description
 	}
 	return queryID
 }
