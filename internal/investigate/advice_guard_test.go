@@ -214,7 +214,7 @@ func TestAgentAdviceOfReplacedInvestigationIsDropped(t *testing.T) {
 	}, model))
 	d.r.Advisor = &advisor.Client{URL: d.model.URL, Model: "scripted"}
 	patches := d.countPatches(nil)
-	key = d.incident("inc-agent-replaced", "no-procedure", withTriage)
+	key = d.incident("inc-agent-replaced", "no-procedure", withStoredTriage)
 
 	var lines []string
 	if err := d.reconcile(ctrl.LoggerInto(context.Background(), capture(&lines)), key); err != nil {

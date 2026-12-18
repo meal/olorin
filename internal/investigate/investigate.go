@@ -37,8 +37,9 @@ const (
 	lookBack = 15 * time.Minute
 	// maxWindow is the longest window read.
 	maxWindow = time.Hour
-	// conflictRetry is how soon a re-run is made again after its write met
-	// a newer Incident.
+	// conflictRetry is how soon a write refused because another writer
+	// changed the Incident meanwhile is tried again: a re-run is made
+	// again, a kept assessment is offered again.
 	conflictRetry = 200 * time.Millisecond
 )
 

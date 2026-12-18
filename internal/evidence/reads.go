@@ -6,6 +6,10 @@ import "slices"
 // triage reads from it; a catalogue may not name it.
 const SourceOlorin = "olorin"
 
+// ReservedPrefix starts the IDs of the built-in triage queries. A catalogue
+// may not use it.
+const ReservedPrefix = "triage."
+
 // Reads of the Kubernetes source: what a catalogue entry's `read` may name.
 // Every one is about the target Deployment of the incident's service, in the
 // namespace the configuration gives it. A pod of the target is a pod in that

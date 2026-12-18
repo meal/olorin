@@ -34,9 +34,6 @@ const (
 	// measured when no playbook matched, so it may choose more then.
 	maxModelReads            = 2
 	maxModelReadsNoProcedure = 4
-	// conflictRetry is how long after a refused write the kept assessment is
-	// offered again: the Incident was changed by another writer meanwhile.
-	conflictRetry = 200 * time.Millisecond
 )
 
 // AdviceReconciler asks the Advisor about each investigation of a firing

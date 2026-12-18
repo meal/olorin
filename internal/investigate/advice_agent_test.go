@@ -197,8 +197,8 @@ func storedTriage() *v1alpha1.Triage {
 	return tri
 }
 
-// withTriage stores storedTriage in the investigation.
-func withTriage(inc *v1alpha1.Incident) {
+// withStoredTriage stores storedTriage in the investigation.
+func withStoredTriage(inc *v1alpha1.Incident) {
 	if inv := inc.Status.Investigation; inv != nil {
 		inv.Triage = storedTriage()
 	}
@@ -291,7 +291,7 @@ func TestAgentRounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			model := &scripted{plans: tc.plans, conclude: plainConclusion}
 			d := newAgentAdvice(t, tc.agent, model, agentValues())
-			key := d.incident("inc-rounds", tc.scenario, withTriage)
+			key := d.incident("inc-rounds", tc.scenario, withStoredTriage)
 			adv := mustReconcile(t, d, key)
 
 			if adv.State != v1alpha1.AdviceComplete || adv.Mode != v1alpha1.AdviceModeAgent || adv.Rounds != tc.rounds ||
@@ -380,7 +380,7 @@ func firstLine(s string) string {
 func TestAgentPlaybookReadComesFirst(t *testing.T) {
 	model := &scripted{plans: []string{`{"reads":[],"done":true}`}, conclude: plainConclusion}
 	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
-	key := d.incident("inc-playbook-read", "b-pool", withTriage)
+	key := d.incident("inc-playbook-read", "b-pool", withStoredTriage)
 	adv := mustReconcile(t, d, key)
 
 	if len(adv.Reads) != 1 || adv.Reads[0].ID != "E9" || adv.Reads[0].RequestedBy != v1alpha1.RequestedByPlaybook ||
@@ -409,7 +409,7 @@ func TestAgentNothingToChoose(t *testing.T) {
 	// the two entries stored here nothing of the catalogue is left.
 	rest := []string{"database.pool_connections_in_use", "worker.busy_workers"}
 	key := d.incident("inc-nothing-to-choose", "b-pool", func(inc *v1alpha1.Incident) {
-		withTriage(inc)
+		withStoredTriage(inc)
 		inv := inc.Status.Investigation
 		if inv == nil {
 			return
@@ -498,7 +498,7 @@ func TestAgentCitesTriageAndLogs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			model := &scripted{plans: []string{`{"reads":["queue.enqueue_rate"],"done":true}`}, conclude: conclusion}
 			d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6, Logs: tc.logs}, model, agentValues())
-			key := d.incident("inc-cites", "no-procedure", withTriage)
+			key := d.incident("inc-cites", "no-procedure", withStoredTriage)
 			adv := mustReconcile(t, d, key)
 
 			if adv.State != v1alpha1.AdviceComplete || adv.Dropped != tc.dropped {
@@ -561,7 +561,7 @@ func TestAgentModelFails(t *testing.T) {
 				conclude: plainConclusion, fail: map[string]bool{tc.fail: true},
 			}
 			d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
-			key := d.incident("inc-fails", "b-pool", withTriage)
+			key := d.incident("inc-fails", "b-pool", withStoredTriage)
 			adv := mustReconcile(t, d, key)
 
 			if adv.State != v1alpha1.AdviceFailed || adv.ErrorClass != evidence.ClassBadResponse || adv.Mode != v1alpha1.AdviceModeAgent ||
@@ -612,7 +612,7 @@ func TestAgentRejected(t *testing.T) {
 		`"ruledOut":[{"text":"The workload was not scaled down.","evidence":["T1"]}]}`
 	model := &scripted{plans: []string{`{"reads":[],"done":true}`}, conclude: conclusion}
 	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
-	key := d.incident("inc-rejected", "no-procedure", withTriage)
+	key := d.incident("inc-rejected", "no-procedure", withStoredTriage)
 	adv := mustReconcile(t, d, key)
 
 	if adv.State != v1alpha1.AdviceRejected || adv.Dropped != 2 || len(adv.Hypotheses) != 0 || len(adv.RuledOut) != 0 || adv.ErrorClass != "" {
@@ -630,7 +630,7 @@ func TestAgentMetrics(t *testing.T) {
 		conclude: plainConclusion,
 	}
 	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
-	key := d.incident("inc-metrics", "no-procedure", withTriage)
+	key := d.incident("inc-metrics", "no-procedure", withStoredTriage)
 	mustReconcile(t, d, key)
 
 	m := d.r.Metrics
@@ -664,7 +664,7 @@ func TestAgentBudget(t *testing.T) {
 	t.Cleanup(func() { close(model.hold) })
 	d := newAgentAdvice(t, config.Agent{MaxRounds: 3, MaxReads: 6}, model, agentValues())
 	d.r.Budget = 3 * time.Second
-	key := d.incident("inc-budget", "no-procedure", withTriage)
+	key := d.incident("inc-budget", "no-procedure", withStoredTriage)
 	began := time.Now()
 	adv := mustReconcile(t, d, key)
 
@@ -682,7 +682,7 @@ func TestAgentBudget(t *testing.T) {
 // Incident.
 func TestAgentUnusableTriage(t *testing.T) {
 	broken := func(inc *v1alpha1.Incident) {
-		withTriage(inc)
+		withStoredTriage(inc)
 		if inv := inc.Status.Investigation; inv != nil {
 			inv.Triage.Records[0].Value = "many"
 		}
@@ -770,7 +770,7 @@ func TestTwoStepIgnoresTriage(t *testing.T) {
 		defer rec.mu.Unlock()
 		return rec.got
 	}
-	plain, withStored := bodies(nil), bodies(withTriage)
+	plain, withStored := bodies(nil), bodies(withStoredTriage)
 	if len(plain) != 2 || len(withStored) != 2 {
 		t.Fatalf("requests: %d without triage, %d with; want 2 and 2", len(plain), len(withStored))
 	}
@@ -924,7 +924,7 @@ func TestAgentPrunedAdviceIsWrittenAgain(t *testing.T) {
 		}
 		return nil
 	})
-	key := d.incident("inc-pruned", "no-procedure", withTriage)
+	key := d.incident("inc-pruned", "no-procedure", withStoredTriage)
 	if err := d.reconcile(context.Background(), key); err == nil {
 		t.Fatal("first reconcile: no error, want the injected write failure")
 	}

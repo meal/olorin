@@ -122,6 +122,10 @@ func LoadCatalog(path string) (*Catalog, error) {
 		switch {
 		case q.ID == "":
 			return nil, fmt.Errorf("%s: query without id", path)
+		case strings.HasPrefix(q.ID, ReservedPrefix):
+			// The built-in triage queries own these IDs; a brief tells a
+			// triage record from a catalogue one by its query ID.
+			return nil, fmt.Errorf("%s: query %q: IDs starting with %q are reserved for the built-in triage reads", path, q.ID, ReservedPrefix)
 		case q.Unit == "":
 			return nil, fmt.Errorf("%s: query %q has no unit", path, q.ID)
 		case !aggregates[q.Aggregate]:

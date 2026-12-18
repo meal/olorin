@@ -394,3 +394,15 @@ func TestWorkloadQueriesAreKubernetesEntries(t *testing.T) {
 		t.Errorf("WorkloadQueries = %+v, want only the kubernetes entry c", got)
 	}
 }
+
+func TestCatalogRefusesReservedIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queries.yaml")
+	body := "queries:\n  - id: triage.pods_waiting\n    unit: pods\n    aggregate: last\n    description: Mine\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadCatalog(path)
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("want an error naming the reserved prefix, got %v", err)
+	}
+}
