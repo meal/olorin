@@ -37,8 +37,7 @@ type runStep struct {
 // v1alpha1.MaxInvestigationRuns runs were made. A value equal to the stored
 // request is no request, whatever else is true.
 func nextStep(inc *v1alpha1.Incident) runStep {
-	if inc.Spec.State != v1alpha1.StateFiring ||
-		meta.IsStatusConditionTrue(inc.Status.Conditions, v1alpha1.ConditionSuperseded) {
+	if !investigable(inc) {
 		return runStep{}
 	}
 	asked := inc.Annotations[v1alpha1.AnnotationReinvestigate]
@@ -59,6 +58,13 @@ func nextStep(inc *v1alpha1.Incident) runStep {
 		return runStep{refused: rerunLimit}
 	}
 	return runStep{run: true, rerun: true, request: asked}
+}
+
+// investigable reports whether inc is firing and no later episode has
+// superseded it.
+func investigable(inc *v1alpha1.Incident) bool {
+	return inc.Spec.State == v1alpha1.StateFiring &&
+		!meta.IsStatusConditionTrue(inc.Status.Conditions, v1alpha1.ConditionSuperseded)
 }
 
 // pending reports whether inc needs an investigation now: its first, or
@@ -84,7 +90,8 @@ func validRequest(s string) bool {
 // prunedField names the first field of sent that the API server did not store: its
 // Incident CRD predates the field and pruned it from a successful write. It
 // returns "" when everything checked came back. A re-run whose number or
-// request were pruned would be asked for again on every event.
+// request were pruned would be asked for again on every event, which is why
+// Reconciler.probe puts the same question before a re-run is made.
 func prunedField(sent, stored *v1alpha1.Investigation) string {
 	switch {
 	case sent.Triage != nil && stored.Triage == nil:
@@ -132,4 +139,23 @@ func (r *Reconciler) forget(key types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.refused, key)
+	delete(r.incomplete, key)
+}
+
+// lostTriage remembers that the investigation just stored for this Incident
+// came back without its triage.
+func (r *Reconciler) lostTriage(key types.NamespacedName, uid types.UID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.incomplete == nil {
+		r.incomplete = map[types.NamespacedName]types.UID{}
+	}
+	r.incomplete[key] = uid
+}
+
+// foundTriage drops that memory: an investigation was stored whole.
+func (r *Reconciler) foundTriage(key types.NamespacedName) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.incomplete, key)
 }

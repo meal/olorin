@@ -82,6 +82,9 @@ type Reconciler struct {
 	// refused, so that it is logged and counted once.
 	mu      sync.Mutex
 	refused map[types.NamespacedName]refusedRequest
+	// incomplete holds the Incidents whose stored investigation lost its
+	// triage to an old CRD. A restart forgets.
+	incomplete map[types.NamespacedName]types.UID
 }
 
 // SetupWithManager runs the controller on Incident creates (a restart replays
@@ -116,6 +119,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 // it read: the patch only removes what that copy held, so an assessment
 // stored while the re-run was reading would otherwise survive into the new
 // investigation. A conflict makes the run again from the newer Incident.
+//
+// An Incident CRD from before triage and re-investigation prunes their
+// fields from a write that succeeds. Nothing is replaced on such a CRD:
+// before a stored investigation is replaced the API server is asked, with a
+// dry run, whether it would keep the new fields, and if not the reconcile
+// fails with ErrOldCRD having read and written nothing. Otherwise a re-run
+// that lost its number and request would be asked for again by every retry,
+// and each would erase the assessment made since. A first investigation is
+// written whatever the CRD keeps; one that lost its triage is counted as
+// what was stored, remembered, and made again once the CRD keeps triage.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	key := req.NamespacedName
 	var inc v1alpha1.Incident
@@ -126,7 +139,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	next := nextStep(&inc)
-	if !next.run && (next.refused == "" || r.wasRefused(key, inc.UID, inc.Annotations[v1alpha1.AnnotationReinvestigate])) {
+	if !next.run && !r.lacksTriage(key, &inc) &&
+		(next.refused == "" || r.wasRefused(key, inc.UID, inc.Annotations[v1alpha1.AnnotationReinvestigate])) {
 		return ctrl.Result{}, nil
 	}
 	// An event during a run queues another reconcile that may read the cache
@@ -143,25 +157,41 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if !next.run {
 		r.noteRefusal(ctx, key, &inc, next)
+	}
+	// complete: the stored investigation lost its triage to an old CRD and
+	// is made again, under its own number and request, if the CRD has been
+	// brought up to date.
+	complete := !next.run && r.lacksTriage(key, &inc)
+	if !next.run && !complete {
 		return ctrl.Result{}, nil
+	}
+	if next.rerun || complete {
+		if err := r.probe(ctx, &inc, next); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	began := time.Now()
 	inv, n := r.investigate(ctx, &inc)
 	inv.Request = next.request
 	patch := client.MergeFrom(inc.DeepCopy())
-	if next.rerun {
+	switch {
+	case next.rerun:
 		inv.Run = int32(RunOf(inc.Status.Investigation) + 1) //nolint:gosec // nextStep keeps it under MaxInvestigationRuns
 		patch = client.MergeFromWithOptions(inc.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		n.rerun = true
+	case complete:
+		inv.Run, inv.Request = inc.Status.Investigation.Run, inc.Status.Investigation.Request
+		patch = client.MergeFromWithOptions(inc.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	}
+	replaces := next.rerun || complete
 	inc.Status.Investigation = inv
 	if err := r.Client.Status().Patch(ctx, &inc, patch); err != nil {
 		switch {
 		case apierrors.IsNotFound(err):
 			r.forget(key)
 			return ctrl.Result{}, nil
-		case next.rerun && apierrors.IsConflict(err):
+		case replaces && apierrors.IsConflict(err):
 			ctrl.LoggerFrom(ctx).V(1).Info("the incident changed during the re-run; running again")
 			return ctrl.Result{RequeueAfter: conflictRetry}, nil
 		}
@@ -182,14 +212,68 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, ErrOldCRD
 		}
 		if field := prunedField(inv, stored.Status.Investigation); field != "" {
+			// What was stored is an investigation all the same: it is
+			// counted, as stored, this once. The retry writes nothing.
+			r.Metrics.written(stored.Status.Investigation, n, time.Since(began))
+			if inv.Triage != nil && stored.Status.Investigation.Triage == nil {
+				r.lostTriage(key, inc.UID)
+			}
 			return ctrl.Result{}, fmt.Errorf("status.investigation.%s was dropped: %w", field, ErrOldCRD)
 		}
 	}
+	r.foundTriage(key)
 	r.Metrics.written(inv, n, time.Since(began))
 	ctrl.LoggerFrom(ctx).Info("investigation written", "outcome", inv.Outcome, "run", RunOf(inv))
 	// A first investigation is made whatever the annotation holds.
 	r.noteRefusal(ctx, key, &inc, next)
 	return ctrl.Result{}, nil
+}
+
+// lacksTriage reports whether the investigation stored in inc is one whose
+// triage this process saw an old CRD drop, and which is still worth making
+// again: the Incident is firing and not superseded, triage is configured and
+// the record has a target and no triage. An investigation from before triage
+// was enabled looks the same in status and is left as it is, which is why
+// this is remembered and not read from the Incident.
+func (r *Reconciler) lacksTriage(key types.NamespacedName, inc *v1alpha1.Incident) bool {
+	r.mu.Lock()
+	uid, ok := r.incomplete[key]
+	r.mu.Unlock()
+	inv := inc.Status.Investigation
+	return ok && uid == inc.UID && r.Config != nil && r.Config.Triage != nil && investigable(inc) &&
+		inv != nil && inv.Target != nil && inv.Triage == nil
+}
+
+// probe asks the API server, with a dry run that stores nothing, whether it
+// would keep what the investigation about to replace the stored one must
+// carry: the number and request of a re-run, and triage when it is
+// configured and the Incident has a target. It returns ErrOldCRD, naming the
+// first field the Incident CRD would drop, and nil when all would be kept.
+func (r *Reconciler) probe(ctx context.Context, inc *v1alpha1.Incident, next runStep) error {
+	trial := inc.DeepCopy()
+	want := trial.Status.Investigation
+	if next.rerun {
+		want.Run = int32(RunOf(want) + 1) //nolint:gosec // nextStep keeps it under MaxInvestigationRuns
+		want.Request = next.request
+	}
+	if r.Config != nil && r.Config.Triage != nil && want.Target != nil && want.Triage == nil {
+		want.Triage = &v1alpha1.Triage{}
+	}
+	want = want.DeepCopy() // the answer is decoded into trial
+	if err := r.Client.Status().Patch(ctx, trial, client.MergeFrom(inc.DeepCopy()), client.DryRunAll); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil // the write that follows finds the same
+		}
+		return fmt.Errorf("ask whether the Incident CRD stores a re-investigation: %w", err)
+	}
+	kept := trial.Status.Investigation
+	if kept == nil {
+		return ErrOldCRD
+	}
+	if field := prunedField(want, kept); field != "" {
+		return fmt.Errorf("status.investigation.%s would be dropped, so the stored investigation is not replaced: %w", field, ErrOldCRD)
+	}
+	return nil
 }
 
 // noteRefusal logs and counts, once per Incident and value, a reinvestigate

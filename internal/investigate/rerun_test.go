@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -348,9 +349,12 @@ func TestReinvestigateRacesTheAssessment(t *testing.T) {
 		return interceptor.NewClient(c, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
 				inc := obj.(*v1alpha1.Incident)
+				// The question whether the CRD stores a re-run is not a write.
+				var o client.SubResourcePatchOptions
+				o.ApplyOptions(opts)
 				mu.Lock()
 				first := false
-				if inc.Status.Investigation != nil && inc.Status.Investigation.Run > 1 {
+				if len(o.DryRun) == 0 && inc.Status.Investigation != nil && inc.Status.Investigation.Run > 1 {
 					rerunPatches++
 					first = rerunPatches == 1
 				}
@@ -426,10 +430,16 @@ func crdWithout(t *testing.T, fields ...string) *apiextensionsv1.CustomResourceD
 }
 
 // TestOldCRDDropsNewFields: a CRD from before triage and re-investigation
-// stores the investigation without them. The write succeeds; the run must
-// fail with the error that says how to fix it and must not be counted.
+// stores the investigation without them. A first investigation is stored as
+// far as the CRD goes, counted once, and the run fails with the error that
+// says how to fix it. After that nothing is read and nothing is replaced for
+// as long as the CRD stays old, however often the reconcile is retried: an
+// assessment made meanwhile survives. Once the CRD is brought up to date the
+// re-run that was asked for is made and the investigation without triage is
+// made again.
 func TestOldCRDDropsNewFields(t *testing.T) {
-	cfg, c := envWithCRD(t, crdWithout(t, "triage", "run", "request"))
+	old := crdWithout(t, "triage", "run", "request")
+	cfg, c := envWithCRD(t, old)
 	know, err := LoadKnowledge("testdata/knowledge")
 	if err != nil {
 		t.Fatal(err)
@@ -445,17 +455,19 @@ func TestOldCRDDropsNewFields(t *testing.T) {
 		if triage {
 			conf.Triage = &config.Triage{}
 		}
-		r := &Reconciler{
+		return &Reconciler{
 			Client: h.c, reader: h.c, Config: conf, Knowledge: h.know,
 			Sources: map[string]evidence.LiveSource{evidence.SourcePrometheus: h.prom, evidence.SourceKubernetes: h.kube},
 			Now:     h.clock.Now, Metrics: NewMetrics(prometheus.NewRegistry()),
 		}
-		h.metrics = r.Metrics
-		return r
 	}
 	reconcile := func(r *Reconciler, name string) error {
 		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKey{Namespace: h.ns, Name: name}})
 		return err
+	}
+	counted := func(r *Reconciler) float64 {
+		h.metrics = r.Metrics
+		return h.written()
 	}
 	wantOldCRD := func(t *testing.T, err error, field string) {
 		t.Helper()
@@ -467,38 +479,178 @@ func TestOldCRDDropsNewFields(t *testing.T) {
 				t.Errorf("error %q lacks %q", err, want)
 			}
 		}
-		if got := h.written(); got != 0 {
-			t.Errorf("investigations counted = %v, want 0", got)
+	}
+	assess := func(name string) {
+		h.setStatus(name, func(s *v1alpha1.IncidentStatus) {
+			s.Investigation.Advice = &v1alpha1.Advice{
+				State: v1alpha1.AdviceNoEvidence, Model: "m", PromptRevision: "sha256:0123456789ab",
+				StartedAt: metav1.NewTime(h.clock.Now()), CompletedAt: metav1.NewTime(h.clock.Now()),
+			}
+		})
+	}
+	// retried reconciles name three more times, a minute apart, as the
+	// controller does after an error. Each must fail with ErrOldCRD naming
+	// field, read nothing and leave the stored investigation, its assessment
+	// included, as it is; none is counted.
+	retried := func(t *testing.T, r *Reconciler, name, field string) {
+		t.Helper()
+		before := h.get(name).Status.Investigation
+		if before == nil || before.Advice == nil {
+			t.Fatalf("test setup: stored investigation %+v, want one with an assessment", before)
+		}
+		prom, kube, n := h.prom.callCount(), h.kube.callCount(), counted(r)
+		for i := 1; i <= 3; i++ {
+			h.clock.Advance(time.Minute)
+			wantOldCRD(t, reconcile(r, name), field)
+			if p, k := h.prom.callCount()-prom, h.kube.callCount()-kube; p != 0 || k != 0 {
+				t.Fatalf("retry %d read again: %d prometheus and %d kubernetes calls, want none", i, p, k)
+			}
+			after := h.get(name).Status.Investigation
+			if after == nil || !after.StartedAt.Equal(&before.StartedAt) || after.Advice == nil {
+				t.Fatalf("retry %d replaced the stored investigation: %+v, want %+v", i, after, before)
+			}
+		}
+		if got := counted(r); got != n {
+			t.Errorf("investigations counted = %v, want %v: a retry writes none", got, n)
+		}
+		if got := testutil.ToFloat64(r.Metrics.reruns.WithLabelValues(rerunStarted)); got != 0 {
+			t.Errorf("reruns{started} = %v, want 0", got)
 		}
 	}
 
+	withTriage, plain := reconciler(true), reconciler(false)
+
 	t.Run("triage", func(t *testing.T) {
+		r := reconciler(true)
 		h.create("inc-old-triage")
-		wantOldCRD(t, reconcile(reconciler(true), "inc-old-triage"), "status.investigation.triage")
+		wantOldCRD(t, reconcile(r, "inc-old-triage"), "status.investigation.triage")
 		if inv := h.get("inc-old-triage").Status.Investigation; inv == nil || inv.Triage != nil {
 			t.Fatalf("test setup: stored investigation %+v, want one without triage", inv)
 		}
+		if got := counted(r); got != 1 {
+			t.Errorf("investigations counted = %v, want 1: it was stored, without triage", got)
+		}
+		if got := testutil.CollectAndCount(r.Metrics.findings); got != 0 {
+			t.Errorf("triage findings counted in %d series, want none: they were not stored", got)
+		}
+		assess("inc-old-triage")
+		retried(t, r, "inc-old-triage", "status.investigation.triage")
+
+		// A request for another investigation changes nothing either.
+		h.annotate("inc-old-triage", "r1")
+		retried(t, r, "inc-old-triage", "status.investigation.triage")
+
+		// The error ends with the incident.
+		h.resolve("inc-old-triage")
+		if err := reconcile(r, "inc-old-triage"); err != nil {
+			t.Errorf("Reconcile of the resolved incident: %v", err)
+		}
 	})
 	t.Run("request", func(t *testing.T) {
+		r := reconciler(false)
 		h.create("inc-old-request", func(inc *v1alpha1.Incident) {
 			inc.Annotations = map[string]string{v1alpha1.AnnotationReinvestigate: "r1"}
 		})
-		wantOldCRD(t, reconcile(reconciler(false), "inc-old-request"), "status.investigation.request")
+		wantOldCRD(t, reconcile(r, "inc-old-request"), "status.investigation.request")
+		if got := counted(r); got != 1 {
+			t.Errorf("investigations counted = %v, want 1: it was stored, without its request", got)
+		}
+		assess("inc-old-request")
+		// The stored investigation answers no request, so the value asks
+		// for a re-run, which this CRD cannot count.
+		retried(t, r, "inc-old-request", "status.investigation.run")
 	})
 	t.Run("run", func(t *testing.T) {
 		h.create("inc-old-run")
-		r := reconciler(false)
-		if err := reconcile(r, "inc-old-run"); err != nil {
+		if err := reconcile(plain, "inc-old-run"); err != nil {
 			t.Fatalf("first run: %v", err)
 		}
-		if got := h.written(); got != 1 {
+		if got := counted(plain); got != 1 {
 			t.Fatalf("investigations counted = %v, want 1: nothing of the first run is lost", got)
 		}
+		assess("inc-old-run")
 		h.annotate("inc-old-run", "r1")
-		r = reconciler(false)
-		wantOldCRD(t, reconcile(r, "inc-old-run"), "status.investigation.run")
-		if got := testutil.ToFloat64(r.Metrics.reruns.WithLabelValues(rerunStarted)); got != 0 {
-			t.Errorf("reruns{started} = %v, want 0", got)
+		retried(t, plain, "inc-old-run", "status.investigation.run")
+
+		// A restart remembers nothing and must not need to.
+		retried(t, reconciler(false), "inc-old-run", "status.investigation.run")
+	})
+	t.Run("an investigation from before triage was enabled is left alone", func(t *testing.T) {
+		h.create("inc-old-plain")
+		if err := reconcile(plain, "inc-old-plain"); err != nil {
+			t.Fatalf("first run: %v", err)
+		}
+		prom, kube := h.prom.callCount(), h.kube.callCount()
+		if err := reconcile(withTriage, "inc-old-plain"); err != nil {
+			t.Errorf("Reconcile with triage enabled: %v", err)
+		}
+		if p, k := h.prom.callCount()-prom, h.kube.callCount()-kube; p != 0 || k != 0 {
+			t.Errorf("investigated again: %d prometheus and %d kubernetes calls, want none", p, k)
+		}
+	})
+	t.Run("once the CRD is up to date", func(t *testing.T) {
+		h.create("inc-old-heal")
+		wantOldCRD(t, reconcile(withTriage, "inc-old-heal"), "status.investigation.triage")
+		first := h.get("inc-old-heal").Status.Investigation
+		assess("inc-old-heal")
+		h.clock.Advance(time.Minute)
+
+		scheme := runtime.NewScheme()
+		if err := apiextensionsv1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		crds, err := client.New(cfg, client.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var installed apiextensionsv1.CustomResourceDefinition
+		if err := crds.Get(context.Background(), client.ObjectKey{Name: old.Name}, &installed); err != nil {
+			t.Fatal(err)
+		}
+		installed.Spec = chartCRD(t).Spec
+		if err := crds.Update(context.Background(), &installed); err != nil {
+			t.Fatal(err)
+		}
+
+		// The API server takes a moment to serve the new schema.
+		eventually(t, "the investigation made again with triage", func() string {
+			if err := reconcile(withTriage, "inc-old-heal"); err != nil {
+				return err.Error()
+			}
+			return ""
+		})
+		inv := h.get("inc-old-heal").Status.Investigation
+		if inv == nil || inv.Triage == nil || len(inv.Triage.Records) == 0 {
+			t.Fatalf("stored investigation %+v, want one with triage", inv)
+		}
+		if inv.Run != 0 || inv.Request != "" || inv.StartedAt.Equal(&first.StartedAt) || inv.Advice != nil {
+			t.Errorf("stored investigation %+v, want a new first run without the old assessment", inv)
+		}
+		if got := counted(withTriage); got != 2 {
+			t.Errorf("investigations counted = %v, want 2: the one without triage and the one with", got)
+		}
+		if got := testutil.ToFloat64(withTriage.Metrics.reruns.WithLabelValues(rerunStarted)); got != 0 {
+			t.Errorf("reruns{started} = %v, want 0: nobody asked", got)
+		}
+		prom, kube := h.prom.callCount(), h.kube.callCount()
+		if err := reconcile(withTriage, "inc-old-heal"); err != nil {
+			t.Errorf("Reconcile of the completed investigation: %v", err)
+		}
+		if p, k := h.prom.callCount()-prom, h.kube.callCount()-kube; p != 0 || k != 0 {
+			t.Errorf("investigated a third time: %d prometheus and %d kubernetes calls, want none", p, k)
+		}
+
+		// The re-runs that were asked for are made now.
+		for _, name := range []string{"inc-old-run", "inc-old-request"} {
+			if err := reconcile(plain, name); err != nil {
+				t.Fatalf("re-run of %s: %v", name, err)
+			}
+			if inv := h.get(name).Status.Investigation; inv == nil || inv.Run != 2 || inv.Request != "r1" || inv.Advice != nil {
+				t.Errorf("%s: stored investigation %+v, want run 2 answering r1, without the old assessment", name, inv)
+			}
+		}
+		if got := testutil.ToFloat64(plain.Metrics.reruns.WithLabelValues(rerunStarted)); got != 2 {
+			t.Errorf("reruns{started} = %v, want 2", got)
 		}
 	})
 }
