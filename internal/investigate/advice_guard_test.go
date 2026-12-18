@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
@@ -212,6 +213,50 @@ func TestKeptAdviceOfReplacedInvestigationIsDropped(t *testing.T) {
 	}
 	if n := patches.Load(); n != 2 {
 		t.Errorf("status patches = %d, want the failed one and one write", n)
+	}
+}
+
+// TestAdviceReplacedRightAfterWrite: a re-investigation replaces the
+// investigation between the controller's write and its read-back, so the
+// read-back finds no advice. That is not an old CRD pruning the field: the
+// new investigation is assessed and nothing is reported.
+func TestAdviceReplacedRightAfterWrite(t *testing.T) {
+	d := newNumberedAdvice(t, &numbered{})
+	var key client.ObjectKey
+	var patches atomic.Int32
+	d.r.Client = interceptor.NewClient(d.w, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := c.SubResource(sub).Patch(ctx, obj, p, opts...); err != nil {
+				return err
+			}
+			if patches.Add(1) == 1 {
+				return d.replaceInvestigation(key, secondRun)
+			}
+			return nil
+		},
+	})
+	key = d.incident("inc-replaced-after", "a-scale", nil)
+	if err := d.reconcile(context.Background(), key); err != nil {
+		t.Fatalf("reconcile: %v, want no error (and no ErrOldCRD)", err)
+	}
+
+	inv := d.get(key).Status.Investigation
+	if inv.Run != 2 || inv.Advice == nil {
+		t.Fatalf("investigation = run %d, advice %+v; want run 2 assessed", inv.Run, inv.Advice)
+	}
+	if got := hypothesisTexts(inv.Advice); !slices.Equal(got, []string{"Answer two."}) {
+		t.Errorf("hypotheses = %q, want the second assessment's", got)
+	}
+	if n := patches.Load(); n != 2 {
+		t.Errorf("status patches = %d, want one for each investigation", n)
+	}
+	// Only what stayed stored is counted as written.
+	if got := testutil.ToFloat64(d.r.Metrics.assessments.WithLabelValues("Complete")); got != 1 {
+		t.Errorf("Complete assessments counted = %v, want 1", got)
+	}
+	want := []string{advisor.StepReads, advisor.StepHypotheses, advisor.StepReads, advisor.StepHypotheses}
+	if got := d.model.requests(); !slices.Equal(got, want) {
+		t.Errorf("model requests = %v, want two assessments", got)
 	}
 }
 

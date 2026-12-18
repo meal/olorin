@@ -258,16 +258,21 @@ func (r *AdviceReconciler) attempt(ctx context.Context, key types.NamespacedName
 		return ctrl.Result{}, false, nil
 	case !runOf(inv).is(k.run):
 		// The run guard: the assessment is of an investigation that is gone.
-		r.drop(key)
-		ctrl.LoggerFrom(ctx).Info("assessment dropped: its investigation was replaced",
-			"assessedRun", k.run.number, "storedRun", RunOf(inv))
+		r.dropReplaced(ctx, key, k.run, inv)
 		return ctrl.Result{}, true, nil
 	case inv.Advice != nil && !pruned(inv.Advice, k.advice):
 		r.forget(key)
 		return ctrl.Result{}, false, nil
 	}
-	res, err = r.write(ctx, key, inc, k.advice)
-	return res, false, err
+	return r.write(ctx, key, inc, k.advice)
+}
+
+// dropReplaced discards the assessment kept for key: it is of the
+// investigation was, and the Incident now stores inv.
+func (r *AdviceReconciler) dropReplaced(ctx context.Context, key types.NamespacedName, was run, inv *v1alpha1.Investigation) {
+	r.drop(key)
+	ctrl.LoggerFrom(ctx).Info("assessment dropped: its investigation was replaced",
+		"assessedRun", was.number, "storedRun", RunOf(inv))
 }
 
 // pruned reports whether stored is what an old CRD left of kept: this
@@ -366,19 +371,21 @@ func (r *AdviceReconciler) usable(inc *v1alpha1.Incident) (basis, string) {
 // reads it back. The patch carries inc's resource version: if the Incident
 // changed since that read, by a re-investigation or anything else, the API
 // server refuses it, and the kept assessment is checked and written again
-// shortly.
-func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, inc *v1alpha1.Incident, adv *v1alpha1.Advice) (ctrl.Result, error) {
+// shortly. replaced reports that the investigation was replaced right after
+// the write, taking the assessment with it; the new one is not assessed yet.
+func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, inc *v1alpha1.Incident, adv *v1alpha1.Advice) (res ctrl.Result, replaced bool, err error) {
 	base := inc.DeepCopy()
+	was := runOf(inc.Status.Investigation)
 	inc.Status.Investigation.Advice = adv
 	if err := r.Client.Status().Patch(ctx, inc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		switch {
 		case apierrors.IsNotFound(err):
 			r.forget(key)
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, false, nil
 		case apierrors.IsConflict(err):
-			return ctrl.Result{RequeueAfter: conflictRetry}, nil
+			return ctrl.Result{RequeueAfter: conflictRetry}, false, nil
 		}
-		return ctrl.Result{}, fmt.Errorf("write advice: %w", err)
+		return ctrl.Result{}, false, fmt.Errorf("write advice: %w", err)
 	}
 	// A CRD from before status.investigation.advice existed makes the API
 	// server prune the field: the patch succeeds and stores nothing. The
@@ -388,21 +395,28 @@ func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, 
 		if err := r.reader.Get(ctx, key, &stored); err != nil {
 			if apierrors.IsNotFound(err) {
 				r.forget(key)
-				return ctrl.Result{}, nil
+				return ctrl.Result{}, false, nil
 			}
-			return ctrl.Result{}, fmt.Errorf("read back advice: %w", err)
+			return ctrl.Result{}, false, fmt.Errorf("read back advice: %w", err)
+		}
+		got := stored.Status.Investigation
+		// A re-investigation since the write replaced the investigation and
+		// the advice with it: that is not a CRD pruning the field.
+		if got != nil && !runOf(got).is(was) {
+			r.dropReplaced(ctx, key, was, got)
+			return ctrl.Result{}, true, nil
 		}
 		// A CRD from before the agent keeps the advice and prunes its mode:
 		// what is stored would read as a two-step assessment.
-		if got := stored.Status.Investigation; got == nil || got.Advice == nil || got.Advice.Mode != adv.Mode {
-			return ctrl.Result{}, ErrOldCRD
+		if got == nil || got.Advice == nil || got.Advice.Mode != adv.Mode {
+			return ctrl.Result{}, false, ErrOldCRD
 		}
 	}
 	r.forget(key)
 	r.Metrics.adviceWritten(adv)
 	ctrl.LoggerFrom(ctx).Info("advice written", "state", adv.State, "mode", adv.Mode, "rounds", adv.Rounds,
 		"reads", len(adv.Reads), "hypotheses", len(adv.Hypotheses), "dropped", adv.Dropped)
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, false, nil
 }
 
 // assess makes the playbook's read, asks the model which reads to add, makes
