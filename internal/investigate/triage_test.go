@@ -423,6 +423,34 @@ func TestLogsStored(t *testing.T) {
 	}
 }
 
+// TestLogsStoredWithoutAPod: when the pod list itself failed, the log reader
+// returns one excerpt in error that names no pod and no container. It is
+// stored like any other.
+func TestLogsStoredWithoutAPod(t *testing.T) {
+	h := newHarness(t)
+	h.withTriage(troubledWorkload, troubledWorkloadRows)
+	h.cfg.Triage.Logs = &config.TriageLogs{TailLines: 200}
+	reader := &logReader{out: []logs.Excerpt{{
+		ID: "L1", State: evidence.StateError, ErrorClass: evidence.ClassForbidden,
+		Detail: "pods is forbidden: cannot list resource",
+	}}}
+	h.logs = reader.read
+	h.start()
+	h.create("inc-logs-nopod")
+	inv := h.await("inc-logs-nopod").Status.Investigation
+
+	want := []v1alpha1.LogExcerpt{{ID: "L1", State: "error", ErrorClass: evidence.ClassForbidden}}
+	if inv.Triage == nil || !apiequality.Semantic.DeepEqual(inv.Triage.Logs, want) {
+		t.Fatalf("logs = %+v, want %+v", inv.Triage, want)
+	}
+	if inv.Outcome != v1alpha1.OutcomeComplete {
+		t.Errorf("outcome = %s, want Complete: a failed log read changes nothing else", inv.Outcome)
+	}
+	if got := testutil.ToFloat64(h.metrics.logExcerpts.WithLabelValues("error")); got != 1 {
+		t.Errorf("log_excerpts{state=error} = %v, want 1", got)
+	}
+}
+
 // TestLogsOnlyWhenWantedAndEnabled: logs are not read for a workload whose
 // records show no trouble, without the triage.logs block, without a reader,
 // or once the run's deadline has passed.
