@@ -67,6 +67,9 @@ flags of ask:
                          (required): the model that is asked
   --namespace, --knowledge, --kubeconfig
                          as for brief
+  A question with a word that starts with - must be quoted or follow --,
+  after which nothing is a flag: olorin ask <incident> --config <file> --
+  what does -h mean
 
 flags of reinvestigate:
   --namespace <name>     namespace of the Incident (default $POD_NAMESPACE)

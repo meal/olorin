@@ -113,6 +113,7 @@ func TestRun(t *testing.T) {
 		{"usage lists the reinvestigate command", nil, 2, "olorin reinvestigate <incident> [flags]"},
 		{"usage lists the mcp command", nil, 2, "olorin mcp [flags]"},
 		{"usage explains the flags of ask", nil, 2, "flags of ask:"},
+		{"usage says how to ask a word that starts with -", nil, 2, "must be quoted or follow --"},
 		{"usage explains the flags of mcp", nil, 2, "flags of mcp:"},
 		{"usage explains the flags of reinvestigate", nil, 2, "flags of reinvestigate:"},
 		// The controller loads the slack block and goes on to contact the

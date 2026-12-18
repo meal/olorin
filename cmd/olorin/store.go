@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -67,18 +68,53 @@ func incidentClient(kubeconfig string) (client.Client, error) {
 
 // positional parses args for a command whose arguments and flags may come in
 // any order (`brief inc --namespace x`, `brief --namespace x inc`) and
-// returns the arguments. ok is false when a flag was refused; the flag set
-// has then said why.
+// returns the arguments. After `--` nothing is a flag: every argument that
+// follows is returned as it is, also one that starts with `-` and a second
+// `--`. ok is false when a flag was refused; the flag set has then said why.
+//
+// The arguments are walked here and not handed to fs.Parse as a whole: Parse
+// drops the `--` it stops at, and a caller that parsed what is left again
+// would take the words behind it for flags.
 func positional(fs *flag.FlagSet, args []string) (words []string, ok bool) {
-	for rest := args; ; {
-		if err := fs.Parse(rest); err != nil {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return append(words, args[i+1:]...), true
+		case len(arg) < 2 || arg[0] != '-':
+			// As the flag package reads it: a lone "-" is an argument.
+			words = append(words, arg)
+			continue
+		}
+		// A flag. Its value is the next argument unless it is written
+		// --name=value or the flag is a boolean; whatever that argument
+		// looks like, `--` included, it is the value. A flag that is not
+		// defined or is misspelt is given to Parse alone, which refuses it.
+		flagArgs := args[i : i+1]
+		if valueFollows(fs, arg) && i+1 < len(args) {
+			flagArgs = args[i : i+2]
+			i++
+		}
+		if err := fs.Parse(flagArgs); err != nil {
 			return nil, false
 		}
-		if fs.NArg() == 0 {
-			return words, true
-		}
-		words, rest = append(words, fs.Arg(0)), fs.Args()[1:]
 	}
+	return words, true
+}
+
+// valueFollows reports whether the flag written as arg takes the argument
+// after it as its value.
+func valueFollows(fs *flag.FlagSet, arg string) bool {
+	name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+	if strings.Contains(name, "=") {
+		return false
+	}
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	b, isBool := f.Value.(interface{ IsBoolFlag() bool })
+	return !isBool || !b.IsBoolFlag()
 }
 
 // incidentName parses the arguments of a command that takes exactly one

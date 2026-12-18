@@ -345,6 +345,31 @@ func TestAskCommand(t *testing.T) {
 		{name: "a question of which nothing is left", args: args(plain, "inc-done", "\x00\x1b", "\u202e"), code: 2,
 			stderr: "a question is required\nusage: olorin"},
 		{name: "unknown flag", args: args(plain, "inc-done", "what now?", "--nope"), code: 2, stderr: "flag provided but not defined"},
+		{
+			name:   "after -- every argument is a word of the question, also one that looks like a flag",
+			script: answer("The workers are busy.", "E6"),
+			args: []string{"ask", "inc-done", "--namespace", ns, "--knowledge", knowledgeDir, "--kubeconfig", kc, "--config", plain,
+				"--", "what", "does", "-h", "mean", "--", "-5", "--config", "--nope"},
+			stdout: "Question: what does -h mean -- -5 --config --nope\n\n" + label +
+				"The workers are busy. [E6]\n\nCited records:\n- E6 Share of workers busy: 0.97 ratio\n",
+			sent: []string{"Question: what does -h mean -- -5 --config --nope\n"}, calls: 1,
+		},
+		{
+			name:   "-- may follow the first words",
+			script: answer("The workers are busy.", "E6"),
+			args:   append(args(plain, "inc-done", "why"), "--", "-x"),
+			stdout: "Question: why -x\n\n" + label + "The workers are busy. [E6]\n\nCited records:\n- E6 Share of workers busy: 0.97 ratio\n",
+			sent:   []string{"Question: why -x\n"}, calls: 1,
+		},
+		{
+			name:   "a quoted question may hold a word that starts with -",
+			script: answer("The workers are busy.", "E6"),
+			args:   args(plain, "inc-done", "what does -h mean"),
+			stdout: "Question: what does -h mean\n\n" + label + "The workers are busy. [E6]\n\nCited records:\n- E6 Share of workers busy: 0.97 ratio\n",
+			calls:  1,
+		},
+		{name: "a word that starts with - and is neither quoted nor after -- is refused as a flag",
+			args: args(plain, "inc-done", "why", "-x"), code: 2, stderr: "flag provided but not defined: -x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
