@@ -118,7 +118,13 @@ func liveLine(q evidence.Query, ev evidence.Evidence, listed bool) (line string,
 		if ev.Truncated {
 			more = ", more not shown"
 		}
-		return fmt.Sprintf("available, %s by %s (%s%s)", count(len(ev.Rows), "row", "rows"), q.By, strings.Join(rows, ", "), more), true
+		// A table read of the Kubernetes source names its rows itself and
+		// has no by.
+		by := ""
+		if q.By != "" {
+			by = " by " + q.By
+		}
+		return fmt.Sprintf("available, %s%s (%s%s)", count(len(ev.Rows), "row", "rows"), by, strings.Join(rows, ", "), more), true
 	case evidence.StateMissing:
 		if !listed {
 			return "missing now; read only when a condition fails", true

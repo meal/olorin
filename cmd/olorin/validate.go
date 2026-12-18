@@ -18,6 +18,7 @@ import (
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/investigate"
 	"github.com/meal/olorin/internal/playbook"
+	"github.com/meal/olorin/internal/triage"
 )
 
 // runValidateCommand checks a knowledge directory the way the operator does
@@ -123,6 +124,9 @@ func validate(dir, configPath string) (report string, k *investigate.Knowledge, 
 		if err := investigate.CheckApplicable(k, cfg, logr.Discard()); err != nil {
 			return "", nil, nil, err
 		}
+		if err := checkWorkloadReads(k, cfg, dir); err != nil {
+			return "", nil, nil, err
+		}
 	}
 
 	var b strings.Builder
@@ -138,6 +142,9 @@ func validate(dir, configPath string) (report string, k *investigate.Knowledge, 
 			fmt.Fprintf(&b, "  %s\n", applicability(pb, cfg))
 		}
 	}
+	if cfg != nil && cfg.Triage != nil {
+		b.WriteString(triageReads(cfg.Triage))
+	}
 	if cfg != nil && cfg.Prometheus == nil {
 		for _, q := range k.Catalog.Queries() {
 			if q.Source == evidence.SourcePrometheus {
@@ -150,6 +157,44 @@ func validate(dir, configPath string) (report string, k *investigate.Knowledge, 
 		b.WriteString("not checked against a configuration: pass --config to check that each playbook's service and action target are configured\n")
 	}
 	return b.String(), k, cfg, nil
+}
+
+// checkWorkloadReads refuses a catalogue that reads more of a workload than
+// its Deployment while triage is off: the chart grants the permissions to
+// list pods, ReplicaSets and autoscalers only with triage, so every such
+// read would fail as forbidden. The operator refuses to start for the same
+// reason.
+func checkWorkloadReads(k *investigate.Knowledge, cfg *config.Config, dir string) error {
+	if cfg.Triage != nil {
+		return nil
+	}
+	qs := k.Catalog.WorkloadQueries()
+	if len(qs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s: query %q reads %s, which the operator may read only with triage.enabled: true in its configuration",
+		filepath.Join(dir, "queries.yaml"), qs[0].ID, qs[0].Read)
+}
+
+// triageReads lists what every investigation reads of its target workload
+// besides the playbook's evidence, under the IDs the records get.
+func triageReads(t *config.Triage) string {
+	var b strings.Builder
+	qs := triage.Queries()
+	fmt.Fprintf(&b, "triage: %d built-in reads of every investigated workload\n", len(qs))
+	for i, q := range qs {
+		unit := q.Unit
+		if q.IsTable() {
+			unit = "table of " + unit
+		}
+		fmt.Fprintf(&b, "  %s %s: %s %s, %s\n", triage.ID(i), q.ID, q.Source, q.Read, unit)
+	}
+	if t.Logs == nil {
+		b.WriteString("  log excerpts: not read (triage.logs is not enabled)\n")
+	} else {
+		fmt.Fprintf(&b, "  log excerpts: the last %d lines of at most two containers, when the workload shows trouble\n", t.Logs.TailLines)
+	}
+	return b.String()
 }
 
 // applicability says which sources' incidents pb is applied to. Start-up has

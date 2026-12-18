@@ -192,3 +192,112 @@ func TestValidateReadsTheKnowledgeDirectoryFromTheEnvironment(t *testing.T) {
 		t.Fatalf("exit code %d, stderr:\n%s", code, errOut.String())
 	}
 }
+
+// triageConfig writes valid.yaml with a triage block; logs is appended to
+// the block.
+func triageConfig(t *testing.T, logs string) string {
+	t.Helper()
+	base, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "testdata", "valid.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "triage.yaml")
+	write(t, path, string(base)+"triage:\n  enabled: true\n"+logs)
+	return path
+}
+
+// workloadCatalogue is the test knowledge with one more catalogue entry that
+// reads the pods of the workload: a read the chart permits only with triage.
+func workloadCatalogue(t *testing.T) string {
+	t.Helper()
+	return knowledgeCopy(t, func(dir string) {
+		path := filepath.Join(dir, "queries.yaml")
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, string(b)+`  - id: worker.restarts
+    unit: restarts
+    aggregate: last
+    description: Container restarts of the worker
+    source: kubernetes
+    read: pods.restarts
+`)
+	})
+}
+
+// With triage enabled the report lists the built-in reads, in the order
+// their records are numbered, so that an operator sees what every
+// investigation reads besides the playbook's evidence.
+func TestValidateListsTheTriageReads(t *testing.T) {
+	code, stdout, stderr := runValidate(t, "--knowledge", knowledgeDir, "--config", triageConfig(t, ""))
+	if code != 0 {
+		t.Fatalf("exit code %d, stderr:\n%s", code, stderr)
+	}
+	want := `triage: 13 built-in reads of every investigated workload
+  T1 triage.replicas_desired: kubernetes deployment.desiredReplicas, replicas
+  T2 triage.replicas_ready: kubernetes deployment.readyReplicas, replicas
+  T3 triage.pods_restarts: kubernetes pods.restarts, restarts
+  T4 triage.pods_waiting: kubernetes pods.waitingByReason, table of pods
+  T5 triage.pods_terminated: kubernetes pods.terminatedByReason, table of pods
+  T6 triage.pods_unschedulable: kubernetes pods.unschedulable, pods
+  T7 triage.rollout_age: kubernetes rollout.ageSeconds, s
+  T8 triage.rollout_revisions: kubernetes rollout.revisionsInWindow, revisions
+  T9 triage.hpa_desired: kubernetes hpa.desiredReplicas, replicas
+  T10 triage.hpa_max: kubernetes hpa.maxReplicas, replicas
+  T11 triage.events: kubernetes events.byReason, table of events
+  T12 triage.earlier_episodes: olorin incidents.earlierEpisodes, episodes
+  T13 triage.firing_elsewhere: olorin incidents.firingElsewhere, incidents
+  log excerpts: not read (triage.logs is not enabled)
+`
+	if !strings.Contains(stdout, want) {
+		t.Errorf("stdout does not list the triage reads:\n%s\nwant in it:\n%s", stdout, want)
+	}
+
+	_, stdout, stderr = runValidate(t, "--knowledge", knowledgeDir, "--config", triageConfig(t, "  logs:\n    enabled: true\n    tailLines: 500\n"))
+	if want := "  log excerpts: the last 500 lines of at most two containers, when the workload shows trouble\n"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout does not say how logs are read:\n%s%s", stdout, stderr)
+	}
+}
+
+// Without triage, and without a configuration, the report is what it was
+// before triage existed.
+func TestValidateSaysNothingAboutTriageWhenItIsOff(t *testing.T) {
+	valid := filepath.Join("..", "..", "internal", "config", "testdata", "valid.yaml")
+	for _, args := range [][]string{{"--knowledge", knowledgeDir}, {"--knowledge", knowledgeDir, "--config", valid}} {
+		code, stdout, stderr := runValidate(t, args...)
+		if code != 0 {
+			t.Fatalf("%v: exit code %d, stderr:\n%s", args, code, stderr)
+		}
+		if strings.Contains(stdout, "triage") || strings.Contains(stdout, "log excerpts") {
+			t.Errorf("%v: stdout mentions triage:\n%s", args, stdout)
+		}
+	}
+}
+
+// A catalogue entry that reads pods needs permissions the chart grants only
+// with triage: the operator refuses to start, and so does validate.
+func TestValidateRefusesAWorkloadReadWithoutTriage(t *testing.T) {
+	dir := workloadCatalogue(t)
+	valid := filepath.Join("..", "..", "internal", "config", "testdata", "valid.yaml")
+	code, stdout, stderr := runValidate(t, "--knowledge", dir, "--config", valid)
+	if code != 1 || stdout != "" {
+		t.Errorf("exit code %d, stdout:\n%s", code, stdout)
+	}
+	for _, want := range []string{"worker.restarts", "triage.enabled"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not contain %q:\n%s", want, stderr)
+		}
+	}
+
+	// With triage it is a catalogue like any other.
+	code, stdout, stderr = runValidate(t, "--knowledge", dir, "--config", triageConfig(t, ""))
+	if code != 0 || !strings.Contains(stdout, "is valid") {
+		t.Errorf("with triage: exit code %d, stderr:\n%s", code, stderr)
+	}
+	// Without a configuration nothing says whether triage is on.
+	code, stdout, stderr = runValidate(t, "--knowledge", dir)
+	if code != 0 || !strings.Contains(stdout, "not checked against a configuration") {
+		t.Errorf("without a configuration: exit code %d, stderr:\n%s", code, stderr)
+	}
+}
