@@ -467,6 +467,23 @@ func TestBackOffBetweenCrashAndRestart(t *testing.T) {
 	}
 }
 
+// TestBackOffCountsOncePerPodAndStaysATermination: a pod with two containers
+// in the back-off, one of them already named so by the kubelet, is one pod
+// waiting in CrashLoopBackOff, and the terminations are still counted under
+// their own reason as before.
+func TestBackOffCountsOncePerPodAndStaysATermination(t *testing.T) {
+	c := fakeClient(workload("demo-worker"),
+		pod("a", restarting(corev1.RestartPolicyAlways), notReady,
+			regular(exited(1, 3), exited(1, 2), after("Error", ago(time.Minute), waiting("CrashLoopBackOff", 4)))),
+		pod("b", restarting(corev1.RestartPolicyAlways), notReady, regular(exited(1, 5))),
+		pod("ok", restarting(corev1.RestartPolicyAlways), regular(running(0))),
+	)
+	wantValue(t, "crashLooping", collect(t, c, evidence.ReadPodsCrashLooping), 2)
+	wantRows(t, "waitingByReason", collect(t, c, evidence.ReadPodsWaitingByReason), false, row("CrashLoopBackOff", 2))
+	wantRows(t, "terminatedByReason", collect(t, c, evidence.ReadPodsTerminatedByReason), false, row("Error", 2))
+	wantValue(t, "restarts", collect(t, c, evidence.ReadPodsRestarts), 14)
+}
+
 // TestInitContainersCount: a pod stuck in its init containers is as much in
 // trouble as one whose main container fails.
 func TestInitContainersCount(t *testing.T) {

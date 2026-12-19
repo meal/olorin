@@ -36,9 +36,12 @@ const (
 	// container of the pods.
 	ReadPodsRestarts = "pods.restarts"
 	// ReadPodsCrashLooping counts pods with a container waiting with reason
-	// CrashLoopBackOff, or between a crash and its restart: terminated, but
-	// restarted before and to be started again. The kubelet names that
-	// back-off in the container's status only late in it.
+	// CrashLoopBackOff, or in the kubelet's restart back-off without being
+	// named so yet: the pod is not being deleted, the container is
+	// terminated now, has been restarted before (restart count above zero)
+	// and will be started again (restart policy Always, or OnFailure after
+	// a non-zero exit; an init container only after a non-zero exit). The
+	// kubelet writes the waiting status only late in the back-off.
 	ReadPodsCrashLooping = "pods.crashLooping"
 	// ReadPodsImagePullFailing counts pods with a container waiting with
 	// reason ErrImagePull, ImagePullBackOff, InvalidImageName or
@@ -67,8 +70,10 @@ const (
 
 	// Tables. A table without rows is StateMissing.
 	// ReadPodsWaitingByReason: container waiting reason → number of pods
-	// with a container waiting for it. A container between a crash and its
-	// restart counts under CrashLoopBackOff, as for ReadPodsCrashLooping.
+	// with a container waiting for it, each pod once per reason. A container
+	// in the restart back-off counts under CrashLoopBackOff by the rule of
+	// ReadPodsCrashLooping; its termination is still counted by
+	// ReadPodsTerminatedByReason.
 	ReadPodsWaitingByReason = "pods.waitingByReason"
 	// ReadPodsTerminatedByReason: reason of a container's last (or current)
 	// termination that finished inside the window → number of pods.
