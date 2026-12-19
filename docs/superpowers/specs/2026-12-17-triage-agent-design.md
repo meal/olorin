@@ -1,6 +1,6 @@
 # Triage, an investigating agent and incident tooling (Stage 5) — design
 
-Status: implemented on branch `agentic-operator`; unit and envtest suites pass. On 2026-12-19 the cluster runs (`make e2e`, and `make demo-e2e` with all five scenarios and the Slack restart check) passed on the code as it was before the fixes that followed a review; those fixes are covered by the unit and envtest suites. Where the code differs from this document, the README describes the code.
+Status: implemented on branch `agentic-operator`; unit and envtest suites pass. On 2026-12-19 the cluster runs (`make e2e`, and `make demo-e2e` with all five scenarios and the Slack restart check) passed on the final code, after the fixes that followed a review. Where the code differs from this document, the README describes the code.
 
 ## Intent
 
@@ -420,9 +420,8 @@ the caller's kubeconfig and needs `get`/`list` on Incidents only.
   `cmd/demo advisor-capture --agent-only` and committed unedited: Qwen3.8
   27B, reasoning `low`, for the scenario file `e-crashloop.json`.
 - Both cluster runs above passed on 2026-12-19 (`make demo-e2e`: all five
-  scenarios and the Slack restart check), on the code before the fixes that
-  followed a review; those fixes are covered by the unit and envtest
-  suites.
+  scenarios and the Slack restart check) on the final code, after the fixes
+  that followed a review.
 - Not done: the monitoring objects are checked by rendering only, and the
   agent is recorded for one situation, in which the model chose no further
   read.

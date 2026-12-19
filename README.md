@@ -103,9 +103,8 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   a live workload, Prometheus, recorded model answers and a fake of Slack's
   API, then a restart of the Slack process. It needs what `make e2e` needs,
   and `jq`.
-- Both cluster runs passed on 2026-12-19, on the code as it was before the
-  fixes that followed a review; see the dated note under [Demo](#demo) for
-  what that covers and what changed afterwards.
+- Both cluster runs passed on 2026-12-19 on this stage's final code; see
+  the dated note under [Demo](#demo) for what that covers.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
   generated files are current, `make chart-lint`, `make test-envtest`,
   `make replay`, `make e2e` and `make demo-e2e` on every push to `main` and
@@ -1906,22 +1905,13 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
   `C0123456789`, which keeps the messages it receives in memory;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
-> **State of the cluster runs, 2026-12-19.** On that date `make e2e` passed
+> **State of the cluster runs, 2026-12-19.** On that date, on this stage's
+> final code (after the fixes that followed its review), `make e2e` passed
 > with this stage's checks (those listed under [Tests](#tests)), and
 > `make demo-e2e` passed all five scenarios and the restart check of the
 > Slack process, with the recorded model answers and the fake of Slack's
-> API. Both runs were made before the fixes that followed a review of this
-> stage. Those fixes changed, among other things, how a log tail larger than
-> the size limit is
-> read, how `events.byReason` counts, what the operator does on an old CRD
-> and when a re-investigation's write conflicts, the check that keeps log
-> text out of the agent's text, the refusals of `olorin ask`, and how the
-> chart renders with the values of a 0.3.0 release. They are covered by the
-> unit suite (`make test`) and the envtest suite (`make test-envtest`),
-> which pass; this note does not claim a cluster run of the code after
-> them. The recordings of scenario E were made from records that an
-> operator in a kind cluster stored at an earlier point of the work (see
-> below).
+> API. `DEMO_E2E_BREAK=triage make demo-e2e` failed at scenario E, as it
+> must. The runs were made on one development machine, not in CI.
 
 It installs the chart with the demo knowledge (`examples/demo/knowledge/`),
 `evidence.prometheus.url` pointing at that Prometheus, the Advisor
