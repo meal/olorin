@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -409,5 +410,110 @@ func TestProducerLogsFailuresSparingly(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "enqueue failed"); n != 1 {
 		t.Fatalf("%d failure lines for %d failures, want 1:\n%s", n, attempts.Load(), logs.String())
+	}
+}
+
+// captureLogs sends what the roles log to a buffer for the rest of the test.
+func captureLogs(t *testing.T) *lockedBuffer {
+	t.Helper()
+	logs := &lockedBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return logs
+}
+
+// logTime is the timestamp that starts every captured log line.
+var logTime = regexp.MustCompile(`(?m)^time=\S+ `)
+
+// crashLines is what the crasher logs when DATABASE_URL is the setting it
+// misses, without the timestamps.
+const crashLines = `level=INFO msg=starting
+level=INFO msg="loading configuration"
+level=ERROR msg="configuration is incomplete" missing=DATABASE_URL
+level=ERROR msg="cannot start" err="required setting DATABASE_URL is not set"
+`
+
+func TestCrasherRunsUntilStopped(t *testing.T) {
+	logs := captureLogs(t)
+	r := runRoles(t, context.Background(), func(ctx context.Context) error {
+		return RunCrasher(ctx, CrasherOptions{})
+	})
+	eventually(t, "the line that says it started", func() bool { return strings.HasSuffix(logs.String(), "\n") })
+	time.Sleep(2 * crashAfter) // longer than a failing start-up takes
+	if len(r.errs) != 0 {
+		t.Fatal("the role returned without being stopped")
+	}
+	r.stop() // requires that it returned nil
+	if got := logTime.ReplaceAllString(logs.String(), ""); got != "level=INFO msg=started\n" {
+		t.Errorf("logged:\n%s\nwant one info line saying that it started", logs.String())
+	}
+}
+
+func TestCrasherFailsAtStartup(t *testing.T) {
+	// Two runs, as two restarts in a crash loop: the same lines but for the
+	// timestamps.
+	var runs [2]string
+	for i := range runs {
+		logs := captureLogs(t)
+		begin := time.Now()
+		err := RunCrasher(context.Background(), CrasherOptions{Fail: "DATABASE_URL"})
+		if err == nil {
+			t.Fatalf("run %d returned nil, want an error", i)
+		}
+		if d := time.Since(begin); d < crashAfter {
+			t.Errorf("run %d failed after %v, want at least %v", i, d, crashAfter)
+		}
+		if n := len(logTime.FindAllString(logs.String(), -1)); n != 4 {
+			t.Errorf("run %d logged %d timestamped lines, want 4:\n%s", i, n, logs.String())
+		}
+		runs[i] = logTime.ReplaceAllString(logs.String(), "")
+	}
+	if runs[0] != crashLines {
+		t.Errorf("logged:\n%s\nwant:\n%s", runs[0], crashLines)
+	}
+	if runs[1] != runs[0] {
+		t.Errorf("the second run logged other lines than the first:\n%s\nfirst:\n%s", runs[1], runs[0])
+	}
+}
+
+func TestCrasherFailsThoughToldToStop(t *testing.T) {
+	// A stop during the start-up only shortens it: the setting is missing
+	// either way, and the lines are the same.
+	logs := captureLogs(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := RunCrasher(ctx, CrasherOptions{Fail: "DATABASE_URL"}); err == nil {
+		t.Fatal("returned nil, want an error")
+	}
+	if got := logTime.ReplaceAllString(logs.String(), ""); got != crashLines {
+		t.Errorf("logged:\n%s\nwant:\n%s", got, crashLines)
+	}
+}
+
+func TestCrasherAcceptsOnlySettingNames(t *testing.T) {
+	longest := "A" + strings.Repeat("B", 62) // 63 characters
+	for _, name := range []string{"DATABASE_URL", "A", "S3_BUCKET", "X_", longest} {
+		if !ValidSetting(name) {
+			t.Errorf("ValidSetting(%q) = false, want true", name)
+		}
+	}
+	// Empty is not a name either; RunCrasher takes it as "do not fail".
+	for _, name := range []string{"", "database_url", "Database_Url", "9LIVES", "_PRIVATE", "DATABASE URL", "DATABASE-URL",
+		"A=B", "DATABASE_URL\n", "\nDATABASE_URL", "ŁÓDŹ", longest + "C", "postgres://app:hunter2@db/app"} {
+		if ValidSetting(name) {
+			t.Errorf("ValidSetting(%q) = true, want false", name)
+		}
+		if name == "" {
+			continue
+		}
+		// What is not a name is not logged, and nothing pretends to start.
+		logs := captureLogs(t)
+		if err := RunCrasher(context.Background(), CrasherOptions{Fail: name}); err == nil {
+			t.Errorf("RunCrasher with Fail %q returned nil, want an error", name)
+		}
+		if logs.String() != "" {
+			t.Errorf("RunCrasher with Fail %q logged:\n%s", name, logs.String())
+		}
 	}
 }

@@ -1,0 +1,20 @@
+{{- /*
+The Grafana dashboard, as a ConfigMap a Grafana sidecar loads: it carries the
+sidecar's default label unless metrics.dashboard.labels says otherwise. The
+file is stored as it is in the chart and never evaluated as a template: its
+legends use Grafana's own {{label}} form.
+Absent values are off: `helm upgrade --reuse-values` from a chart that had no
+metrics value renders this one without the defaults of values.yaml.
+*/ -}}
+{{- $dashboard := (.Values.metrics | default dict).dashboard | default dict }}
+{{- if $dashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "olorin.fullname" . }}-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.monitoringLabels" (dict "root" . "extra" $dashboard.labels "what" "metrics.dashboard.labels" "defaults" (dict "grafana_dashboard" "1")) | trim | nindent 4 }}
+data:
+  olorin.json: {{ .Files.Get "dashboards/olorin.json" | toJson }}
+{{- end }}

@@ -1,6 +1,7 @@
 package investigate
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 
 	"github.com/meal/olorin/internal/config"
+	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
 )
 
@@ -138,5 +140,43 @@ func TestCheckApplicableTestKnowledge(t *testing.T) {
 	var lines []string
 	if err := CheckApplicable(knowledge(t), newHarnessConfig(), capture(&lines)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCheckApplicableWorkloadReadsNeedTriage: a catalogue that reads pods,
+// rollouts or autoscalers starts only with triage, which brings the
+// permissions for those reads; the error names the first such query and the
+// switch.
+func TestCheckApplicableWorkloadReadsNeedTriage(t *testing.T) {
+	load := func(file string) *Knowledge {
+		t.Helper()
+		c, err := evidence.LoadCatalog(filepath.Join("..", "evidence", "testdata", file+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Knowledge{Catalog: c}
+	}
+	staging := []config.Service{svc("demo-worker", "staging-demo", "demo-worker")}
+	withTriage := sources(staging)
+	withTriage.Triage = &config.Triage{}
+
+	err := CheckApplicable(load("live-workload"), sources(staging), logr.Discard())
+	if err == nil {
+		t.Fatal("CheckApplicable accepted workload reads without triage")
+	}
+	for _, want := range []string{`"worker.restarts"`, evidence.ReadPodsRestarts, "triage.enabled"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "worker.waiting") {
+		t.Errorf("error %q names more than the first query", err)
+	}
+	if err := CheckApplicable(load("live-workload"), withTriage, logr.Discard()); err != nil {
+		t.Errorf("with triage: %v", err)
+	}
+	// Deployment reads and the event table need nothing triage brings.
+	if err := CheckApplicable(load("live-valid"), sources(staging), logr.Discard()); err != nil {
+		t.Errorf("a catalogue without workload reads: %v", err)
 	}
 }

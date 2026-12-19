@@ -285,6 +285,16 @@ spec:
                           description: AdviceHypothesis is one explanation and the
                             records it cites.
                           properties:
+                            confidence:
+                              description: |-
+                                Confidence is the agent's own estimate; never set by the two-step
+                                assessment or on a ruled-out explanation.
+                              enum:
+                              - low
+                              - medium
+                              - high
+                              - ""
+                              type: string
                             evidence:
                               items:
                                 type: string
@@ -300,6 +310,13 @@ spec:
                           type: object
                         maxItems: 3
                         type: array
+                      mode:
+                        description: Mode is "agent" for an agent's assessment, empty
+                          for the two-step one.
+                        enum:
+                        - agent
+                        - ""
+                        type: string
                       model:
                         description: Model is the model name as configured.
                         type: string
@@ -310,7 +327,8 @@ spec:
                       reads:
                         description: |-
                           Reads are the records read for the assessment, numbered after the
-                          investigation's own, each with RequestedBy set.
+                          investigation's own, each with RequestedBy set. A two-step assessment
+                          holds at most 5, an agent's at most 13.
                         items:
                           description: |-
                             EvidenceRecord is one measurement. Value is a decimal string that parses
@@ -390,11 +408,51 @@ spec:
                           - source
                           - state
                           type: object
-                        maxItems: 5
+                        maxItems: 13
                         type: array
                         x-kubernetes-list-map-keys:
                         - id
                         x-kubernetes-list-type: map
+                      rounds:
+                        description: Rounds is how many times the agent was asked
+                          which reads to make.
+                        format: int32
+                        maximum: 6
+                        minimum: 0
+                        type: integer
+                      ruledOut:
+                        description: |-
+                          RuledOut are explanations the agent says the evidence speaks against,
+                          checked like hypotheses. Set only by the agent.
+                        items:
+                          description: AdviceHypothesis is one explanation and the
+                            records it cites.
+                          properties:
+                            confidence:
+                              description: |-
+                                Confidence is the agent's own estimate; never set by the two-step
+                                assessment or on a ruled-out explanation.
+                              enum:
+                              - low
+                              - medium
+                              - high
+                              - ""
+                              type: string
+                            evidence:
+                              items:
+                                type: string
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                            text:
+                              maxLength: 300
+                              type: string
+                          required:
+                          - evidence
+                          - text
+                          type: object
+                        maxItems: 3
+                        type: array
                       startedAt:
                         format: date-time
                         type: string
@@ -564,6 +622,19 @@ spec:
                     - revision
                     - version
                     type: object
+                  request:
+                    description: |-
+                      Request is the value of the reinvestigate annotation this investigation
+                      answered; empty when the annotation was absent.
+                    maxLength: 64
+                    type: string
+                  run:
+                    description: Run counts the investigations of this episode. Absent
+                      means the first.
+                    format: int32
+                    maximum: 5
+                    minimum: 0
+                    type: integer
                   startedAt:
                     format: date-time
                     type: string
@@ -618,6 +689,212 @@ spec:
                     - Truncated
                     - Unavailable
                     type: string
+                  triage:
+                    description: |-
+                      Triage holds the built-in reads of the target workload and what they
+                      show. Set only when triage is enabled and the target is known.
+                    properties:
+                      findings:
+                        description: |-
+                          Findings are what the records show, each from a fixed vocabulary and
+                          citing the records it follows from.
+                        items:
+                          description: Finding is one thing triage found and the triage
+                            records it follows from.
+                          properties:
+                            evidence:
+                              description: Evidence lists triage record IDs (T…);
+                                every one is available.
+                              items:
+                                type: string
+                              maxItems: 4
+                              minItems: 1
+                              type: array
+                            kind:
+                              description: FindingKind names one thing triage can
+                                find.
+                              enum:
+                              - CrashLoop
+                              - ImagePull
+                              - OOMKilled
+                              - Unschedulable
+                              - ReplicasNotReady
+                              - RolloutInWindow
+                              - AutoscalerAtMax
+                              - Recurring
+                              - ConcurrentIncidents
+                              type: string
+                          required:
+                          - evidence
+                          - kind
+                          type: object
+                        maxItems: 12
+                        type: array
+                      logs:
+                        description: |-
+                          Logs are reduced excerpts of container logs, L1, L2. Read only when
+                          log reading is enabled and the workload shows trouble. Their text is
+                          untrusted.
+                        items:
+                          description: |-
+                            LogExcerpt is the reduced tail of one container's log. Samples are log
+                            text: untrusted, cleaned, cut, and with long token-like strings replaced.
+                          properties:
+                            container:
+                              maxLength: 63
+                              type: string
+                            errorClass:
+                              description: |-
+                                ErrorClass is set only when State is error: unreachable, timeout,
+                                forbidden or bad_response.
+                              type: string
+                            id:
+                              description: ID is L1 or L2.
+                              type: string
+                            lines:
+                              description: Lines is how many lines were read.
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            patterns:
+                              description: Patterns are the most frequent line shapes,
+                                most frequent first.
+                              items:
+                                description: |-
+                                  LogPattern is a group of log lines that differ only in numbers and
+                                  identifiers, with the newest line of the group as its sample.
+                                properties:
+                                  count:
+                                    format: int32
+                                    minimum: 1
+                                    type: integer
+                                  sample:
+                                    maxLength: 200
+                                    type: string
+                                required:
+                                - count
+                                - sample
+                                type: object
+                              maxItems: 5
+                              type: array
+                            pod:
+                              maxLength: 253
+                              type: string
+                            previous:
+                              description: |-
+                                Previous is set when the log is that of the container's previous,
+                                terminated instance.
+                              type: boolean
+                            state:
+                              enum:
+                              - available
+                              - missing
+                              - error
+                              type: string
+                            truncated:
+                              description: |-
+                                Truncated is set when the tail was cut at the byte limit, so fewer
+                                lines than asked for were read.
+                              type: boolean
+                          required:
+                          - container
+                          - id
+                          - pod
+                          - state
+                          type: object
+                        maxItems: 2
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - id
+                        x-kubernetes-list-type: map
+                      records:
+                        description: Records are the built-in reads, T1… in a fixed
+                          order.
+                        items:
+                          description: |-
+                            EvidenceRecord is one measurement. Value is a decimal string that parses
+                            back to the measured float exactly; only an error class is kept, never a
+                            source's error text.
+                          properties:
+                            errorClass:
+                              description: |-
+                                ErrorClass is set only when State is error: unreachable, timeout,
+                                bad_query, multiple_series, bad_response, not_a_number,
+                                source_disabled, forbidden, or not_attempted for a query that was not
+                                sent.
+                              type: string
+                            id:
+                              type: string
+                            observedAt:
+                              description: |-
+                                ObservedAt is the time of the point the value came from; for a table,
+                                the latest among its rows.
+                              format: date-time
+                              type: string
+                            queryID:
+                              type: string
+                            requestedBy:
+                              description: |-
+                                RequestedBy is set only on a read made for the advice: playbook or
+                                model.
+                              enum:
+                              - playbook
+                              - model
+                              type: string
+                            rows:
+                              description: Rows is a table measurement, largest value
+                                first.
+                              items:
+                                description: |-
+                                  EvidenceRow is one line of a table measurement. Label is text from a
+                                  metric label reduced to letters, digits and _ . : / -, at most 63 bytes;
+                                  Value is formatted like EvidenceRecord.Value.
+                                properties:
+                                  label:
+                                    maxLength: 63
+                                    minLength: 1
+                                    pattern: ^[A-Za-z0-9_.:/-]+$
+                                    type: string
+                                  value:
+                                    maxLength: 32
+                                    type: string
+                                required:
+                                - label
+                                - value
+                                type: object
+                              maxItems: 10
+                              type: array
+                            source:
+                              type: string
+                            state:
+                              enum:
+                              - available
+                              - missing
+                              - error
+                              type: string
+                            truncated:
+                              description: Truncated is set when the table had more
+                                rows than are kept.
+                              type: boolean
+                            unit:
+                              type: string
+                            value:
+                              description: Value is set for a single measurement;
+                                a table has Rows instead.
+                              maxLength: 32
+                              type: string
+                          required:
+                          - id
+                          - queryID
+                          - source
+                          - state
+                          type: object
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - id
+                        x-kubernetes-list-type: map
+                    type: object
                   window:
                     description: Window is the time range the evidence covers.
                     properties:

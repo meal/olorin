@@ -6,9 +6,12 @@ metadata:
   labels:
     {{- include "olorin.labels" . | nindent 4 }}
 rules:
+  # patch: `olorin reinvestigate`, run in the operator pod, sets its one
+  # annotation with a merge patch. It lets the operator write nothing that
+  # update does not.
   - apiGroups: [olorin.io]
     resources: [incidents]
-    verbs: [get, list, watch, create, update, delete]
+    verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [olorin.io]
     resources: [incidents/status]
     verbs: [get, update, patch]

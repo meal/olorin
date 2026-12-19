@@ -1,6 +1,7 @@
 package advisor
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -73,36 +74,76 @@ func CheckHypotheses(got []Hypothesis, ev []evidence.Evidence) (kept []Hypothesi
 }
 
 func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
-	if len(h.Evidence) == 0 || len(h.Evidence) > MaxCitations {
-		return false
+	return twoStepText.check(h, byID, nil, nil) == nil
+}
+
+// textRule is where the checks of the model's texts differ: which tokens are
+// record IDs, how many records a text must cite and how long it may be.
+type textRule struct {
+	ids      *regexp.Regexp // a record ID standing as its own token in text, in either case
+	minCited int
+	maxText  int // characters
+}
+
+// twoStepText is the rule for a hypothesis of the two-step assessment.
+var twoStepText = textRule{ids: mentionedID, minCited: 1, maxText: MaxText}
+
+// check says why h fails, nil when it passes. byID holds the records h may
+// cite when they are available; also lists IDs that may be cited without
+// being a record (log excerpts). A record of byID is never citeable through
+// also. logs are the excerpts h may cite; h must not repeat their text, nor
+// that of unshown, which it may not cite (echoes). The two-step rule has
+// neither. The reason names IDs and limits, never the model's text; an ID the
+// model made up is shown cut.
+func (r textRule) check(h Hypothesis, byID map[string]evidence.Evidence, logs, unshown []LogExcerpt) error {
+	also := logIDs(logs)
+	if n := len(h.Evidence); n < r.minCited || n > MaxCitations {
+		return fmt.Errorf("%d records cited, want %d to %d", n, r.minCited, MaxCitations)
 	}
 	cited := make([]evidence.Evidence, 0, len(h.Evidence))
 	for i, id := range h.Evidence {
-		e, ok := byID[id]
-		if !ok || e.State != evidence.StateAvailable || slices.Contains(h.Evidence[:i], id) {
-			return false
+		if slices.Contains(h.Evidence[:i], id) {
+			return fmt.Errorf("%q cited twice", cut([]byte(id)))
 		}
-		cited = append(cited, e)
+		e, ok := byID[id]
+		switch {
+		case ok && e.State == evidence.StateAvailable:
+			cited = append(cited, e)
+		case !ok && slices.Contains(also, id):
+		default:
+			return fmt.Errorf("%q is not an available record", cut([]byte(id)))
+		}
 	}
 	t := h.Text
-	for _, id := range mentionedID.FindAllString(t, -1) {
-		if !slices.Contains(h.Evidence, id) {
-			return false
+	for _, id := range r.ids.FindAllString(t, -1) {
+		if !slices.Contains(h.Evidence, strings.ToUpper(id)) {
+			return fmt.Errorf("the text names %s, which it does not cite", cut([]byte(id)))
 		}
 	}
-	if strings.TrimSpace(t) == "" || !utf8.ValidString(t) || utf8.RuneCountInString(t) > MaxText {
-		return false
+	if strings.TrimSpace(t) == "" || !utf8.ValidString(t) {
+		return errors.New("the text is blank or not valid UTF-8")
 	}
-	for _, r := range t {
-		if !unicode.IsPrint(r) {
-			return false
+	if n := utf8.RuneCountInString(t); n > r.maxText {
+		return fmt.Errorf("the text has %d characters, at most %d allowed", n, r.maxText)
+	}
+	for _, c := range t {
+		if !unicode.IsPrint(c) {
+			return errors.New("the text holds a character that is not printable")
 		}
 	}
-	return brief.FreeOfNumbers(brief.StripLabels(t, cited))
+	if !brief.FreeOfNumbers(brief.StripLabels(t, cited)) {
+		return errors.New("the text states a number")
+	}
+	if echoes(t, logs) || echoes(t, unshown) {
+		return fmt.Errorf("the text repeats %d or more words in a row of a log excerpt", EchoWords)
+	}
+	return nil
 }
 
-// mentionedID matches an evidence ID standing as its own token in text.
-var mentionedID = regexp.MustCompile(`\bE[0-9]+\b`)
+// mentionedID matches an evidence ID standing as its own token in text, in
+// either case: "e9" names E9 as "E9" does, and a text may name a record only
+// when it cites it. The ID is compared in upper case.
+var mentionedID = regexp.MustCompile(`(?i)\bE[0-9]+\b`)
 
 // NextID returns "E<n+1>" for the highest E<n> among ev, "E1" when there is
 // none. Capture and the advice controller both number new records with it,

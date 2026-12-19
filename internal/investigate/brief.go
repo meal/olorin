@@ -16,6 +16,7 @@ import (
 	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
+	"github.com/meal/olorin/internal/triage"
 )
 
 // ErrNoInvestigation means the Incident has no stored investigation yet.
@@ -30,6 +31,11 @@ const LiveExecutionNote = "Olorin does not execute it"
 // catalogue on disk is not the one the record was made with, the brief says
 // so and shows the recorded measurements and decision kind, but no action
 // details and no verification list.
+//
+// What triage stored (records, findings, log excerpts) is added to the brief
+// of any investigation with a target; it changes nothing of the decision,
+// the impact or the next step. A stored triage that fails its checks is an
+// error, like a stored decision that does: nothing of the record is shown.
 func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 	inv := inc.Status.Investigation
 	if inv == nil {
@@ -60,11 +66,135 @@ func Brief(inc *v1alpha1.Incident, k *Knowledge) (brief.Brief, error) {
 		return brief.Brief{}, fmt.Errorf("stored investigation has unknown outcome %q", inv.Outcome)
 	}
 	if inv.Outcome != v1alpha1.OutcomeNoTarget {
+		if b, err = withTriage(b, inv); err != nil {
+			return brief.Brief{}, err
+		}
 		b = withAdvice(b, inv, cat)
+	}
+	if run := RunOf(inv); run > 1 {
+		b.Run = run
 	}
 	b.ExecutionNote = LiveExecutionNote
 	b.TimelineState = tlState
 	return b, nil
+}
+
+// withTriage adds the stored triage to a brief: the records, the findings
+// with their fixed sentences and the log excerpts. The records keep out of
+// Evidence, Facts and MissingEvidence, which are the playbook's. The stored
+// triage is checked like the stored decision (checkedTriage).
+func withTriage(b brief.Brief, inv *v1alpha1.Investigation) (brief.Brief, error) {
+	if inv.Triage == nil {
+		return b, nil
+	}
+	records, findings, err := checkedTriage(inv)
+	if err != nil {
+		return brief.Brief{}, err
+	}
+	if b.Logs, err = logExcerptsOf(inv); err != nil {
+		return brief.Brief{}, err
+	}
+	b.Findings = findings
+	b.Triage = records
+	return b, nil
+}
+
+// checkedTriage reads the stored triage records and findings back, for the
+// brief and for the model alike (AgentBasis). A record must be of a built-in
+// query and carry the ID of that query's position; the stored findings must
+// be the ones the fixed rules give for the stored records, so a finding is
+// never shown, to a person or to the model, that its records do not bear out.
+func checkedTriage(inv *v1alpha1.Investigation) ([]evidence.Evidence, []brief.Finding, error) {
+	if inv.Triage == nil {
+		return nil, nil, nil
+	}
+	records, err := TriageOf(inv)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := map[string]string{} // query ID -> the ID of its record
+	for i, q := range triage.Queries() {
+		ids[q.ID] = triage.ID(i)
+	}
+	seen := map[string]bool{}
+	for _, e := range records {
+		want, ok := ids[e.QueryID]
+		switch {
+		case !ok:
+			return nil, nil, fmt.Errorf("stored triage record %s is of %q, which is not a built-in query", e.ID, e.QueryID)
+		case e.ID != want:
+			return nil, nil, fmt.Errorf("stored triage record of %s has the ID %q, its ID is %s", e.QueryID, e.ID, want)
+		case seen[e.ID]:
+			return nil, nil, fmt.Errorf("stored triage holds the record %s twice", e.ID)
+		}
+		seen[e.ID] = true
+	}
+
+	if n := len(inv.Triage.Findings); n > v1alpha1.MaxFindings {
+		return nil, nil, fmt.Errorf("stored triage has %d findings, at most %d are stored", n, v1alpha1.MaxFindings)
+	}
+	follow := triage.Findings(records)
+	var findings []brief.Finding
+	for i, f := range inv.Triage.Findings {
+		text := triage.Sentence(f.Kind)
+		if text == "" {
+			return nil, nil, fmt.Errorf("stored triage has unknown finding %q", f.Kind)
+		}
+		if i >= len(follow) || follow[i].Kind != f.Kind || !slices.Equal(follow[i].Evidence, f.Evidence) {
+			return nil, nil, fmt.Errorf("stored finding %s %v does not follow from the stored triage records", f.Kind, f.Evidence)
+		}
+		findings = append(findings, brief.Finding{Kind: string(f.Kind), Text: text, EvidenceRefs: slices.Clone(f.Evidence)})
+	}
+	if len(follow) != len(inv.Triage.Findings) {
+		return nil, nil, fmt.Errorf("stored triage has %d findings, the stored triage records give %d", len(inv.Triage.Findings), len(follow))
+	}
+	return records, findings, nil
+}
+
+// logExcerptsOf converts the stored log excerpts for a brief. Pod and
+// container names and the samples are cleaned like event text: a control or
+// bidi character becomes a space. An excerpt that holds no text says why in
+// the brief's fixed wording; the source's error text is never stored.
+func logExcerptsOf(inv *v1alpha1.Investigation) ([]brief.LogExcerpt, error) {
+	stored := LogsOf(inv)
+	if n := len(stored); n > v1alpha1.MaxLogExcerpts {
+		return nil, fmt.Errorf("stored triage has %d log excerpts, at most %d are stored", n, v1alpha1.MaxLogExcerpts)
+	}
+	out := make([]brief.LogExcerpt, 0, len(stored))
+	for i, l := range stored {
+		if want := "L" + strconv.Itoa(i+1); l.ID != want {
+			return nil, fmt.Errorf("stored log excerpt %d has the ID %q, its ID is %s", i+1, l.ID, want)
+		}
+		ex := brief.LogExcerpt{ID: l.ID, Pod: kube.Printable(l.Pod), Container: kube.Printable(l.Container), Previous: l.Previous}
+		if l.State != evidence.StateAvailable && (len(l.Patterns) > 0 || l.Lines != 0 || l.Truncated) {
+			return nil, fmt.Errorf("stored log excerpt %s is %s but holds lines", l.ID, l.State)
+		}
+		if l.State != evidence.StateError && l.ErrorClass != "" {
+			return nil, fmt.Errorf("stored log excerpt %s is %s but has an error class", l.ID, l.State)
+		}
+		switch l.State {
+		case evidence.StateAvailable:
+			ex.Lines, ex.Truncated = l.Lines, l.Truncated
+			for _, p := range l.Patterns {
+				ex.Patterns = append(ex.Patterns, brief.LogPattern{Count: p.Count, Sample: kube.Printable(p.Sample)})
+			}
+		case evidence.StateMissing:
+			ex.Unavailable = brief.LogMissing
+		case evidence.StateError:
+			if !evidence.IsClass(l.ErrorClass) {
+				return nil, fmt.Errorf("stored log excerpt %s has unknown error class %q", l.ID, l.ErrorClass)
+			}
+			reason := brief.LogUnreadable
+			if l.Pod == "" && l.Container == "" {
+				reason = brief.LogContainersUnknown
+			}
+			ex.Unavailable = brief.LogUnavailable(reason, l.ErrorClass)
+		default:
+			return nil, fmt.Errorf("stored log excerpt %s has unknown state %q", l.ID, l.State)
+		}
+		out = append(out, ex)
+	}
+	return out, nil
 }
 
 // maxModelName is the longest model name a stored assessment may carry.
@@ -110,13 +240,35 @@ func withAdvice(b brief.Brief, inv *v1alpha1.Investigation, cat *evidence.Catalo
 // its state, its counts, its reads, the model name and every hypothesis
 // (advisor.CheckHypotheses, which the controller applied before storing).
 // It returns the reads as evidence and the assessment to show.
+//
+// An agent's assessment (mode agent) has the agent's limits and is checked
+// with advisor.CheckConclusion: it may hold v1alpha1.MaxAgentReads reads,
+// cite the available triage records and log excerpts too, and rule
+// explanations out; each hypothesis carries a confidence. Whether the model
+// was shown the logs is not stored, so an excerpt that holds text may be
+// cited. A two-step assessment keeps its limits and has none of this.
 func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, cat *evidence.Catalog) ([]evidence.Evidence, *brief.Assessment, error) {
 	if n := utf8.RuneCountInString(adv.Model); n > maxModelName || !utf8.ValidString(adv.Model) ||
 		slices.ContainsFunc([]rune(adv.Model), func(r rune) bool { return !unicode.IsPrint(r) }) {
 		return nil, nil, errors.New("stored assessment has a model name that is not printable text of at most 128 characters")
 	}
+	var agent bool
+	switch adv.Mode {
+	case "":
+	case v1alpha1.AdviceModeAgent:
+		agent = true
+	default:
+		return nil, nil, fmt.Errorf("stored assessment has unknown mode %q", adv.Mode)
+	}
+	maxReads := v1alpha1.MaxAdviceReads
+	if agent {
+		maxReads = v1alpha1.MaxAgentReads
+	}
+	if !agent && adv.Rounds != 0 || adv.Rounds < 0 || adv.Rounds > v1alpha1.MaxAgentRounds {
+		return nil, nil, fmt.Errorf("stored assessment has %d rounds", adv.Rounds)
+	}
 	complete := false
-	a := &brief.Assessment{}
+	a := &brief.Assessment{Agent: agent, Rounds: int(adv.Rounds)}
 	switch adv.State {
 	case v1alpha1.AdviceComplete:
 		complete = true
@@ -141,16 +293,28 @@ func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, cat *eviden
 	if n := len(adv.Hypotheses); complete && (n < 1 || n > v1alpha1.MaxAdviceHypotheses) || !complete && n != 0 {
 		return nil, nil, fmt.Errorf("stored %s assessment has %d hypotheses", adv.State, n)
 	}
-	if len(adv.Reads) > v1alpha1.MaxAdviceReads {
-		return nil, nil, fmt.Errorf("stored assessment has %d reads, at most %d are stored", len(adv.Reads), v1alpha1.MaxAdviceReads)
+	// Only an agent's complete assessment rules anything out.
+	maxRuledOut := 0
+	if agent && complete {
+		maxRuledOut = advisor.MaxRuledOut
+	}
+	if n := len(adv.RuledOut); n > maxRuledOut {
+		return nil, nil, fmt.Errorf("stored %s assessment rules out %d explanations, at most %d are stored", adv.State, n, maxRuledOut)
+	}
+	if len(adv.Reads) > maxReads {
+		return nil, nil, fmt.Errorf("stored assessment has %d reads, at most %d are stored", len(adv.Reads), maxReads)
 	}
 
 	own, err := evidenceOf(inv)
 	if err != nil {
 		return nil, nil, err
 	}
-	taken := make(map[string]bool, len(own)+len(adv.Reads))
-	for _, e := range own {
+	tri, err := TriageOf(inv)
+	if err != nil {
+		return nil, nil, err
+	}
+	taken := make(map[string]bool, len(own)+len(tri)+len(adv.Reads))
+	for _, e := range slices.Concat(own, tri) {
 		taken[e.ID] = true
 	}
 	for _, r := range adv.Reads {
@@ -170,8 +334,14 @@ func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, cat *eviden
 		return nil, nil, err
 	}
 
+	if agent {
+		return agentAssessmentOf(inv, adv, a, slices.Concat(own, tri, reads), reads)
+	}
 	got := make([]advisor.Hypothesis, 0, len(adv.Hypotheses))
 	for _, h := range adv.Hypotheses {
+		if h.Confidence != "" {
+			return nil, nil, errors.New("stored assessment states a confidence but is not an agent's")
+		}
 		got = append(got, advisor.Hypothesis{Text: h.Text, Evidence: h.Evidence})
 	}
 	kept, dropped := advisor.CheckHypotheses(got, append(slices.Clone(own), reads...))
@@ -180,6 +350,59 @@ func assessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, cat *eviden
 	}
 	for _, h := range kept {
 		a.Hypotheses = append(a.Hypotheses, brief.Hypothesis{Text: h.Text, EvidenceRefs: h.Evidence})
+	}
+	return reads, a, nil
+}
+
+// modelLogs are the stored log excerpts that hold text, as a model is shown
+// them.
+func modelLogs(inv *v1alpha1.Investigation) []advisor.LogExcerpt {
+	var out []advisor.LogExcerpt
+	for _, l := range LogsOf(inv) {
+		if l.State != evidence.StateAvailable {
+			continue
+		}
+		ex := advisor.LogExcerpt{ID: l.ID, Pod: l.Pod, Container: l.Container, Previous: l.Previous, Lines: l.Lines}
+		for _, p := range l.Patterns {
+			ex.Patterns = append(ex.Patterns, advisor.LogPattern{Count: p.Count, Sample: p.Sample})
+		}
+		out = append(out, ex)
+	}
+	return out
+}
+
+// agentAssessmentOf checks the hypotheses and the ruled-out explanations of
+// a stored agent's assessment against records, every record the agent could
+// have seen, and fills them into a.
+//
+// The check includes the one that keeps log text out of the assessment
+// (advisor.EchoWords): an explanation that repeats a line of a stored excerpt
+// fails here too, so the assessment is withheld and the line goes neither
+// into the brief's assessment nor into the Slack message built from it,
+// whoever wrote it into the record.
+func agentAssessmentOf(inv *v1alpha1.Investigation, adv *v1alpha1.Advice, a *brief.Assessment,
+	records, reads []evidence.Evidence) ([]evidence.Evidence, *brief.Assessment, error) {
+	shown := modelLogs(inv)
+	rated := make([]advisor.Rated, 0, len(adv.Hypotheses))
+	for _, h := range adv.Hypotheses {
+		rated = append(rated, advisor.Rated{Hypothesis: advisor.Hypothesis{Text: h.Text, Evidence: h.Evidence}, Confidence: h.Confidence})
+	}
+	ruledOut := make([]advisor.Hypothesis, 0, len(adv.RuledOut))
+	for _, h := range adv.RuledOut {
+		if h.Confidence != "" {
+			return nil, nil, errors.New("stored assessment states a confidence in an explanation it rules out")
+		}
+		ruledOut = append(ruledOut, advisor.Hypothesis{Text: h.Text, Evidence: h.Evidence})
+	}
+	c := advisor.CheckConclusion(rated, ruledOut, records, shown, nil)
+	if c.Dropped > 0 {
+		return nil, nil, fmt.Errorf("stored assessment has %d explanations that fail the checks", c.Dropped)
+	}
+	for _, h := range c.Hypotheses {
+		a.Hypotheses = append(a.Hypotheses, brief.Hypothesis{Text: h.Text, EvidenceRefs: h.Evidence, Confidence: h.Confidence})
+	}
+	for _, h := range c.RuledOut {
+		a.RuledOut = append(a.RuledOut, brief.Hypothesis{Text: h.Text, EvidenceRefs: h.Evidence})
 	}
 	return reads, a, nil
 }

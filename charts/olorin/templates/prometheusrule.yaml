@@ -1,0 +1,109 @@
+{{- /*
+Alerts on Olorin's own metrics. Needs the Prometheus Operator's CRDs, so it is
+off by default, and it needs the metrics scraped with a namespace label (the
+ServiceMonitor of this chart does that): without them the two "absent" alerts
+fire. Every expression reads only series of the release namespace. The
+annotations are fixed text: nothing an alert carries is printed. The alerts on
+the Slack process are rendered only when it runs.
+
+The alerts on failures fire on any increase within their window and clear when
+the window has passed without one. A counter with labels has no series until
+it is first counted, and increase() does not see the step from nothing to its
+first value: an alert on such a counter can miss the first failure after a
+restart.
+Absent values are off: `helm upgrade --reuse-values` from a chart that had no
+metrics value renders this one without the defaults of values.yaml.
+*/ -}}
+{{- $rule := (.Values.metrics | default dict).prometheusRule | default dict }}
+{{- if $rule.enabled }}
+{{- $ns := printf "namespace=%s" (.Release.Namespace | quote) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "olorin.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "olorin.monitoringLabels" (dict "root" . "extra" $rule.labels "what" "metrics.prometheusRule.labels") | trim | nindent 4 }}
+spec:
+  groups:
+    - name: olorin.operator
+      rules:
+        - alert: OlorinOperatorAbsent
+          expr: |-
+            absent(olorin_receiver_alerts_received_total{ {{- $ns -}} })
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: The Olorin operator exports no metrics.
+            description: No Olorin operator has been scraped in its namespace for ten minutes. Alerts sent to its webhook are probably not stored as Incidents.
+        - alert: OlorinIncidentWritesFailing
+          expr: |-
+            sum by (namespace) (increase(olorin_receiver_write_failures_total{ {{- $ns -}} }[10m])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: Olorin cannot write Incidents.
+            description: Alerts were received whose Incident could not be written. Check the operator log, its Role and the Incident CRD.
+        - alert: OlorinOpenIncidentLimitReached
+          expr: |-
+            sum by (namespace) (increase(olorin_receiver_open_incident_limit_refusals_total{ {{- $ns -}} }[10m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Olorin refuses new incidents at its limit of open incidents.
+            description: A source reached maxOpenIncidents, so new firing alerts of that source are not stored. Find what is flooding it, or raise the limit.
+        - alert: OlorinEvidenceErrors
+          expr: |-
+            sum by (namespace, source) (increase(olorin_investigation_evidence_records_total{ {{- $ns -}} , state="error"}[30m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Olorin's evidence reads are failing.
+            description: Investigations stored evidence records in the error state for the source in the alert's labels during the last half hour. Their briefs are partial. Check that the source answers.
+        - alert: OlorinEventListFailing
+          expr: |-
+            sum by (namespace) (increase(olorin_investigation_event_list_failures_total{ {{- $ns -}} }[30m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Olorin cannot list Kubernetes events.
+            description: Investigations could not list the events of a service namespace, so their timeline is empty. Check the target Role and RoleBinding in the service namespaces.
+        - alert: OlorinPlaybookNotApplied
+          expr: |-
+            sum by (namespace, reason) (increase(olorin_investigation_playbooks_not_applied_total{ {{- $ns -}} }[30m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: A matching Olorin playbook was not applied.
+            description: An incident matched a playbook that was not applied, for the reason in the alert's labels. Either several playbooks match the alert, or the playbook's action target is not the configured target of the service.
+        - alert: OlorinAssessmentsFailing
+          expr: |-
+            sum by (namespace) (increase(olorin_advice_assessments_total{ {{- $ns -}} , state="Failed"}[30m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Olorin's model assessments are failing.
+            description: Assessments ended in the Failed state during the last half hour. The briefs are written without the model's assessment. Check the model server and the advisor block of the configuration.
+    {{- if .Values.slack.enabled }}
+    - name: olorin.slack
+      rules:
+        - alert: OlorinSlackAbsent
+          expr: |-
+            absent(olorin_slack_posts_total{ {{- $ns -}} })
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: The Olorin Slack process exports no metrics.
+            description: No Olorin Slack process has been scraped in its namespace for ten minutes. Incidents are probably not posted to Slack.
+        - alert: OlorinSlackDeliveryFailing
+          expr: |-
+            sum by (namespace, class) (increase(olorin_slack_failures_total{ {{- $ns -}} , class=~"unreachable|timeout|auth|channel|rejected"}[15m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Olorin's calls to Slack are failing.
+            description: Calls to Slack failed during the last quarter of an hour with the class in the alert's labels, rate limiting aside. Messages are posted or edited late, or not at all. Check the bot token, the channel and the network path to Slack.
+    {{- end }}
+{{- end }}

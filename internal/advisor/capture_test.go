@@ -73,11 +73,46 @@ func readExchange(t *testing.T, path string) Exchange {
 	return ex
 }
 
+// twoStepScenarios returns a directory holding the committed scenarios that
+// have no agent block: what the tests of the two steps capture. The committed
+// scenario with an agent block is captured through the agent instead and has
+// its own tests (TestRecordings, agent_capture_test.go).
+func twoStepScenarios(t *testing.T) string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("scenarios: %v, %v", paths, err)
+	}
+	dir := t.TempDir()
+	kept := 0
+	for _, p := range paths {
+		s, err := loadScenario(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Agent != nil {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, filepath.Base(p)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kept++
+	}
+	if kept != 4 {
+		t.Fatalf("%d committed scenarios without an agent block, want 4", kept)
+	}
+	return dir
+}
+
 func TestCapture(t *testing.T) {
 	srv, _ := fakeModel(t)
 	out := t.TempDir()
 	var report bytes.Buffer
-	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "some-model"}, scenarioDir, out, &report); err != nil {
+	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "some-model"}, twoStepScenarios(t), out, &report); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
 	wantReport := `a-scale reads: chose worker.busy_workers
@@ -232,7 +267,7 @@ func TestCaptureReportsRejectedAndSkippedSteps(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	var report bytes.Buffer
-	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, t.TempDir(), &report); err != nil {
+	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, twoStepScenarios(t), t.TempDir(), &report); err != nil {
 		t.Fatal(err)
 	}
 	want := `a-scale reads: chose none
@@ -256,8 +291,9 @@ no-procedure hypotheses: skipped, no record is available
 // sum to the connections in use, busy workers are the busy share of ready
 // workers (a demo worker is busy while it holds a message, waiting for a
 // connection included), each worker holds at most one connection (the demo
-// worker takes one per message), and producers outpace the workers, as in
-// every demo scenario.
+// worker takes one per message; checked when the alert is about the worker,
+// whose ready replicas the catalogue then reads), and producers outpace the
+// workers, as in every demo scenario.
 func TestScenariosAgree(t *testing.T) {
 	const poolSize = 20
 	paths, err := filepath.Glob(filepath.Join(scenarioDir, "*.json"))
@@ -319,7 +355,9 @@ func TestScenariosAgree(t *testing.T) {
 			val["worker.busy_ratio"]*val["worker.ready_replicas"] != val["worker.busy_workers"] {
 			t.Errorf("%s: busy share %v of %v ready is not %v busy workers", name, val["worker.busy_ratio"], val["worker.ready_replicas"], val["worker.busy_workers"])
 		}
-		if has("worker.ready_replicas") && workerConns > val["worker.ready_replicas"] {
+		// The ready replicas are the target's: only when the alert is about
+		// the worker are they the workers that hold connections.
+		if s.Alert.Service == "demo-worker" && has("worker.ready_replicas") && workerConns > val["worker.ready_replicas"] {
 			t.Errorf("%s: workers hold %v connections, but only %v are ready", name, workerConns, val["worker.ready_replicas"])
 		}
 		if has("queue.enqueue_rate", "queue.dequeue_rate") && val["queue.enqueue_rate"] <= val["queue.dequeue_rate"] {

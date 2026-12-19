@@ -305,3 +305,12 @@ func TestDecisionLine(t *testing.T) {
 		}
 	}
 }
+
+// TestPromptRevisionPinned: the two-step prompts, schema templates and layout
+// are frozen. The agent has its own texts and its own revision; a change that
+// moves this value has touched a part the committed recordings were made with.
+func TestPromptRevisionPinned(t *testing.T) {
+	if got, want := PromptRevision(), "sha256:fbed0d0f6eb0"; got != want {
+		t.Fatalf("PromptRevision() = %s, want %s: the two-step prompt parts are frozen", got, want)
+	}
+}

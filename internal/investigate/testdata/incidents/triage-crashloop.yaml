@@ -1,0 +1,106 @@
+# Synthetic stored Incident with no matching procedure whose workload crashes
+# at start: the triage records, the findings that follow from them, two log
+# excerpts (one could not be read) and an agent's assessment. It is the
+# second investigation of the incident. catalogRevision is filled in by the
+# test from the test knowledge.
+apiVersion: olorin.dev/v1alpha1
+kind: Incident
+metadata: {namespace: olorin, name: inc-t}
+spec:
+  source: grafana-staging
+  cluster: demo
+  environment: staging
+  alertName: WorkerCrashLooping
+  service: demo-worker
+  fingerprint: c0de
+  startsAt: "2026-01-15T10:05:00Z"
+  state: firing
+status:
+  investigation:
+    outcome: NoProcedure
+    startedAt: "2026-01-15T10:06:00Z"
+    completedAt: "2026-01-15T10:06:03Z"
+    window: {start: "2026-01-15T09:51:00Z", end: "2026-01-15T10:06:00Z"}
+    target: {namespace: staging-demo, deployment: demo-worker}
+    run: 2
+    request: r1768471560
+    triage:
+      records:
+        - {id: T1, queryID: triage.replicas_desired, source: kubernetes, state: available, value: "2", unit: replicas, observedAt: "2026-01-15T10:06:01Z"}
+        - {id: T2, queryID: triage.replicas_ready, source: kubernetes, state: available, value: "1", unit: replicas, observedAt: "2026-01-15T10:06:01Z"}
+        - {id: T3, queryID: triage.pods_restarts, source: kubernetes, state: available, value: "14", unit: restarts, observedAt: "2026-01-15T10:06:01Z"}
+        - id: T4
+          queryID: triage.pods_waiting
+          source: kubernetes
+          state: available
+          unit: pods
+          observedAt: "2026-01-15T10:06:01Z"
+          rows:
+            - {label: CrashLoopBackOff, value: "1"}
+        - id: T5
+          queryID: triage.pods_terminated
+          source: kubernetes
+          state: available
+          unit: pods
+          observedAt: "2026-01-15T10:06:01Z"
+          rows:
+            - {label: Error, value: "1"}
+        - {id: T6, queryID: triage.pods_unschedulable, source: kubernetes, state: available, value: "0", unit: pods, observedAt: "2026-01-15T10:06:01Z"}
+        - {id: T7, queryID: triage.rollout_age, source: kubernetes, state: available, value: "438", unit: s, observedAt: "2026-01-15T10:06:01Z"}
+        - {id: T8, queryID: triage.rollout_revisions, source: kubernetes, state: available, value: "1", unit: revisions, observedAt: "2026-01-15T10:06:01Z"}
+        - {id: T9, queryID: triage.hpa_desired, source: kubernetes, state: missing, unit: replicas}
+        - {id: T10, queryID: triage.hpa_max, source: kubernetes, state: missing, unit: replicas}
+        - id: T11
+          queryID: triage.events
+          source: kubernetes
+          state: available
+          unit: events
+          observedAt: "2026-01-15T10:06:01Z"
+          rows:
+            - {label: BackOff, value: "9"}
+            - {label: Unhealthy, value: "4"}
+            - {label: ScalingReplicaSet, value: "1"}
+        - {id: T12, queryID: triage.earlier_episodes, source: olorin, state: available, value: "2", unit: episodes, observedAt: "2026-01-15T10:06:02Z"}
+        - {id: T13, queryID: triage.firing_elsewhere, source: olorin, state: error, unit: incidents, errorClass: forbidden}
+      findings:
+        - {kind: CrashLoop, evidence: [T4, T3]}
+        - {kind: ReplicasNotReady, evidence: [T1, T2]}
+        - {kind: RolloutInWindow, evidence: [T8, T7]}
+        - {kind: Recurring, evidence: [T12]}
+      logs:
+        - id: L1
+          pod: demo-worker-7d9f-abc
+          container: worker
+          previous: true
+          state: available
+          lines: 200
+          patterns:
+            - {count: 120, sample: "panic: dial tcp 10.0.0.7:5432: connect: connection refused"}
+            - {count: 3, sample: "starting worker version 2.4.1"}
+        - id: L2
+          pod: demo-worker-7d9f-abc
+          container: sidecar
+          state: error
+          errorClass: timeout
+    advice:
+      state: Complete
+      mode: agent
+      rounds: 2
+      model: qwen-27b
+      promptRevision: "sha256:0000000000000000"
+      startedAt: "2026-01-15T10:06:04Z"
+      completedAt: "2026-01-15T10:06:40Z"
+      reads:
+        - {id: E1, queryID: worker.ready_replicas, source: kubernetes, state: available, value: "1", unit: replicas, observedAt: "2026-01-15T10:06:10Z", requestedBy: model}
+        - {id: E2, queryID: worker.busy_ratio, source: prometheus, state: available, value: "0.97", unit: ratio, observedAt: "2026-01-15T10:06:10Z", requestedBy: model}
+        - {id: E3, queryID: worker.busy_workers, source: prometheus, state: error, unit: workers, errorClass: timeout, requestedBy: model}
+      hypotheses:
+        - text: The new version cannot reach its database and exits at start.
+          evidence: [T4, T8, L1]
+          confidence: medium
+        - text: The worker that still runs is saturated.
+          evidence: [E1, E2]
+          confidence: low
+      ruledOut:
+        - text: The containers are not running out of memory, since none was terminated for it.
+          evidence: [T5]

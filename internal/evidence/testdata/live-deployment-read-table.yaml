@@ -1,0 +1,8 @@
+queries:
+  - id: worker.ready
+    description: Ready workers
+    unit: replicas
+    aggregate: last
+    source: kubernetes
+    read: deployment.readyReplicas
+    shape: table

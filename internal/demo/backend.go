@@ -1,7 +1,8 @@
 // Package demo is a small workload for trying Olorin: a backend holding an
 // in-memory message queue and a fixed-size connection pool that stands in for
 // a database. Workers and jobs talk to it over HTTP; Prometheus scrapes only
-// the backend.
+// the backend. One more role, the crasher, takes no part in that: it stands
+// in for a service that a bad rollout breaks.
 package demo
 
 import (

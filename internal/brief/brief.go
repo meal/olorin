@@ -32,10 +32,39 @@ type Fact struct {
 	EvidenceRefs []string
 }
 
-// Hypothesis is an explanation with the evidence it rests on.
+// Hypothesis is an explanation with the evidence it rests on. Confidence is
+// set only on an agent's hypothesis: low, medium or high.
 type Hypothesis struct {
 	Text         string
 	EvidenceRefs []string
+	Confidence   string
+}
+
+// Finding is something triage found: a fixed sentence without numbers and
+// the triage records (T…) it follows from.
+type Finding struct {
+	Kind         string
+	Text         string
+	EvidenceRefs []string
+}
+
+// LogPattern is a group of similar log lines and the newest of them.
+type LogPattern struct {
+	Count  int
+	Sample string
+}
+
+// LogExcerpt is the reduced tail of one container's log. Its samples are
+// untrusted text.
+type LogExcerpt struct {
+	ID, Pod, Container string
+	Previous           bool
+	// Unavailable, when set, says why the log could not be read; Patterns
+	// is then empty.
+	Unavailable string
+	Lines       int
+	Truncated   bool
+	Patterns    []LogPattern
 }
 
 // Assessment is a language model's reading of the evidence. It is shown
@@ -48,6 +77,12 @@ type Assessment struct {
 	Unavailable string
 	Withheld    bool
 	Hypotheses  []Hypothesis
+	// Agent is set for an agent's assessment; Rounds is then how often it
+	// was asked for reads and RuledOut what it says the evidence speaks
+	// against.
+	Agent    bool
+	Rounds   int
+	RuledOut []Hypothesis
 }
 
 // Who asked for a record read for the assessment (Evidence.RequestedBy).
@@ -60,6 +95,44 @@ const (
 const (
 	AssessmentRejected   = "the answer failed the checks"
 	AssessmentNoEvidence = "nothing could be measured"
+)
+
+// Why a log excerpt is not shown (LogExcerpt.Unavailable). The two that
+// follow a failed read are completed with the read's error class by
+// LogUnavailable; none of them holds text from the cluster.
+const (
+	// LogMissing: the container had not started, its pod was gone or its
+	// log was empty.
+	LogMissing = "there was no log to read"
+	// LogUnreadable: the read of this container's log failed.
+	LogUnreadable = "the log could not be read"
+	// LogContainersUnknown: the workload's containers could not be listed,
+	// so the excerpt names no pod and no container.
+	LogContainersUnknown = "the containers of the workload could not be listed"
+)
+
+// LogUnavailable words a failed log read: reason is LogUnreadable or
+// LogContainersUnknown, class the error class of the read.
+func LogUnavailable(reason, class string) string { return reason + ": " + class }
+
+// Limits of what a brief shows of triage and of an agent's assessment. They
+// are the stored record's (api/v1alpha1), repeated here so that a brief
+// built from anything else is held to them too.
+const (
+	MaxLogExcerpts   = 2
+	MaxLogPatterns   = 5
+	MaxLogSample     = 200 // bytes of one sample
+	MaxPodName       = 253 // bytes
+	MaxContainerName = 63  // bytes
+	MaxRuledOut      = 3
+	MaxRounds        = 6
+)
+
+// The confidence an agent may state in a hypothesis.
+const (
+	ConfidenceLow    = "low"
+	ConfidenceMedium = "medium"
+	ConfidenceHigh   = "high"
 )
 
 // RunbookRef pins the procedure a recommendation comes from.
@@ -102,6 +175,14 @@ type Brief struct {
 	// replay's), TimelineTruncated or TimelineUnavailable.
 	TimelineState string
 	Evidence      []evidence.Evidence
+	// Findings, Triage and Logs are what triage stored: the findings, the
+	// triage records they cite (IDs T…, also resolvable through Evidence's
+	// rules) and the log excerpts (IDs L…). All empty without triage.
+	Findings []Finding
+	Triage   []evidence.Evidence
+	Logs     []LogExcerpt
+	// Run is the investigation's number when it is not the first.
+	Run int
 }
 
 // Timeline states other than complete.
@@ -189,11 +270,41 @@ func appendRef(refs []string, id string) []string {
 	return append(refs, id)
 }
 
-// Describe is the catalogue's description of a query, or its ID when the
-// catalogue has none.
+// triageDescriptions are the descriptions of the built-in triage queries, by
+// query ID: those of triage.Queries. They are repeated here because this
+// package is also built into the replay, which links no Kubernetes code, and
+// the triage package does; a test of the investigate package holds the two
+// to each other. Like every description they hold no number.
+var triageDescriptions = map[string]string{
+	"triage.replicas_desired":   "Desired replicas",
+	"triage.replicas_ready":     "Ready replicas",
+	"triage.pods_restarts":      "Container restarts",
+	"triage.pods_waiting":       "Pods waiting, by reason",
+	"triage.pods_terminated":    "Pods last terminated in the window, by reason",
+	"triage.pods_unschedulable": "Pods that cannot be scheduled",
+	"triage.rollout_age":        "Age of the newest rollout",
+	"triage.rollout_revisions":  "Rollouts started in the window",
+	"triage.hpa_desired":        "Replicas the autoscaler wants",
+	"triage.hpa_max":            "Autoscaler maximum",
+	"triage.events":             "Events about the workload, by reason",
+	"triage.earlier_episodes":   "Earlier episodes of this alert",
+	"triage.firing_elsewhere":   "Other incidents firing in this environment",
+}
+
+// Describe is the description of a query: the catalogue's when the catalogue
+// defines the query, else the fixed one of a built-in triage query, or the
+// query's ID when neither has one. The catalogue comes first because nothing
+// keeps it from naming a query like a built-in one, and whoever passes a
+// catalogue describes a record of a catalogue query; a triage record is
+// described with a nil cat, which leaves only the built-in queries.
 func Describe(cat *evidence.Catalog, queryID string) string {
-	if q, ok := cat.Query(queryID); ok && q.Description != "" {
-		return q.Description
+	if cat != nil {
+		if q, ok := cat.Query(queryID); ok && q.Description != "" {
+			return q.Description
+		}
+	}
+	if d, ok := triageDescriptions[queryID]; ok {
+		return d
 	}
 	return queryID
 }

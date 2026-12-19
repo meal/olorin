@@ -1,0 +1,63 @@
+{
+  "alert": {
+    "name": "OldestMessageAgeHigh",
+    "service": "demo-worker",
+    "environment": "staging"
+  },
+  "decision": "query queue.oldest_message_age",
+  "evidence": [
+    {
+      "id": "E1",
+      "queryID": "queue.oldest_message_age",
+      "description": "Oldest message age",
+      "state": "available",
+      "value": 240,
+      "unit": "s"
+    }
+  ],
+  "unread": [
+    {
+      "id": "queue.enqueue_rate",
+      "description": "Average enqueue rate"
+    }
+  ],
+  "maxReads": 1,
+  "hypothesis": "Producers outpace the workers.",
+  "results": {
+    "queue.enqueue_rate": {
+      "state": "available",
+      "value": 14,
+      "unit": "msg/s"
+    }
+  },
+  "triage": [
+    {
+      "id": "T1",
+      "queryID": "triage.replicas_desired",
+      "description": "Desired replicas",
+      "state": "available",
+      "value": 2,
+      "unit": "replicas"
+    }
+  ],
+  "logs": [
+    {
+      "id": "L1",
+      "pod": "demo-worker-7d9f8-abcde",
+      "container": "worker",
+      "previous": false,
+      "lines": 3,
+      "patterns": [
+        {
+          "count": 3,
+          "sample": "starting worker"
+        }
+      ]
+    }
+  ],
+  "agent": {
+    "maxRounds": 1,
+    "maxReads": 6,
+    "logs": false
+  }
+}

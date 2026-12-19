@@ -4,9 +4,16 @@ service's own namespace, and nothing else there. One Role and RoleBinding per
 distinct namespace of the configured services; no ClusterRole. Only an
 operator with knowledge investigates, so without knowledge.queries nothing is
 rendered here and the service namespaces need not exist.
+
+Triage reads more of the workload, so each of its switches adds exact verbs,
+and only then: config.triage.enabled the lists of pods, ReplicaSets and
+autoscalers, config.triage.logs.enabled the read of a container's log.
+Without them the Role is the one above, byte for byte.
 */ -}}
 {{- /* Evaluated always: it also checks that every service is an object with a namespace. */ -}}
 {{- $spaces := include "olorin.targetNamespaces" . | fromJsonArray }}
+{{- /* Evaluated always: it also checks the triage switches. */ -}}
+{{- $triage := include "olorin.triage" . }}
 {{- if .Values.knowledge.queries }}
 {{- range $space := $spaces }}
 ---
@@ -24,6 +31,22 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [list]
+  {{- if $triage }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [list]
+  {{- end }}
+  {{- if eq $triage "logs" }}
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/meal/olorin/internal/evidence"
+	"github.com/meal/olorin/internal/tlsca"
 )
 
 // Size limits on an answer.
@@ -23,26 +25,37 @@ const (
 	maxDetail  = 512      // bytes of server text kept in Error.Detail
 )
 
-// Reasoning holds the reasoning_effort sent with each step; "" omits the field.
-type Reasoning struct{ Reads, Hypotheses string }
+// Reasoning holds the reasoning_effort sent with each step; "" omits the
+// field. Agent is sent with every call of the agent and of Answer.
+type Reasoning struct{ Reads, Hypotheses, Agent string }
 
 // Client calls one OpenAI-compatible chat-completion API.
 type Client struct {
 	URL, Model, TokenFile string // URL is the API base, e.g. http://host:11434/v1
-	Reasoning             Reasoning
+	// CAFile is an optional PEM bundle of authorities the server's
+	// certificate may be signed by, besides the system's. It is used only
+	// when HTTP is nil.
+	CAFile    string
+	Reasoning Reasoning
 	// HTTP is the client to send with; nil means a default one. Redirects are
 	// never followed, whatever its policy.
 	HTTP *http.Client
-	// OnUsage, when set, is called with the step (StepReads or
-	// StepHypotheses) and the token counts of every response that reports
+	// OnUsage, when set, is called with the step (StepReads, StepHypotheses
+	// or one of the agent's) and the token counts of every response that reports
 	// them, whether or not its answer then passes the checks.
 	OnUsage func(step string, promptTokens, completionTokens int)
 }
 
 // Error is a failed call. Class is one of the evidence.Class* strings
 // unreachable, timeout, bad_response or forbidden; Detail is for logs only and
-// is never stored or rendered.
-type Error struct{ Class, Detail string }
+// is never stored or rendered. Status is the HTTP status code when the server
+// answered with one outside 2xx, else 0: it tells a server that failed from
+// an answer that failed the checks, which share the class bad_response. The
+// code is the server's, but a number only, so it may be shown.
+type Error struct {
+	Class, Detail string
+	Status        int
+}
 
 func (e *Error) Error() string { return "advisor " + e.Class + ": " + e.Detail }
 
@@ -159,6 +172,13 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 	client := c.HTTP
 	if client == nil {
 		client = http.DefaultClient
+		if c.CAFile != "" {
+			t, err := caTransport(c.CAFile)
+			if err != nil {
+				return nil, fail(evidence.ClassUnreachable, "%v", err)
+			}
+			client = &http.Client{Transport: t}
+		}
 	}
 	hc := *client // never follow a redirect: the address is configuration only
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -177,9 +197,13 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return nil, fail(evidence.ClassForbidden, "HTTP %s: %s", resp.Status, cut(raw))
+		e := fail(evidence.ClassForbidden, "HTTP %s: %s", resp.Status, cut(raw))
+		e.Status = resp.StatusCode
+		return nil, e
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return nil, fail(evidence.ClassBadResponse, "HTTP %s: %s", resp.Status, cut(raw))
+		e := fail(evidence.ClassBadResponse, "HTTP %s: %s", resp.Status, cut(raw))
+		e.Status = resp.StatusCode
+		return nil, e
 	case len(raw) > maxBody:
 		return nil, fail(evidence.ClassBadResponse, "response body is larger than %d bytes", maxBody)
 	}
@@ -214,6 +238,33 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 		return nil, fail(evidence.ClassBadResponse, "message content has data after the answer: %s", cut([]byte(content)))
 	}
 	return &exchange{request: body, response: raw}, nil
+}
+
+// caTransports holds the transport built for each CA file path, so that
+// calls share its connections. A file that could not be used is not kept: the
+// next call reads it again.
+var caTransports struct {
+	sync.Mutex
+	byPath map[string]*http.Transport
+}
+
+// caTransport returns the transport that also trusts the authorities in
+// caFile, built once per path: a file that changes later is not read again.
+func caTransport(caFile string) (*http.Transport, error) {
+	caTransports.Lock()
+	defer caTransports.Unlock()
+	if t, ok := caTransports.byPath[caFile]; ok {
+		return t, nil
+	}
+	t, err := tlsca.Transport(caFile)
+	if err != nil {
+		return nil, err
+	}
+	if caTransports.byPath == nil {
+		caTransports.byPath = map[string]*http.Transport{}
+	}
+	caTransports.byPath[caFile] = t
+	return t, nil
 }
 
 // transportClass maps a failed request to timeout (deadline, cancellation) or

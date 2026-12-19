@@ -1,0 +1,55 @@
+Incident: OldestMessageAgeHigh · demo-worker · staging-demo
+Alert: firing since 2026-01-15T10:05:00Z, evaluated at 2026-01-15T10:05:30Z
+
+Impact: Messages are waiting to be processed. Between 09:50 and 10:05 UTC oldest message age changed from 20 s to 240 s [E2, E1].
+
+Facts:
+- Oldest message age: 240 s (09:50:00–10:05:30 UTC) [E1]
+- Oldest message age at the start of the window: 20 s (09:50:00–10:05:30 UTC) [E2]
+- Average enqueue rate: 12 msg/s (09:50:00–10:05:30 UTC) [E3]
+- Average dequeue rate: 8 msg/s (09:50:00–10:05:30 UTC) [E4]
+- Ready worker replicas: 2 replicas (09:50:00–10:05:30 UTC) [E5]
+- Share of workers busy: 0.97 ratio (09:50:00–10:05:30 UTC) [E6]
+- Database connection wait p95: 12 ms (09:50:00–10:05:30 UTC) [E7]
+- Free database connections: 14 connections (09:50:00–10:05:30 UTC) [E8]
+
+Workload findings:
+- Containers are restarting in a crash loop. Pods waiting, by reason: CrashLoopBackOff 1 pods; Container restarts: 14 restarts [T4, T3]
+- Fewer replicas are ready than desired. Desired replicas: 2 replicas; Ready replicas: 1 replicas [T1, T2]
+- A rollout started during the evidence window. Rollouts started in the window: 1 revisions; Age of the newest rollout: 438 s [T8, T7]
+- This alert has fired for this service before. Earlier episodes of this alert: 2 episodes [T12]
+
+Hypothesis: Producers add messages faster than the workers consume them and the database has headroom. [E5, E7, E8, E6]
+
+Missing evidence: none
+
+Timeline: none
+
+Procedure: demo.worker-capacity v1 (../../examples/demo/knowledge/playbooks/demo.worker-capacity.yaml @ sha256:728a932f86f5)
+History: No verified precedent.
+
+Next step: Proposed change: SetDeploymentReplicas staging-demo/demo-worker 2 → 3 (action demo.scale-worker; requires approval; replay does not execute it).
+Verify within 5m: worker.three_replicas_ready, queue.oldest_message_age_falling, database.connections_within_limit.
+
+Evidence:
+E1 queue.oldest_message_age available 240 s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.oldest_message_age
+E2 queue.oldest_message_age_window_start available 20 s observed 2026-01-15T09:50:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.oldest_message_age
+E3 queue.enqueue_rate available 12 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.enqueue_rate
+E4 queue.dequeue_rate available 8 msg/s observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#queue.dequeue_rate
+E5 worker.ready_replicas available 2 replicas observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#worker.ready_replicas
+E6 worker.busy_ratio available 0.97 ratio observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#worker.busy_ratio
+E7 database.connection_wait_p95 available 12 ms observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#database.connection_wait_p95
+E8 database.connection_headroom available 14 connections observed 2026-01-15T10:05:00Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z testdata/incidents/worker-capacity/measurements.yaml#database.connection_headroom
+T1 triage.replicas_desired available 2 replicas observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T2 triage.replicas_ready available 1 replicas observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T3 triage.pods_restarts available 14 restarts observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T4 triage.pods_waiting available CrashLoopBackOff 1 pods observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T5 triage.pods_terminated available Error 1 pods observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T6 triage.pods_unschedulable available 0 pods observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T7 triage.rollout_age available 438 s observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T8 triage.rollout_revisions available 1 revisions observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T9 triage.hpa_desired missing window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T10 triage.hpa_max missing window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T11 triage.events available BackOff 9, Unhealthy 4 events observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z kubernetes:deployments/staging-demo/demo-worker
+T12 triage.earlier_episodes available 2 episodes observed 2026-01-15T10:05:30Z window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z olorin:incidents
+T13 triage.firing_elsewhere error (forbidden) window 2026-01-15T09:50:00Z/2026-01-15T10:05:30Z olorin:incidents

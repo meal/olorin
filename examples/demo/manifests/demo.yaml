@@ -273,3 +273,44 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {memory: 64Mi}
+---
+# demo-crasher stands in for a service that a bad rollout breaks. It talks to
+# nothing and runs healthy as applied here. A rollout that sets DEMO_FAIL to
+# the name of a setting
+# (`kubectl set env deployment/demo-crasher DEMO_FAIL=DATABASE_URL`) makes
+# every new pod log that the setting is not set and exit with status 1 after
+# 200 ms, the same lines each time, so the pod goes into a crash loop.
+# Recreate, so that the healthy pod does not stay beside the failing one.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-crasher
+  namespace: staging-demo
+  labels: {app: demo-crasher}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: demo-crasher}
+  template:
+    metadata:
+      labels: {app: demo-crasher}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: crasher
+          image: olorin-demo:dev
+          imagePullPolicy: IfNotPresent
+          args: [crasher]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}

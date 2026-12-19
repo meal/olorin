@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/meal/olorin/internal/evidence"
 )
 
 // prometheus is a fake of query_range: one handler decides, from the query
@@ -297,5 +299,22 @@ func TestValidateNamesAnUnusableTokenFile(t *testing.T) {
 	}
 	if len(p.queries) != 0 {
 		t.Errorf("Prometheus was sent %q", p.queries)
+	}
+}
+
+// A table read of the Kubernetes source has no `by`: the line then names no
+// label instead of ending in "by ".
+func TestLiveLineOfATableWithoutBy(t *testing.T) {
+	ev := evidence.Evidence{State: evidence.StateAvailable, Rows: []evidence.Row{{Label: "CrashLoopBackOff", Value: 2}, {Label: "ErrImagePull", Value: 1}}}
+	byReason := evidence.Query{ID: "triage.pods_waiting", Shape: evidence.ShapeTable, Unit: "pods"}
+	line, usable := liveLine(byReason, ev, true)
+	if want := "available, 2 rows (CrashLoopBackOff 2, ErrImagePull 1)"; line != want || !usable {
+		t.Errorf("line = %q (usable %v), want %q", line, usable, want)
+	}
+	byPod := evidence.Query{ID: "worker.busy_by_pod", Shape: evidence.ShapeTable, By: "pod", Unit: "ratio"}
+	ev.Truncated = true
+	line, _ = liveLine(byPod, ev, true)
+	if want := "available, 2 rows by pod (CrashLoopBackOff 2, ErrImagePull 1, more not shown)"; line != want {
+		t.Errorf("line = %q, want %q", line, want)
 	}
 }

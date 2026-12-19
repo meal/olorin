@@ -14,6 +14,19 @@ const (
 	LabelState = "olorin.io/state"
 )
 
+// AnnotationReinvestigate asks for another investigation of a firing
+// incident. Its value is a token of the requester's choosing: the
+// investigation controller runs again when the value differs from the one the
+// stored investigation answered (status.investigation.request).
+const AnnotationReinvestigate = "olorin.io/reinvestigate"
+
+// MaxInvestigationRuns is how many investigations one episode may get: the
+// first and the re-runs asked for with AnnotationReinvestigate.
+const MaxInvestigationRuns = 5
+
+// MaxRequestLength is the longest reinvestigate token that is honoured.
+const MaxRequestLength = 64
+
 // MaxTextLength is the longest alert name or stored label value, in
 // characters; the receiver cuts longer values to at most this many bytes.
 const MaxTextLength = 256
@@ -234,11 +247,144 @@ type Investigation struct {
 	// decision.
 	// +optional
 	Advice *Advice `json:"advice,omitempty"`
+	// Triage holds the built-in reads of the target workload and what they
+	// show. Set only when triage is enabled and the target is known.
+	// +optional
+	Triage *Triage `json:"triage,omitempty"`
+	// Run counts the investigations of this episode. Absent means the first.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=5
+	Run int32 `json:"run,omitempty"`
+	// Request is the value of the reinvestigate annotation this investigation
+	// answered; empty when the annotation was absent.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	Request string `json:"request,omitempty"`
+}
+
+// Limits of the stored triage.
+const (
+	MaxTriageRecords = 16
+	MaxFindings      = 12
+	MaxFindingRefs   = 4
+	MaxLogExcerpts   = 2
+	MaxLogPatterns   = 5
+	MaxLogSample     = 200 // bytes
+)
+
+// Triage is what the operator reads about the target workload on its own,
+// without a playbook: a fixed set of records T1, T2, … and the findings that
+// follow from them by fixed rules. It never changes the decision.
+type Triage struct {
+	// Records are the built-in reads, T1… in a fixed order.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=16
+	Records []EvidenceRecord `json:"records,omitempty"`
+	// Findings are what the records show, each from a fixed vocabulary and
+	// citing the records it follows from.
+	// +optional
+	// +kubebuilder:validation:MaxItems=12
+	Findings []Finding `json:"findings,omitempty"`
+	// Logs are reduced excerpts of container logs, L1, L2. Read only when
+	// log reading is enabled and the workload shows trouble. Their text is
+	// untrusted.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=2
+	Logs []LogExcerpt `json:"logs,omitempty"`
+}
+
+// FindingKind names one thing triage can find.
+// +kubebuilder:validation:Enum=CrashLoop;ImagePull;OOMKilled;Unschedulable;ReplicasNotReady;RolloutInWindow;AutoscalerAtMax;Recurring;ConcurrentIncidents
+type FindingKind string
+
+// The findings, in the order they are stored and shown.
+const (
+	// FindingCrashLoop: a container of the target is waiting in CrashLoopBackOff.
+	FindingCrashLoop FindingKind = "CrashLoop"
+	// FindingImagePull: a container of the target cannot pull its image.
+	FindingImagePull FindingKind = "ImagePull"
+	// FindingOOMKilled: a container of the target was last terminated for
+	// exceeding its memory limit, inside the window.
+	FindingOOMKilled FindingKind = "OOMKilled"
+	// FindingUnschedulable: a pod of the target cannot be scheduled.
+	FindingUnschedulable FindingKind = "Unschedulable"
+	// FindingReplicasNotReady: fewer replicas are ready than desired.
+	FindingReplicasNotReady FindingKind = "ReplicasNotReady"
+	// FindingRolloutInWindow: the target got a new ReplicaSet inside the window.
+	FindingRolloutInWindow FindingKind = "RolloutInWindow"
+	// FindingAutoscalerAtMax: the target's autoscaler wants its maximum.
+	FindingAutoscalerAtMax FindingKind = "AutoscalerAtMax"
+	// FindingRecurring: earlier episodes of this alert for this service are stored.
+	FindingRecurring FindingKind = "Recurring"
+	// FindingConcurrentIncidents: other incidents are firing in the same
+	// cluster and environment.
+	FindingConcurrentIncidents FindingKind = "ConcurrentIncidents"
+)
+
+// Finding is one thing triage found and the triage records it follows from.
+type Finding struct {
+	Kind FindingKind `json:"kind"`
+	// Evidence lists triage record IDs (T…); every one is available.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	Evidence []string `json:"evidence"`
+}
+
+// LogExcerpt is the reduced tail of one container's log. Samples are log
+// text: untrusted, cleaned, cut, and with long token-like strings replaced.
+type LogExcerpt struct {
+	// ID is L1 or L2.
+	ID string `json:"id"`
+	// +kubebuilder:validation:MaxLength=253
+	Pod string `json:"pod"`
+	// +kubebuilder:validation:MaxLength=63
+	Container string `json:"container"`
+	// Previous is set when the log is that of the container's previous,
+	// terminated instance.
+	// +optional
+	Previous bool `json:"previous,omitempty"`
+	// +kubebuilder:validation:Enum=available;missing;error
+	State string `json:"state"`
+	// ErrorClass is set only when State is error: unreachable, timeout,
+	// forbidden or bad_response.
+	// +optional
+	ErrorClass string `json:"errorClass,omitempty"`
+	// Lines is how many lines were read.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	Lines int32 `json:"lines,omitempty"`
+	// Truncated is set when the tail was cut at the byte limit, so fewer
+	// lines than asked for were read.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
+	// Patterns are the most frequent line shapes, most frequent first.
+	// +optional
+	// +kubebuilder:validation:MaxItems=5
+	Patterns []LogPattern `json:"patterns,omitempty"`
+}
+
+// LogPattern is a group of log lines that differ only in numbers and
+// identifiers, with the newest line of the group as its sample.
+type LogPattern struct {
+	// +kubebuilder:validation:Minimum=1
+	Count int32 `json:"count"`
+	// +kubebuilder:validation:MaxLength=200
+	Sample string `json:"sample"`
 }
 
 // Limits of the stored advice.
 const (
+	// MaxAdviceReads bounds the reads of a two-step assessment;
+	// MaxAgentReads those of an agent's (the playbook's read and the
+	// model's).
 	MaxAdviceReads      = 5
+	MaxAgentReads       = 13
+	MaxAgentRounds      = 6
 	MaxAdviceHypotheses = 3
 	MaxAdviceText       = 300 // characters
 	MaxAdviceCitations  = 16  // records one hypothesis cites
@@ -261,6 +407,18 @@ const (
 	AdviceFailed AdviceState = "Failed"
 )
 
+// AdviceModeAgent marks an assessment made by the agent: several rounds of
+// reads, then hypotheses with a confidence and explanations ruled out. An
+// empty mode is the two-step assessment.
+const AdviceModeAgent = "agent"
+
+// Confidence levels of an agent's hypothesis.
+const (
+	ConfidenceLow    = "low"
+	ConfidenceMedium = "medium"
+	ConfidenceHigh   = "high"
+)
+
 // Who asked for an extra read.
 const (
 	RequestedByPlaybook = "playbook"
@@ -281,12 +439,22 @@ type Advice struct {
 	PromptRevision string      `json:"promptRevision"`
 	StartedAt      metav1.Time `json:"startedAt"`
 	CompletedAt    metav1.Time `json:"completedAt"`
+	// Mode is "agent" for an agent's assessment, empty for the two-step one.
+	// +optional
+	// +kubebuilder:validation:Enum=agent;""
+	Mode string `json:"mode,omitempty"`
+	// Rounds is how many times the agent was asked which reads to make.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=6
+	Rounds int32 `json:"rounds,omitempty"`
 	// Reads are the records read for the assessment, numbered after the
-	// investigation's own, each with RequestedBy set.
+	// investigation's own, each with RequestedBy set. A two-step assessment
+	// holds at most 5, an agent's at most 13.
 	// +optional
 	// +listType=map
 	// +listMapKey=id
-	// +kubebuilder:validation:MaxItems=5
+	// +kubebuilder:validation:MaxItems=13
 	Reads []EvidenceRecord `json:"reads,omitempty"`
 	// Hypotheses are the model's explanations that passed the checks.
 	// +optional
@@ -295,6 +463,11 @@ type Advice struct {
 	// Dropped counts the hypotheses that failed the checks.
 	// +optional
 	Dropped int32 `json:"dropped,omitempty"`
+	// RuledOut are explanations the agent says the evidence speaks against,
+	// checked like hypotheses. Set only by the agent.
+	// +optional
+	// +kubebuilder:validation:MaxItems=3
+	RuledOut []AdviceHypothesis `json:"ruledOut,omitempty"`
 }
 
 // AdviceHypothesis is one explanation and the records it cites.
@@ -304,6 +477,11 @@ type AdviceHypothesis struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	Evidence []string `json:"evidence"`
+	// Confidence is the agent's own estimate; never set by the two-step
+	// assessment or on a ruled-out explanation.
+	// +optional
+	// +kubebuilder:validation:Enum=low;medium;high;""
+	Confidence string `json:"confidence,omitempty"`
 }
 
 // TimeWindow is the closed range [start, end].

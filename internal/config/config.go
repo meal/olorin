@@ -32,6 +32,8 @@ type Config struct {
 	Prometheus *Prometheus
 	// Advisor is nil when the file has no advisor block.
 	Advisor *Advisor
+	// Triage is nil unless the file has a triage block with enabled: true.
+	Triage *Triage
 	// Slack is nil when the file has no slack block, or an invalid one.
 	Slack *Slack
 	// SlackErr is why the file's slack block is invalid, or nil. It does not
@@ -39,6 +41,50 @@ type Config struct {
 	// Slack process refuses to start with it.
 	SlackErr error
 }
+
+// Triage switches on the built-in reads of the target workload (pods,
+// rollout history, autoscaler, the operator's own incidents) and with them
+// the pods.*, rollout.* and hpa.* reads of a catalogue. Logs is nil unless
+// triage.logs.enabled is true.
+type Triage struct {
+	Logs *TriageLogs
+}
+
+// TriageLogs lets triage read the tail of container logs of a workload that
+// shows trouble.
+type TriageLogs struct {
+	// TailLines is how many lines are read per container.
+	TailLines int
+}
+
+// Limits of triage.logs.tailLines.
+const (
+	DefaultLogTailLines = 200
+	MinLogTailLines     = 10
+	MaxLogTailLines     = 1000
+)
+
+// Agent turns the assessment into several rounds of reads, chosen by the
+// model, before it explains. It is nil unless advisor.agent.enabled is true.
+type Agent struct {
+	// MaxRounds is how often the model is asked which reads to make.
+	MaxRounds int
+	// MaxReads is how many reads the model may choose in total.
+	MaxReads int
+	// Logs also shows the model the log excerpts triage stored. It needs
+	// triage.logs.enabled.
+	Logs bool
+	// Reasoning is sent as reasoning_effort with every agent call when set.
+	Reasoning string
+}
+
+// Agent defaults and limits.
+const (
+	DefaultAgentRounds = 3
+	MaxAgentRounds     = 6
+	DefaultAgentReads  = 6
+	MaxAgentReads      = 12
+)
 
 // Slack is where incident messages are delivered. The operator never opens
 // TokenFile; only the Slack process reads it.
@@ -68,6 +114,12 @@ type Advisor struct {
 	TokenFile string
 	Budget    time.Duration
 	Reasoning struct{ Reads, Hypotheses string }
+	// CAFile is an optional PEM bundle of certificate authorities the
+	// model server's certificate may be signed by, in addition to the
+	// system's.
+	CAFile string
+	// Agent is nil unless advisor.agent.enabled is true.
+	Agent *Agent
 }
 
 // Advisor budget limits.
@@ -82,9 +134,14 @@ const (
 var reasoningLevel = regexp.MustCompile(`^[a-z]+$`)
 
 // Prometheus is where the operator queries metrics. TokenFile is optional.
+// CAFile is an optional PEM bundle of certificate authorities the server's
+// certificate may be signed by, in addition to the system's. prom.Source,
+// which it is meant for, keeps the client it builds from the bundle: a
+// bundle replaced later takes effect only when the operator is restarted.
 type Prometheus struct {
 	URL       string `yaml:"url"`
 	TokenFile string `yaml:"tokenFile"`
+	CAFile    string `yaml:"caFile"`
 }
 
 // Service is one workload a source may raise incidents for. Namespace and
@@ -119,16 +176,22 @@ type Source struct {
 // file is the on-disk shape; retention is a string so a bad value is reported
 // by field name.
 type file struct {
-	Retention        string   `yaml:"retention"`
-	MaxOpenIncidents int      `yaml:"maxOpenIncidents"`
-	Sources          []Source `yaml:"sources"`
-	Evidence         *struct {
-		Prometheus *Prometheus `yaml:"prometheus"`
-	} `yaml:"evidence"`
-	Advisor *advisorFile `yaml:"advisor"`
+	Retention        string        `yaml:"retention"`
+	MaxOpenIncidents int           `yaml:"maxOpenIncidents"`
+	Sources          []Source      `yaml:"sources"`
+	Evidence         *evidenceFile `yaml:"evidence"`
+	Advisor          *advisorFile  `yaml:"advisor"`
+	Triage           *triageFile   `yaml:"triage"`
 	// Slack is decoded on its own (see slackBlock), so that nothing wrong
 	// inside it fails the load of the file.
 	Slack yaml.Node `yaml:"slack"`
+}
+
+// evidenceFile is the on-disk evidence block. The on-disk blocks are named
+// types because the decoder names the type in its errors: an unknown key
+// then reads "not found in type config.evidenceFile", not a struct literal.
+type evidenceFile struct {
+	Prometheus *Prometheus `yaml:"prometheus"`
 }
 
 // slackFile is the on-disk slack block. Its fields are strings.
@@ -141,14 +204,44 @@ type slackFile struct {
 // advisorFile is the on-disk advisor block; budget is a string so a bad value
 // is reported by field name.
 type advisorFile struct {
-	URL       string `yaml:"url"`
-	Model     string `yaml:"model"`
-	TokenFile string `yaml:"tokenFile"`
-	Budget    string `yaml:"budget"`
-	Reasoning struct {
-		Reads      string `yaml:"reads"`
-		Hypotheses string `yaml:"hypotheses"`
-	} `yaml:"reasoning"`
+	URL       string        `yaml:"url"`
+	Model     string        `yaml:"model"`
+	TokenFile string        `yaml:"tokenFile"`
+	Budget    string        `yaml:"budget"`
+	Reasoning reasoningFile `yaml:"reasoning"`
+	CAFile    string        `yaml:"caFile"`
+	Agent     *agentFile    `yaml:"agent"`
+}
+
+// reasoningFile is the on-disk advisor.reasoning block: the levels of the
+// two-step assessment. The agent's level is advisor.agent.reasoning.
+type reasoningFile struct {
+	Reads      string `yaml:"reads"`
+	Hypotheses string `yaml:"hypotheses"`
+}
+
+// agentFile is the on-disk advisor.agent block. The counts are pointers so
+// that an explicit zero is rejected rather than read as "use the default".
+type agentFile struct {
+	Enabled   bool   `yaml:"enabled"`
+	MaxRounds *int   `yaml:"maxRounds"`
+	MaxReads  *int   `yaml:"maxReads"`
+	Logs      bool   `yaml:"logs"`
+	Reasoning string `yaml:"reasoning"`
+}
+
+// triageFile is the on-disk triage block.
+type triageFile struct {
+	Enabled bool            `yaml:"enabled"`
+	Logs    *triageLogsFile `yaml:"logs"`
+}
+
+// triageLogsFile is the on-disk triage.logs block. The count is a pointer
+// so that an explicit zero is rejected rather than read as "use the
+// default".
+type triageLogsFile struct {
+	Enabled   bool `yaml:"enabled"`
+	TailLines *int `yaml:"tailLines"`
 }
 
 // Load reads and validates the configuration at path. Every error names the
@@ -230,10 +323,20 @@ func (f *file) validate() (*Config, error) {
 		}
 		cfg.Prometheus = f.Evidence.Prometheus
 	}
+	if f.Triage != nil {
+		t, err := f.Triage.validate()
+		if err != nil {
+			return nil, err
+		}
+		cfg.Triage = t
+	}
 	if f.Advisor != nil {
 		a, err := f.Advisor.validate()
 		if err != nil {
 			return nil, err
+		}
+		if a.Agent != nil && a.Agent.Logs && (cfg.Triage == nil || cfg.Triage.Logs == nil) {
+			return nil, fmt.Errorf("advisor.agent.logs: needs triage.logs.enabled: there are no log excerpts to show without it")
 		}
 		cfg.Advisor = a
 	}
@@ -247,7 +350,76 @@ func (f *file) validate() (*Config, error) {
 	return cfg, nil
 }
 
-func (p *Prometheus) validate() error { return CheckURL("evidence.prometheus.url", p.URL) }
+func (p *Prometheus) validate() error {
+	if err := CheckURL("evidence.prometheus.url", p.URL); err != nil {
+		return err
+	}
+	return CheckCAFile("evidence.prometheus.caFile", p.CAFile)
+}
+
+// CheckCAFile accepts "" (the system's authorities only) or the absolute,
+// clean path of a file: no ".", ".." or empty element, and no trailing
+// slash, which would name a directory. The file is read when the first
+// connection is made, not here. The error starts with field.
+func CheckCAFile(field, p string) error {
+	if p == "" {
+		return nil
+	}
+	if !path.IsAbs(p) || path.Clean(p) != p || strings.HasSuffix(p, "/") {
+		return fmt.Errorf("%s: %q must be the absolute path of a file, without ., .. or empty elements and without a trailing slash", field, p)
+	}
+	return nil
+}
+
+// validate returns nil for a block that is not enabled: nothing in a
+// disabled block is used, but its values are still checked.
+func (f *triageFile) validate() (*Triage, error) {
+	t := &Triage{}
+	if l := f.Logs; l != nil {
+		lines := DefaultLogTailLines
+		if l.TailLines != nil {
+			lines = *l.TailLines
+		}
+		if lines < MinLogTailLines || lines > MaxLogTailLines {
+			return nil, fmt.Errorf("triage.logs.tailLines: %d is outside %d to %d", lines, MinLogTailLines, MaxLogTailLines)
+		}
+		if l.Enabled {
+			if !f.Enabled {
+				return nil, fmt.Errorf("triage.logs.enabled: needs triage.enabled")
+			}
+			t.Logs = &TriageLogs{TailLines: lines}
+		}
+	}
+	if !f.Enabled {
+		return nil, nil
+	}
+	return t, nil
+}
+
+// validate returns nil for a block that is not enabled; its values are
+// still checked.
+func (f *agentFile) validate() (*Agent, error) {
+	a := &Agent{MaxRounds: DefaultAgentRounds, MaxReads: DefaultAgentReads, Logs: f.Logs, Reasoning: f.Reasoning}
+	if f.MaxRounds != nil {
+		a.MaxRounds = *f.MaxRounds
+	}
+	if f.MaxReads != nil {
+		a.MaxReads = *f.MaxReads
+	}
+	if a.MaxRounds < 1 || a.MaxRounds > MaxAgentRounds {
+		return nil, fmt.Errorf("advisor.agent.maxRounds: %d is outside 1 to %d", a.MaxRounds, MaxAgentRounds)
+	}
+	if a.MaxReads < 1 || a.MaxReads > MaxAgentReads {
+		return nil, fmt.Errorf("advisor.agent.maxReads: %d is outside 1 to %d", a.MaxReads, MaxAgentReads)
+	}
+	if err := CheckReasoning("advisor.agent.reasoning", f.Reasoning); err != nil {
+		return nil, err
+	}
+	if !f.Enabled {
+		return nil, nil
+	}
+	return a, nil
+}
 
 // CheckURL accepts an http or https URL with a host and no user info, query
 // string or fragment. The error starts with field.
@@ -296,6 +468,17 @@ func (f *advisorFile) validate() (*Advisor, error) {
 		return nil, err
 	}
 	a.Reasoning.Reads, a.Reasoning.Hypotheses = f.Reasoning.Reads, f.Reasoning.Hypotheses
+	if err := CheckCAFile("advisor.caFile", f.CAFile); err != nil {
+		return nil, err
+	}
+	a.CAFile = f.CAFile
+	if f.Agent != nil {
+		agent, err := f.Agent.validate()
+		if err != nil {
+			return nil, err
+		}
+		a.Agent = agent
+	}
 	return a, nil
 }
 

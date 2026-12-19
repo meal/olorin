@@ -1,0 +1,7 @@
+queries:
+  - id: worker.waiting
+    description: Pods waiting, by reason
+    unit: pods
+    aggregate: last
+    source: kubernetes
+    read: pods.waitingByReason

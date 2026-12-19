@@ -195,6 +195,11 @@ func TestClientErrorClasses(t *testing.T) {
 			if !strings.Contains(err.Detail, tc.detail) {
 				t.Errorf("detail %q lacks %q", err.Detail, tc.detail)
 			}
+			// Only a server that answered with an HTTP error has a status:
+			// that tells it from an answer that failed the checks.
+			if want := map[bool]int{true: tc.status}[tc.status != 200]; err.Status != want {
+				t.Errorf("status = %d, want %d", err.Status, want)
+			}
 			if strings.Contains(err.Detail, srv.URL) || strings.Contains(err.Detail, strings.TrimPrefix(srv.URL, "http://")) {
 				t.Errorf("detail %q names the server", err.Detail)
 			}

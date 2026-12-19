@@ -1,0 +1,71 @@
+{
+  "text": "🔴 Firing: WorkerCrashLooping · demo-worker",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🔴 Firing · WorkerCrashLooping · demo-worker · staging",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Impact: No procedure matches this alert, so its impact has not been assessed.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Workload findings:\n- Containers are restarting in a crash loop. [T4, T3]\n- Fewer replicas are ready than desired. [T1, T2]\n- A rollout started during the evidence window. [T8, T7]\n- This alert has fired for this service before. [T12]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Facts:\n- Ready worker replicas: 1 replicas (09:51:00–10:06:00 UTC) [E1] (requested by the model)\n- Share of workers busy: 0.97 ratio (09:51:00–10:06:00 UTC) [E2] (requested by the model)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Model assessment by the agent (qwen-27b; not verified, may be wrong):\n- The new version cannot reach its database and exits at start. [T4, T8, L1] (confidence: medium)\n- The worker that still runs is saturated. [E1, E2] (confidence: low)\nRuled out by the evidence, according to the model:\n- The containers are not running out of memory, since none was terminated for it. [T5]",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Missing evidence:\n- E3 worker.busy_workers: error (timeout) (requested by the model)",
+        "emoji": false
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Next step: none.",
+        "emoji": false
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "plain_text",
+          "text": "No matching procedure · Incident inc-t · Full brief: olorin brief inc-t",
+          "emoji": false
+        }
+      ]
+    }
+  ]
+}

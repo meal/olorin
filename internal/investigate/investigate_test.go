@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/meal/olorin/api/v1alpha1"
 	"github.com/meal/olorin/internal/collect/kube"
+	"github.com/meal/olorin/internal/collect/logs"
 	"github.com/meal/olorin/internal/collect/prom"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/controller"
@@ -118,10 +120,11 @@ func (f *flight) get() (now, most int) {
 // without a value is missing. With class set every query fails with it;
 // classes fails single queries. With delay set every call answers that much
 // later. With gate set every call waits until the gate is closed or its
-// context ends (a timeout).
+// context ends (a timeout). A query with rows answers with that table.
 type stub struct {
 	name   string
 	values map[string]float64
+	rows   map[string][]evidence.Row
 	class  string
 	// classes fails the queries it names with their class.
 	classes map[string]string
@@ -165,7 +168,15 @@ func (s *stub) Collect(ctx context.Context, q evidence.Query, t evidence.Target,
 		ev.State, ev.ErrorClass, ev.Detail = evidence.StateError, s.class, s.detail
 		return ev
 	}
+	// Under the lock: a test may change the answers between two runs.
+	s.mu.Lock()
+	rows, table := s.rows[q.ID]
 	v, ok := s.values[q.ID]
+	s.mu.Unlock()
+	if table {
+		ev.State, ev.Rows, ev.ObservedAt = evidence.StateAvailable, rows, w.End.Add(-30*time.Second)
+		return ev
+	}
 	if !ok {
 		ev.State = evidence.StateMissing
 		return ev
@@ -199,7 +210,11 @@ type harness struct {
 	prom     *stub
 	kube     *stub
 	timeline func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error)
-	deadline time.Duration
+	// incidents and logs are the investigation controller's incident-store
+	// source and log reader; nil leaves them out.
+	incidents func(*v1alpha1.Incident) evidence.LiveSource
+	logs      func(context.Context, evidence.Target) []logs.Excerpt
+	deadline  time.Duration
 	// queryTimeout is the investigation controller's per-query timeout.
 	queryTimeout time.Duration
 	// prometheus replaces the Prometheus stub when set.
@@ -289,6 +304,7 @@ func (h *harness) start() {
 	r := &Reconciler{
 		Client: mgr.GetClient(), Config: h.cfg, Knowledge: h.know, Sources: sources,
 		Timeline: h.timeline, Now: h.clock.Now, Deadline: h.deadline, Metrics: h.metrics,
+		Incidents: h.incidents, Logs: h.logs,
 		queryTimeout: h.queryTimeout,
 	}
 	if h.client != nil {
@@ -1067,6 +1083,42 @@ func TestTimelineNotReadAfterDeadline(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(h.metrics.eventListFailures); got != 0 {
 		t.Errorf("event list failures = %v, want 0", got)
+	}
+}
+
+// TestTimelineBeforeTriage: the event timeline is read before triage's own
+// reads, as it was before triage existed. Slow reads that use the run's
+// deadline up cost triage records, never the timeline.
+func TestTimelineBeforeTriage(t *testing.T) {
+	h := newHarness(t)
+	h.withTriage(nil, nil)
+	h.kube.delay = 40 * time.Millisecond
+	h.deadline = 400 * time.Millisecond
+	var listed atomic.Int32
+	h.timeline = func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error) {
+		listed.Add(1)
+		return []kube.Event{{Time: clockStart.Add(-time.Minute), Type: "Warning", Object: "Pod/demo-worker-x", Reason: "BackOff", Message: "m"}}, nil
+	}
+	h.start()
+	h.create("inc-timeline-first")
+	inv := h.await("inc-timeline-first").Status.Investigation
+
+	if got := listed.Load(); got != 1 {
+		t.Errorf("event list called %d times, want 1", got)
+	}
+	if inv.TimelineState != v1alpha1.TimelineComplete || len(inv.Timeline) != 1 {
+		t.Errorf("timeline %+v, state %q; want one event, Complete", inv.Timeline, inv.TimelineState)
+	}
+	unsent := 0
+	if inv.Triage != nil {
+		for _, r := range inv.Triage.Records {
+			if r.ErrorClass == evidence.ClassNotAttempted {
+				unsent++
+			}
+		}
+	}
+	if unsent == 0 {
+		t.Error("test setup: every triage read was made, so the deadline was not used up")
 	}
 }
 
