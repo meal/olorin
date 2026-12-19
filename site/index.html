@@ -440,7 +440,7 @@ footer {
     <p>Traditional observability tells you that something is wrong. It rarely tells you why.</p>
     <p>A language model with access to the cluster can tell you why. But a model is a poor thing to leave watching production all day.</p>
     <p>I built Olorin to join the two. A deterministic alert decides when to look. An investigator then works the case inside limits you wrote down: which measurements it may read, which procedure applies and what it may propose.</p>
-    <p>Today that investigator is your playbook, and a model can only add to what it found. A model that works the case itself, inside the same limits, is where the project is going.</p>
+    <p>The investigator is your playbook first. Where you have written none, Olorin still looks at the workload itself and says what it found. A model can then work the case in rounds, inside the same limits: it picks further reads from your catalogue, sees the results and picks again. It adds to the brief and never changes the playbook's decision.</p>
   </div>
 </section>
 
@@ -450,9 +450,11 @@ footer {
     <ol class="steps">
       <li>Grafana or Alertmanager sends an alert. Olorin opens one <code>Incident</code> for the episode and follows it from firing to resolved.</li>
       <li>It reads the measurements your playbook lists, from Prometheus and from the Kubernetes API, and checks the playbook's conditions in order. The first one that fails decides the next step. If all of them hold, the playbook's action is proposed.</li>
+      <li>With triage switched on it also reads the workload: pods, rollout history, the autoscaler, event reasons and its own incident history. It states what it found in fixed sentences, such as a crash loop or a rollout inside the window, and can add a short, redacted excerpt of the failing container's log. This works for an alert with no playbook.</li>
       <li>You get the brief: in a terminal with <code>olorin brief &lt;incident&gt;</code>, or as one Slack message that is kept current.</li>
     </ol>
-    <p>A model you run yourself can add an assessment: up to two further reads and up to three hypotheses, each citing the evidence it rests on. Any OpenAI-compatible endpoint works, so it can be one inside your network.</p>
+    <p>A model you run yourself can add an assessment: further reads and up to three hypotheses, each citing the evidence it rests on. As an agent it reads in several rounds, gives each hypothesis a confidence and says what the evidence rules out, and <code>olorin ask</code> puts your own question to it. Any OpenAI-compatible endpoint works, so it can be one inside your network.</p>
+    <p><code>olorin report</code> prints an incident as Markdown for the review afterwards, and <code>olorin mcp</code> serves incidents read-only to Claude Code, Codex and other MCP clients.</p>
   </div>
 </section>
 
@@ -485,11 +487,12 @@ make replay   <span class="c"># print the briefs for both scenarios</span></code
 <section class="sec" aria-labelledby="status">
   <h2 id="status">What is missing</h2>
   <div class="body">
-    <p>The current release is 0.3.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Before you do, this is what it does not have yet:</p>
+    <p>The current release is 0.3.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Triage, log excerpts, the agent, <code>olorin ask</code>, <code>report</code> and <code>mcp</code> are on the main branch and come with the next release; until then they need a build of your own. Before you install, this is what it does not have yet:</p>
     <ul class="rules">
       <li><b>It never acts.</b> If you want an agent that fixes things on its own, this is not it. A supervised action with approvals is planned, in staging first.</li>
       <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned at run time. Since 0.3.0 a skill for Claude Code and Codex drafts them from your alert rules and runbooks, and <code>olorin validate</code> checks them against your Prometheus; every number in them is still yours to review.</li>
-      <li><b>One investigation per episode.</b> If a source is down when the alert fires, that brief stays partial.</li>
+      <li><b>It investigates when the alert fires, not continuously.</b> In 0.3.0 that is once per episode: if a source is down at that moment, the brief stays partial. On the main branch you can ask for another investigation, up to five per episode; none runs on a timer.</li>
+      <li><b>The agent is new.</b> It was checked against one model, in a demo cluster, and in the one recorded situation it chose no further read. Its text is checked and always labelled as not verified.</li>
     </ul>
     <p>The README lists the rest of the <a href="https://github.com/meal/olorin#known-limits">known limits</a>.</p>
   </div>
