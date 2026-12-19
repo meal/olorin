@@ -107,10 +107,12 @@ would make every call to that source fail at the first incident, so it fails
 the render. So does the directory itself, and so does any other spelling of a
 path in it (a doubled slash, a . or .. element): the path is cleaned before it
 is compared, and the operator takes none but the clean spelling of the mounted
-file. A caFile elsewhere is the installer's own business.
+file. A caFile elsewhere is the installer's own business. An absent caBundle
+value is an empty one: `helm upgrade --reuse-values` from a chart that had
+none renders this one without the defaults of values.yaml.
 */}}
 {{- define "olorin.caBundle" -}}
-{{- $bundle := .Values.caBundle.existingConfigMap -}}
+{{- $bundle := (.Values.caBundle | default dict).existingConfigMap | default "" -}}
 {{- $files := dict -}}
 {{- $advisor := .Values.config.advisor -}}
 {{- if kindIs "map" $advisor -}}

@@ -1,15 +1,18 @@
 {{- /*
 Needs the Prometheus Operator's CRDs, so it is off by default. It scrapes the
 metrics Services of this release in the release namespace and nothing else.
+Absent values are off: `helm upgrade --reuse-values` from a chart that had no
+metrics value renders this one without the defaults of values.yaml.
 */ -}}
-{{- if .Values.metrics.serviceMonitor.enabled }}
+{{- $monitor := (.Values.metrics | default dict).serviceMonitor | default dict }}
+{{- if $monitor.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: {{ include "olorin.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "olorin.monitoringLabels" (dict "root" . "extra" .Values.metrics.serviceMonitor.labels "what" "metrics.serviceMonitor.labels") | trim | nindent 4 }}
+    {{- include "olorin.monitoringLabels" (dict "root" . "extra" $monitor.labels "what" "metrics.serviceMonitor.labels") | trim | nindent 4 }}
 spec:
   namespaceSelector:
     matchNames:

@@ -3133,3 +3133,124 @@ func TestOperatorMayAnnotateIncidents(t *testing.T) {
 		t.Error("the operator's ServiceAccount may patch Incidents in a service namespace")
 	}
 }
+
+// chartWithValuesOf030 copies the chart and replaces its values.yaml with
+// the one of 0.3.0. That is what `helm upgrade --reuse-values` renders for a
+// release installed from 0.3.0: Helm then takes the values of the old
+// release and none of the defaults of the new chart, so every value that is
+// new in this chart (caBundle, metrics) is absent.
+func chartWithValuesOf030(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS("olorin")); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.ReadFile(filepath.Join("testdata", "values-0.3.0.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "values.yaml"), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestRendersWithTheValuesOf030: the chart renders with the values of a
+// 0.3.0 release, as `helm upgrade --reuse-values` gives them to it. With
+// nothing new set it renders what its own defaults render; each new value
+// set alone, as the README's commands do, works without its siblings.
+func TestRendersWithTheValuesOf030(t *testing.T) {
+	requireHelm(t)
+	chart := chartWithValuesOf030(t)
+	old := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		args := append([]string{"template", release, chart, "--namespace", "any",
+			"--set", "tokens.existingSecret=" + secretName}, extra...)
+		out, err := helm(t, args...)
+		if err != nil {
+			t.Fatalf("helm template with the values of 0.3.0: %v", err)
+		}
+		return out
+	}
+	knowledge := knowledgeArgs(testKnowledge)
+
+	t.Run("nothing new", func(t *testing.T) {
+		if got, want := old(t), renderText(t, "any"); got != want {
+			added, removed := docDiff(t, want, got)
+			t.Errorf("the values of 0.3.0 change %v into %v, want the render of the defaults", removed, added)
+		}
+	})
+
+	t.Run("absent and null", func(t *testing.T) {
+		want := renderText(t, "any")
+		for _, values := range []string{
+			"caBundle: null\nmetrics: null\n",
+			"caBundle: {existingConfigMap: null, key: null}\n",
+			"metrics: {serviceMonitor: null, prometheusRule: null, dashboard: null}\n",
+			"metrics: {serviceMonitor: {enabled: null, labels: null}}\n",
+		} {
+			if got := renderText(t, "any", "-f", valuesText(t, values)); got != want {
+				t.Errorf("with %q the chart does not render what its defaults render", values)
+			}
+		}
+	})
+
+	// README, "CA bundle".
+	t.Run("ca bundle", func(t *testing.T) {
+		args := append(slices.Clone(knowledge), "--set", "caBundle.existingConfigMap="+caConfigMap,
+			"--set", "config.evidence.prometheus.caFile="+caFile)
+		op := one(t, objects(t, old(t, args...)), "Deployment", release)
+		want := map[string]any{"name": "ca", "configMap": map[string]any{
+			"name":  caConfigMap,
+			"items": []any{map[string]any{"key": "ca.crt", "path": filepath.Base(caFile)}},
+		}}
+		if got := named(podSpec(t, op)["volumes"], "ca"); !reflect.DeepEqual(got, want) {
+			t.Errorf("ca volume = %v, want %v", got, want)
+		}
+		if got, want := old(t, args...), renderText(t, "any", args...); got != want {
+			t.Error("the CA bundle over the values of 0.3.0 does not render what it renders over the defaults")
+		}
+	})
+
+	// Without the ConfigMap the caFile still fails the render, by name.
+	t.Run("ca file without a bundle", func(t *testing.T) {
+		_, err := helm(t, "template", release, chart, "--namespace", "any", "--set", "tokens.existingSecret="+secretName,
+			"--set", "config.evidence.prometheus.caFile="+caFile)
+		if err == nil || !strings.Contains(err.Error(), "set caBundle.existingConfigMap") {
+			t.Errorf("helm template = %v, want the error that names caBundle.existingConfigMap", err)
+		}
+	})
+
+	// README, "Slack".
+	t.Run("slack", func(t *testing.T) {
+		args := append(slices.Clone(knowledge), "--set", "slack.enabled=true", "--set", "slack.existingSecret="+slackSecret,
+			"--set", "config.slack.channel="+slackChannel, "--set", "config.slack.tokenFile="+slackTokenFile)
+		if got, want := old(t, args...), renderText(t, "any", args...); got != want {
+			t.Error("Slack over the values of 0.3.0 does not render what it renders over the defaults")
+		}
+	})
+
+	for _, object := range []string{"serviceMonitor", "prometheusRule", "dashboard"} {
+		t.Run(object, func(t *testing.T) {
+			args := []string{"--set", "metrics." + object + ".enabled=true"}
+			if got, want := old(t, args...), renderText(t, "any", args...); got != want {
+				t.Errorf("metrics.%s.enabled over the values of 0.3.0 does not render what it renders over the defaults", object)
+			}
+		})
+	}
+
+	// The fixture is the values file of 0.3.0 and holds none of the new values.
+	var values map[string]any
+	raw, err := os.ReadFile(filepath.Join("testdata", "values-0.3.0.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"caBundle", "metrics"} {
+		if _, ok := values[key]; ok {
+			t.Errorf("testdata/values-0.3.0.yaml holds %s, which 0.3.0 did not have", key)
+		}
+	}
+}
