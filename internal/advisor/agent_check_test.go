@@ -347,6 +347,15 @@ func TestTextThatRepeatsALogSampleIsDropped(t *testing.T) {
 			}
 		})
 	}
+	// A line with numbers in it is repeated by a text that leaves them out:
+	// a text with a digit never passes.
+	numbered := []LogExcerpt{{ID: "L1", Patterns: []LogPattern{{Count: 1, Sample: "panic: dial tcp 10.0.0.7:5432: connect: connection refused"}}}}
+	if c := CheckConclusion([]Rated{rated("panic: dial tcp connect: connection refused", "high", "T4")}, nil, agentEvidence(), numbered, nil); len(c.Hypotheses) != 0 {
+		t.Errorf("a log line repeated without its numbers was kept: %+v", c)
+	}
+	if c := CheckConclusion([]Rated{rated("The database refused the connection.", "high", "T4")}, nil, agentEvidence(), numbered, nil); len(c.Hypotheses) != 1 {
+		t.Errorf("a text in its own words was dropped: %+v", c)
+	}
 	// A text that repeats a line of an excerpt the model was not shown is
 	// dropped as well, and the excerpt cannot be cited.
 	c := CheckConclusion([]Rated{rated(echoedSample, "high", "T4"), rated("It crashes at start.", "low", "L1")}, nil, agentEvidence(), nil, shown)
@@ -368,7 +377,7 @@ func TestWords(t *testing.T) {
 		"  --  ":                         nil,
 		`ERROR err="DATABASE_URL unset"`: {"error", "err", "database", "url", "unset"},
 		"Über-Größe, naïve":              {"über", "größe", "naïve"},
-		"dial tcp 10.0.0.7:5432":         {"dial", "tcp", "10", "0", "0", "7", "5432"},
+		"dial tcp 10.0.0.7:5432: x9y":    {"dial", "tcp", "x", "y"},
 		"数据库 down":                       {"数", "据", "库", "down"},
 	} {
 		if got := words(in); !slices.Equal(got, want) {

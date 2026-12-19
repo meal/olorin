@@ -35,8 +35,8 @@ const EchoWords = 5
 
 // echoes reports whether text repeats EchoWords or more words in a row of a
 // sample in logs. Words are compared without case and without what stands
-// between them (see words), so punctuation, spacing and capitals do not hide
-// a repeated line.
+// between them (see words), so punctuation, spacing, capitals and numbers
+// left out do not hide a repeated line.
 func echoes(text string, logs []LogExcerpt) bool {
 	said := words(text)
 	if len(said) < EchoWords {
@@ -61,7 +61,10 @@ func echoes(text string, logs []LogExcerpt) bool {
 // characters counts as a word, or a whole sentence would be one.
 var unspaced = []*unicode.RangeTable{unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar}
 
-// words splits s into its runs of letters and digits, in lower case.
+// words splits s into its runs of letters, in lower case. Digits stand
+// between words like punctuation: a text that passes the checks holds none,
+// so a log line would otherwise be repeated unnoticed with its numbers left
+// out.
 func words(s string) []string {
 	var out []string
 	var w []rune
@@ -76,7 +79,7 @@ func words(s string) []string {
 		case unicode.In(r, unspaced...):
 			flush()
 			out = append(out, string(r))
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
+		case unicode.IsLetter(r):
 			w = append(w, unicode.ToLower(r))
 		default:
 			flush()
