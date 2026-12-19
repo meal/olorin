@@ -1912,6 +1912,16 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
 > Slack process, with the recorded model answers and the fake of Slack's
 > API. `DEMO_E2E_BREAK=triage make demo-e2e` failed at scenario E, as it
 > must. The runs were made on one development machine, not in CI.
+> The same day `make demo-e2e` also passed against a live model in place of
+> the recordings (Qwen3.8 27B through Ollama, `ADVISOR_REASONING_READS=low`,
+> `ADVISOR_REASONING_HYPOTHESES=medium`, `ADVISOR_REASONING_AGENT=low`;
+> scenario D is skipped in that mode): scenario E's agent assessment was
+> `Complete` after one round, both for the first investigation and for the
+> re-investigation, within the default budget. In scenario E the model chose
+> no further read both times, so an agent that makes reads over several
+> rounds has been run only against scripted servers in the tests, not
+> against a model in a cluster. The model has to be loaded and fully on the
+> GPU first: a cold or partly offloaded model timed out in scenario A.
 
 It installs the chart with the demo knowledge (`examples/demo/knowledge/`),
 `evidence.prometheus.url` pointing at that Prometheus, the Advisor
