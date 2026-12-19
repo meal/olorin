@@ -78,7 +78,7 @@ missing.
 | `pods.pending` | Pods in phase `Pending`. |
 | `pods.unschedulable` | Pods the scheduler could not place. |
 | `pods.restarts` | Container restarts, summed over the pods; init containers included. |
-| `pods.crashLooping` | Pods with a container waiting in `CrashLoopBackOff`. |
+| `pods.crashLooping` | Pods with a container waiting in `CrashLoopBackOff`, or in the restart back-off (see below). |
 | `pods.imagePullFailing` | Pods with a container waiting because its image cannot be pulled. |
 | `pods.oomKilled` | Pods with a container that was `OOMKilled` in the window. |
 | `rollout.ageSeconds` | Seconds from the creation of the Deployment's newest ReplicaSet to the end of the window; one created after the window does not count. Missing without a ReplicaSet. |
@@ -86,7 +86,7 @@ missing.
 | `hpa.currentReplicas` | Current replicas of the autoscaler that scales the Deployment. |
 | `hpa.desiredReplicas` | The replicas that autoscaler wants. |
 | `hpa.maxReplicas` | The most replicas that autoscaler allows. |
-| `pods.waitingByReason` | Table: waiting reason, and the pods with a container waiting for it. |
+| `pods.waitingByReason` | Table: waiting reason, and the pods with a container waiting for it. A container in the restart back-off counts under `CrashLoopBackOff` (see below). |
 | `pods.terminatedByReason` | Table: termination reason, and the pods with a container that ended for it in the window. |
 | `pods.restartsByPod` | Table: pod name, and its restarts, for the pods that have any. |
 | `events.byReason` | Table: event reason, and how often it occurred, for the events about the Deployment, its ReplicaSets and its pods in the window. |
@@ -96,6 +96,16 @@ table without rows, the `hpa.` reads without an autoscaler. Several
 autoscalers for one Deployment are the error `multiple_series`. A namespace
 with more objects than the operator pages through (two thousand of a kind) is
 the error `bad_response`, never a count of a part.
+
+A container counts as waiting in `CrashLoopBackOff` when the kubelet says so,
+and also while it is in the kubelet's restart back-off without being named so
+yet: its pod is not being deleted, the container is terminated now, has been
+restarted before and will be started again (restart policy `Always`, or
+`OnFailure` after a non-zero exit; an init container only after a non-zero
+exit). The kubelet reports the waiting state only late in the back-off, so
+without this rule a crash loop would be seen only by luck. Each pod is counted
+once, and the container's termination still counts in
+`pods.terminatedByReason`.
 
 The `pods.`, `rollout.` and `hpa.` reads need triage (`triage.enabled` in the
 operator configuration): the chart grants the permission to list pods,

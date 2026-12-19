@@ -1,6 +1,6 @@
 # Triage, an investigating agent and incident tooling (Stage 5) — design
 
-Status: in implementation on branch `agentic-operator`.
+Status: implemented on branch `agentic-operator`; unit and envtest suites pass. The cluster runs (`make e2e`, `make demo-e2e` with scenario E) had not been run to completion on 2026-12-19, because the development host could not run kind. Where the code differs from this document, the README describes the code.
 
 ## Intent
 
@@ -330,11 +330,28 @@ the caller's kubeconfig and needs `get`/`list` on Incidents only.
 ## Verification
 
 - Unit and envtest tests per package; `make test-envtest` skips nothing.
-- `make e2e`: triage on; the ServiceAccount may list pods and may not read
-  Secrets or logs; an investigation stores triage records.
-- `make demo-e2e`: a fifth scenario with a crash-looping workload and no
-  playbook: findings `CrashLoop` and `ReplicasNotReady`, a log excerpt, an
-  agent assessment replayed from recordings of a real model, the report and
-  a re-investigation.
+  Both suites pass (2026-12-19).
+- `make e2e`: triage on, logs off; an investigation stores the triage
+  records `T1` and `T2`, both available; `olorin report` prints Markdown
+  with a `Workload findings` section; `olorin reinvestigate` leads to
+  `status.investigation.run` 2 with the annotation's value in `request`; the
+  ServiceAccount may list pods, ReplicaSets, autoscalers and events in the
+  service namespace, may not get a Pod or `pods/log`, reads no Secret, lists
+  nothing in all namespaces and is named by no ClusterRoleBinding.
+- `make demo-e2e`: triage with logs on from the start, so scenarios A to D
+  also show that triage changes no outcome, decision or assessment. A fifth
+  scenario (E) with a crash-looping workload and no playbook, after an
+  upgrade that switches the agent on: findings `CrashLoop`,
+  `ReplicasNotReady` and `RolloutInWindow`, a log excerpt, an agent
+  assessment replayed from recordings of a real model, the brief, the Slack
+  message (findings, no log text), `olorin report`, `olorin ask`,
+  `olorin mcp` (`initialize` and `tools/list`) and a re-investigation whose
+  second run is assessed again. `DEMO_E2E_BREAK=triage` makes E fail on
+  purpose.
 - Agent recordings are captured from a real model with
-  `cmd/demo advisor-capture` and committed unedited.
+  `cmd/demo advisor-capture --agent-only` and committed unedited: Qwen3.8
+  27B, reasoning `low`, for the scenario file `e-crashloop.json`.
+- Not yet done: the two cluster runs above had not been run to completion on
+  2026-12-19 (kind could not run on the development host). The monitoring
+  objects are checked by rendering only, and the agent is recorded for one
+  situation, in which the model chose no further read.
