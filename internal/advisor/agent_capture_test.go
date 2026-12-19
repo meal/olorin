@@ -93,14 +93,14 @@ func captureScripted(t *testing.T, scenarioDir string) (out, report string) {
 	return out, buf.String()
 }
 
-// mixedScenarios returns a directory holding the committed scenarios, which
-// have no agent block, and the agent's test scenarios. crashloop has the
+// mixedScenarios returns a directory holding the committed scenarios that
+// have no agent block and the agent's test scenarios. crashloop has the
 // decision line of the committed no-procedure ("none", as every incident
 // without a playbook) and quiet that of c-prometheus-down.
 func mixedScenarios(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, from := range []string{scenarioDir, agentScenarioDir} {
+	for _, from := range []string{twoStepScenarios(t), agentScenarioDir} {
 		for _, n := range fileNames(t, from) {
 			data, err := os.ReadFile(filepath.Join(from, n))
 			if err != nil {
@@ -364,6 +364,9 @@ func TestCaptureAgentOnly(t *testing.T) {
 	out := t.TempDir()
 	committed := map[string][]byte{}
 	for _, n := range fileNames(t, recordingDir) {
+		if !strings.HasSuffix(n, ".reads.json") && !strings.HasSuffix(n, ".hypotheses.json") {
+			continue // the committed agent recordings are not part of this test
+		}
 		data, err := os.ReadFile(filepath.Join(recordingDir, n))
 		if err != nil {
 			t.Fatal(err)
@@ -430,7 +433,7 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 	// Scenarios without an agent block are still checked, and a directory
 	// with none that has one is refused before any call.
 	calls = 0
-	err = CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, t.TempDir(), io.Discard)
+	err = CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, twoStepScenarios(t), t.TempDir(), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "agent block") || calls != 0 {
 		t.Errorf("CaptureAgent over two-step scenarios = %v after %d calls", err, calls)
 	}
@@ -446,7 +449,7 @@ quiet conclude: kept 1, ruled out 1, dropped 0
 // TestCaptureAgentLeavesTheTwoStepScenariosAlone: without an agent block a
 // scenario is captured exactly as before.
 func TestCaptureAgentLeavesTheTwoStepScenariosAlone(t *testing.T) {
-	out, report := captureScripted(t, scenarioDir)
+	out, report := captureScripted(t, twoStepScenarios(t))
 	for _, n := range fileNames(t, out) {
 		if !strings.HasSuffix(n, ".reads.json") && !strings.HasSuffix(n, ".hypotheses.json") {
 			t.Errorf("unexpected file %s", n)

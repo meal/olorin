@@ -160,22 +160,60 @@ func TestBackendServesAndStopsOnSIGTERM(t *testing.T) {
 	<-blocked
 }
 
+// agentAnswer is a constructed, schema-valid answer to a request of the
+// agent, told by the schema's properties: no reads and done, one hypothesis
+// citing T4 with nothing ruled out, or an answer citing L1 (the committed
+// agent scenario has both records). ok is false for a two-step request.
+func agentAnswer(body []byte) (content string, ok bool) {
+	var req struct {
+		ResponseFormat struct {
+			JSONSchema struct {
+				Schema struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"schema"`
+			} `json:"json_schema"`
+		} `json:"response_format"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", false
+	}
+	props := req.ResponseFormat.JSONSchema.Schema.Properties
+	switch {
+	case props["done"] != nil:
+		return `{"reads":[],"done":true}`, true
+	case props["ruledOut"] != nil:
+		return `{"hypotheses":[{"text":"The containers crash when they start.","evidence":["T4"],"confidence":"medium"}],"ruledOut":[]}`, true
+	case props["answer"] != nil:
+		return `{"answer":"They exit when they start.","evidence":["L1"]}`, true
+	}
+	return "", false
+}
+
+// completion wraps content as a chat completion.
+func completion(content string) []byte {
+	b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+		"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
+	return b
+}
+
 // TestAdvisorCapture runs the capture role against a local server that
 // answers with constructed, schema-valid content: no reads, and one
-// hypothesis citing the first record the request offers.
+// hypothesis citing the first record the request offers; for the scenario
+// with an agent block, the agent's answers (agentAnswer).
 func TestAdvisorCapture(t *testing.T) {
 	firstID := regexp.MustCompile(`"enum":\["(E[0-9]+)"`)
 	var auth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		auth.Store(r.Header.Get("Authorization"))
-		content := `{"reads":[]}`
-		if m := firstID.FindSubmatch(body); m != nil {
-			content = `{"hypotheses":[{"text":"Workers wait.","evidence":["` + string(m[1]) + `"]}]}`
+		content, ok := agentAnswer(body)
+		if !ok {
+			content = `{"reads":[]}`
+			if m := firstID.FindSubmatch(body); m != nil {
+				content = `{"hypotheses":[{"text":"Workers wait.","evidence":["` + string(m[1]) + `"]}]}`
+			}
 		}
-		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
-			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
-		_, _ = w.Write(b)
+		_, _ = w.Write(completion(content))
 	}))
 	defer srv.Close()
 	token := filepath.Join(t.TempDir(), "token")
@@ -194,6 +232,8 @@ func TestAdvisorCapture(t *testing.T) {
 		t.Errorf("stderr names the server or the token:\n%s", stderr.String())
 	}
 	for _, line := range []string{"a-scale reads: chose none\n", "a-scale hypotheses: kept 1, dropped 0\n",
+		"e-crashloop plan-1: chose none, done\n", "e-crashloop conclude: kept 1, ruled out 0, dropped 0\n",
+		"e-crashloop answer: answered, citing L1\n",
 		"no-procedure hypotheses: skipped, no record is available\n"} {
 		if !strings.Contains(stderr.String(), line) {
 			t.Errorf("stderr lacks %q:\n%s", line, stderr.String())
@@ -215,8 +255,11 @@ func TestAdvisorCapture(t *testing.T) {
 			t.Errorf("%s names the server or the token", e.Name())
 		}
 	}
+	// The scenario with an agent block gets the agent's calls and neither of
+	// the two steps.
 	want := []string{"a-scale.hypotheses.json", "a-scale.reads.json", "b-pool.hypotheses.json", "b-pool.reads.json",
-		"c-prometheus-down.hypotheses.json", "c-prometheus-down.reads.json", "no-procedure.reads.json"}
+		"c-prometheus-down.hypotheses.json", "c-prometheus-down.reads.json",
+		"e-crashloop.answer.json", "e-crashloop.conclude.json", "e-crashloop.plan-1.json", "no-procedure.reads.json"}
 	if strings.Join(names, " ") != strings.Join(want, " ") {
 		t.Errorf("files = %v, want %v", names, want)
 	}
@@ -233,26 +276,11 @@ func TestAdvisorCapture(t *testing.T) {
 // of the scenarios that have an agent block, with --reasoning-agent as their
 // reasoning effort, and leaves the two-step recordings in --out as they are.
 func TestAdvisorCaptureAgentOnly(t *testing.T) {
-	// The committed scenarios and one with an agent block.
-	scenarios := t.TempDir()
-	paths, err := filepath.Glob("../../testdata/advisor/scenarios/*.json")
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("scenarios: %v, %v", paths, err)
-	}
-	paths = append(paths, "../../internal/advisor/testdata/agent-scenarios/crashloop.json")
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(scenarios, filepath.Base(p)), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// --out already holds the committed recordings.
+	const recordings = "../../testdata/advisor/recordings"
+	// --out already holds the committed two-step recordings.
 	out := t.TempDir()
 	committed := map[string][]byte{}
-	recorded, err := os.ReadDir("../../testdata/advisor/recordings")
+	recorded, err := os.ReadDir(recordings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +288,7 @@ func TestAdvisorCaptureAgentOnly(t *testing.T) {
 		if !strings.HasSuffix(e.Name(), ".reads.json") && !strings.HasSuffix(e.Name(), ".hypotheses.json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join("../../testdata/advisor/recordings", e.Name()))
+		data, err := os.ReadFile(filepath.Join(recordings, e.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,51 +305,28 @@ func TestAdvisorCaptureAgentOnly(t *testing.T) {
 	var twoStep atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var req struct {
-			ResponseFormat struct {
-				JSONSchema struct {
-					Schema struct {
-						Properties map[string]json.RawMessage `json:"properties"`
-					} `json:"schema"`
-				} `json:"json_schema"`
-			} `json:"response_format"`
-		}
-		if err := json.Unmarshal(body, &req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		props := req.ResponseFormat.JSONSchema.Schema.Properties
-		var content string
-		switch {
-		case props["done"] != nil:
-			content = `{"reads":[],"done":true}`
-		case props["ruledOut"] != nil:
-			content = `{"hypotheses":[{"text":"The workers crash when they start.","evidence":["T4"],"confidence":"medium"}],"ruledOut":[]}`
-		case props["answer"] != nil:
-			content = `{"answer":"They exit when they start.","evidence":["L1"]}`
-		default:
+		content, ok := agentAnswer(body)
+		if !ok {
 			twoStep.Add(1)
 			http.Error(w, "a two-step request", http.StatusTeapot)
 			return
 		}
-		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
-			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
-		_, _ = w.Write(b)
+		_, _ = w.Write(completion(content))
 	}))
 	defer srv.Close()
 
 	var stderr bytes.Buffer
 	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL + "/v1", "--model", "some-model",
 		"--agent-only", "--reasoning-agent", "low", "--reasoning-reads", "high",
-		"--scenarios", scenarios, "--out", out}, &stderr)
+		"--scenarios", "../../testdata/advisor/scenarios", "--out", out}, &stderr)
 	if code != 0 {
 		t.Fatalf("exit code %d; stderr:\n%s", code, stderr.String())
 	}
 	if n := twoStep.Load(); n != 0 {
 		t.Errorf("%d two-step calls were made with --agent-only", n)
 	}
-	wantReport := "crashloop plan-1: chose none, done\ncrashloop conclude: kept 1, ruled out 0, dropped 0\n" +
-		"crashloop answer: answered, citing L1\n"
+	wantReport := "e-crashloop plan-1: chose none, done\ne-crashloop conclude: kept 1, ruled out 0, dropped 0\n" +
+		"e-crashloop answer: answered, citing L1\n"
 	if !strings.HasPrefix(stderr.String(), wantReport) || strings.Contains(stderr.String(), "a-scale") {
 		t.Errorf("stderr:\n%s\nwant it to start with:\n%s", stderr.String(), wantReport)
 	}
@@ -344,7 +349,7 @@ func TestAdvisorCaptureAgentOnly(t *testing.T) {
 			t.Errorf("%s was rewritten", e.Name())
 		}
 	}
-	want := []string{"crashloop.answer.json", "crashloop.conclude.json", "crashloop.plan-1.json"}
+	want := []string{"e-crashloop.answer.json", "e-crashloop.conclude.json", "e-crashloop.plan-1.json"}
 	if !slices.Equal(added, want) {
 		t.Errorf("new files = %v, want %v", added, want)
 	}
@@ -410,7 +415,7 @@ func TestAdvisorReplay(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatalf("the role did not start; stderr:\n%s", stderr.String())
 	}
-	m := regexp.MustCompile(`listening on (\S+) with 8 recordings`).FindStringSubmatch(stderr.String())
+	m := regexp.MustCompile(`listening on (\S+) with 11 recordings`).FindStringSubmatch(stderr.String())
 	if m == nil {
 		t.Fatalf("stderr does not name the address and the recordings:\n%s", stderr.String())
 	}

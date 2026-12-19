@@ -1,0 +1,328 @@
+{
+  "alert": {
+    "name": "ServiceUnavailable",
+    "service": "demo-crasher",
+    "environment": "staging"
+  },
+  "decision": "none",
+  "evidence": [],
+  "unread": [
+    {
+      "id": "queue.oldest_message_age",
+      "description": "Oldest message age"
+    },
+    {
+      "id": "queue.oldest_message_age_window_start",
+      "description": "Oldest message age at the start of the window"
+    },
+    {
+      "id": "queue.enqueue_rate",
+      "description": "Average enqueue rate"
+    },
+    {
+      "id": "queue.dequeue_rate",
+      "description": "Average dequeue rate"
+    },
+    {
+      "id": "worker.ready_replicas",
+      "description": "Ready worker replicas"
+    },
+    {
+      "id": "worker.busy_ratio",
+      "description": "Share of workers busy"
+    },
+    {
+      "id": "database.connection_wait_p95",
+      "description": "Database connection wait p95"
+    },
+    {
+      "id": "database.connection_headroom",
+      "description": "Free database connections"
+    },
+    {
+      "id": "database.pool_connections_by_client",
+      "description": "Database pool connections by client"
+    },
+    {
+      "id": "database.pool_connections_in_use",
+      "description": "Database connections in use"
+    },
+    {
+      "id": "worker.busy_workers",
+      "description": "Workers busy"
+    }
+  ],
+  "maxReads": 4,
+  "hypothesis": "",
+  "results": {
+    "queue.oldest_message_age": {
+      "state": "available",
+      "value": 93,
+      "unit": "s"
+    },
+    "queue.oldest_message_age_window_start": {
+      "state": "available",
+      "value": 6,
+      "unit": "s"
+    },
+    "queue.enqueue_rate": {
+      "state": "available",
+      "value": 11.8,
+      "unit": "msg/s"
+    },
+    "queue.dequeue_rate": {
+      "state": "available",
+      "value": 4.2,
+      "unit": "msg/s"
+    },
+    "worker.ready_replicas": {
+      "state": "available",
+      "value": 0,
+      "unit": "replicas"
+    },
+    "worker.busy_ratio": {
+      "state": "missing",
+      "unit": "ratio"
+    },
+    "database.connection_wait_p95": {
+      "state": "available",
+      "value": 242.5,
+      "unit": "ms"
+    },
+    "database.connection_headroom": {
+      "state": "available",
+      "value": 0,
+      "unit": "connections"
+    },
+    "database.pool_connections_by_client": {
+      "state": "available",
+      "rows": [
+        {
+          "label": "reporting",
+          "value": 19
+        },
+        {
+          "label": "worker",
+          "value": 1
+        }
+      ],
+      "unit": "connections"
+    },
+    "database.pool_connections_in_use": {
+      "state": "available",
+      "value": 20,
+      "unit": "connections"
+    },
+    "worker.busy_workers": {
+      "state": "missing",
+      "unit": "workers"
+    }
+  },
+  "triage": [
+    {
+      "id": "T1",
+      "queryID": "triage.replicas_desired",
+      "description": "Desired replicas",
+      "state": "available",
+      "value": 1,
+      "unit": "replicas"
+    },
+    {
+      "id": "T2",
+      "queryID": "triage.replicas_ready",
+      "description": "Ready replicas",
+      "state": "available",
+      "value": 0,
+      "unit": "replicas"
+    },
+    {
+      "id": "T3",
+      "queryID": "triage.pods_restarts",
+      "description": "Container restarts",
+      "state": "available",
+      "value": 3,
+      "unit": "restarts"
+    },
+    {
+      "id": "T4",
+      "queryID": "triage.pods_waiting",
+      "description": "Pods waiting, by reason",
+      "state": "available",
+      "rows": [
+        {
+          "label": "CrashLoopBackOff",
+          "value": 1
+        }
+      ],
+      "unit": "pods"
+    },
+    {
+      "id": "T5",
+      "queryID": "triage.pods_terminated",
+      "description": "Pods last terminated in the window, by reason",
+      "state": "available",
+      "rows": [
+        {
+          "label": "Error",
+          "value": 1
+        }
+      ],
+      "unit": "pods"
+    },
+    {
+      "id": "T6",
+      "queryID": "triage.pods_unschedulable",
+      "description": "Pods that cannot be scheduled",
+      "state": "available",
+      "value": 0,
+      "unit": "pods"
+    },
+    {
+      "id": "T7",
+      "queryID": "triage.rollout_age",
+      "description": "Age of the newest rollout",
+      "state": "available",
+      "value": 39,
+      "unit": "s"
+    },
+    {
+      "id": "T8",
+      "queryID": "triage.rollout_revisions",
+      "description": "Rollouts started in the window",
+      "state": "available",
+      "value": 2,
+      "unit": "revisions"
+    },
+    {
+      "id": "T9",
+      "queryID": "triage.hpa_desired",
+      "description": "Replicas the autoscaler wants",
+      "state": "missing",
+      "unit": "replicas"
+    },
+    {
+      "id": "T10",
+      "queryID": "triage.hpa_max",
+      "description": "Autoscaler maximum",
+      "state": "missing",
+      "unit": "replicas"
+    },
+    {
+      "id": "T11",
+      "queryID": "triage.events",
+      "description": "Events about the workload, by reason",
+      "state": "available",
+      "rows": [
+        {
+          "label": "Created",
+          "value": 5
+        },
+        {
+          "label": "Pulled",
+          "value": 5
+        },
+        {
+          "label": "Started",
+          "value": 5
+        },
+        {
+          "label": "BackOff",
+          "value": 3
+        },
+        {
+          "label": "ScalingReplicaSet",
+          "value": 3
+        },
+        {
+          "label": "Scheduled",
+          "value": 2
+        },
+        {
+          "label": "SuccessfulCreate",
+          "value": 2
+        },
+        {
+          "label": "Killing",
+          "value": 1
+        },
+        {
+          "label": "SuccessfulDelete",
+          "value": 1
+        }
+      ],
+      "unit": "events"
+    },
+    {
+      "id": "T12",
+      "queryID": "triage.earlier_episodes",
+      "description": "Earlier episodes of this alert",
+      "state": "available",
+      "value": 0,
+      "unit": "episodes"
+    },
+    {
+      "id": "T13",
+      "queryID": "triage.firing_elsewhere",
+      "description": "Other incidents firing in this environment",
+      "state": "available",
+      "value": 0,
+      "unit": "incidents"
+    }
+  ],
+  "findings": [
+    {
+      "text": "Containers are restarting in a crash loop.",
+      "evidence": [
+        "T4",
+        "T3"
+      ]
+    },
+    {
+      "text": "Fewer replicas are ready than desired.",
+      "evidence": [
+        "T1",
+        "T2"
+      ]
+    },
+    {
+      "text": "A rollout started during the evidence window.",
+      "evidence": [
+        "T8",
+        "T7"
+      ]
+    }
+  ],
+  "logs": [
+    {
+      "id": "L1",
+      "pod": "demo-crasher-67544664b7-gwdl2",
+      "container": "crasher",
+      "previous": false,
+      "lines": 4,
+      "patterns": [
+        {
+          "count": 1,
+          "sample": "ERROR cannot start err=\"required setting DATABASE_URL is not set\""
+        },
+        {
+          "count": 1,
+          "sample": "ERROR configuration is incomplete missing=DATABASE_URL"
+        },
+        {
+          "count": 1,
+          "sample": "INFO loading configuration"
+        },
+        {
+          "count": 1,
+          "sample": "INFO starting"
+        }
+      ]
+    }
+  ],
+  "agent": {
+    "maxRounds": 3,
+    "maxReads": 6,
+    "logs": true
+  },
+  "question": "why is it unavailable"
+}
