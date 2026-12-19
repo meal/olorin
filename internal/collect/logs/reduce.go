@@ -150,8 +150,10 @@ var (
 	// end of a longer key (db_password=) and written as a quoted key with a
 	// colon ("password": "…"), as JSON and Python print it.
 	keyValue = regexp.MustCompile(`(?i)((?:password|token|secret)(?:["']?\s*=|["']\s*:)\s*)(?:` + quoted + `|\S+)`)
-	// urlPassword is the password of a URL: scheme://user:password@host.
-	urlPassword = regexp.MustCompile(`(://[^/\s:@]*:)[^/\s@]+@`)
+	// urlPassword is the password of a URL: scheme://user:password@host. It
+	// ends at the last @ before the next slash or space, so a password that
+	// holds an @ goes whole. One that holds a slash is not recognised.
+	urlPassword = regexp.MustCompile(`(://[^/\s:@]*:)[^/\s]+@`)
 	// tokenRun is a run long enough to be a key, a hash or a signed token.
 	tokenRun = regexp.MustCompile(`[A-Za-z0-9+/=_-]{` + strconv.Itoa(minToken) + `,}`)
 )

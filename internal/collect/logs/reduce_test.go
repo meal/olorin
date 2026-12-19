@@ -76,6 +76,11 @@ func TestReduceLine(t *testing.T) {
 		{"a key in prose is not a value", "unexpected token: brace", "unexpected token: brace"},
 		{"the password of a URL", "dial postgres://app:hunter2@db:5432/app: timeout", "dial postgres://app:[redacted]@db:5432/app: timeout"},
 		{"a URL with a port and no password", "GET http://db:5432/a@b", "GET http://db:5432/a@b"},
+		{"a URL password with an @ in it", "dial postgres://app:p@ss@db/x: timeout", "dial postgres://app:[redacted]@db/x: timeout"},
+		{"a URL password of @ only goes to the last one", "amqp://guest:a@b@c@mq:5672/ up", "amqp://guest:[redacted]@mq:5672/ up"},
+		{"a URL without a user", "redis://:hunter2@cache:6379/0", "redis://:[redacted]@cache:6379/0"},
+		{"an @ after the URL is not its password's end", "GET http://db:5432 for bob@example.com", "GET http://db:5432 for bob@example.com"},
+		{"an @ in the path of a URL with a port", "pull docker://registry:5000/app@sha256:feed", "pull docker://registry:5000/app@sha256:feed"},
 
 		// Redaction of token-like runs.
 		{"JWT", "jwt " + jwt + " rejected", "jwt [redacted].[redacted].[redacted] rejected"},

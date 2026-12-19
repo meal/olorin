@@ -69,7 +69,7 @@ func (s *Source) answer(ctx context.Context, read string, d *appsv1.Deployment, 
 		return h.result(read), nil
 	case evidence.ReadEventsByReason:
 		counts := tally{}
-		err := s.events(ctx, t, w, func(e *corev1.Event, _ time.Time) { counts.add(e.Reason, weight(e)) })
+		err := s.events(ctx, t, w, func(e *corev1.Event, _ time.Time) { counts.add(e.Reason, weight(e, w.Start)) })
 		if err != nil {
 			return result{}, tooMany("events", err)
 		}
@@ -431,14 +431,38 @@ func scales(ref autoscalingv2.CrossVersionObjectReference, deployment string) bo
 	return err == nil && gv.Group == appsv1.GroupName
 }
 
-// weight is how often an event occurred: its series count, else its count,
-// else once.
-func weight(e *corev1.Event) float64 {
+// weight is how often an event occurred in the window that began at start.
+// An event's count (its series count, else its count, else one) is of all
+// its occurrences since the first. That is the number for the window when
+// the first lies in it. An event first seen before start has occurred in the
+// window at least once, the occurrence that dates it there, and how many of
+// the others did it does not say: it weighs one.
+func weight(e *corev1.Event, start time.Time) float64 {
 	switch {
+	case firstSeen(e).Before(start):
+		return 1
 	case e.Series != nil && e.Series.Count > 0:
 		return float64(e.Series.Count)
 	case e.Count > 0:
 		return float64(e.Count)
 	}
 	return 1
+}
+
+// firstSeen is the earliest of eventTime, firstTimestamp, lastTimestamp and
+// series.lastObservedTime that is set: an event written through core/v1
+// dates its first occurrence with firstTimestamp, one written through
+// events.k8s.io with eventTime. Zero if none is set.
+func firstSeen(e *corev1.Event) time.Time {
+	times := []time.Time{e.EventTime.Time, e.FirstTimestamp.Time, e.LastTimestamp.Time}
+	if e.Series != nil {
+		times = append(times, e.Series.LastObservedTime.Time)
+	}
+	var first time.Time
+	for _, t := range times {
+		if !t.IsZero() && (first.IsZero() || t.Before(first)) {
+			first = t
+		}
+	}
+	return first
 }

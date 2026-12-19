@@ -739,7 +739,8 @@ func TestEventsByReason(t *testing.T) {
 		e.Reason = reason
 		return e
 	}
-	// Weights: series.count, else count, else one.
+	// Weights of events first seen in the window: series.count, else count,
+	// else one.
 	series := named(at(event(shop, "series", "Pod", "demo-worker-abc-xyz"), ago(time.Minute)), "BackOff")
 	series.Series = &corev1.EventSeries{Count: 7, LastObservedTime: metav1.NewMicroTime(ago(time.Minute))}
 	series.Count = 2
@@ -787,6 +788,38 @@ func TestEventsByReason(t *testing.T) {
 	objs := []client.Object{series, counted}
 	wantMissing(t, "no deployment", collect(t, fakeClient(objs...), evidence.ReadEventsByReason))
 	wantMissing(t, "no events", collect(t, fakeClient(workload("demo-worker"), other, before), evidence.ReadEventsByReason))
+}
+
+// TestEventsByReasonCountsOnlyTheWindow: an event's count is of all its
+// occurrences since it was first seen. It is the number for the window only
+// when the first of them lies in the window; an event that began before it
+// has occurred in it once for certain (its last occurrence dates it there),
+// and that is all it is counted as.
+func TestEventsByReasonCountsOnlyTheWindow(t *testing.T) {
+	ev := func(name, reason string, first, last time.Time, count int32) *corev1.Event {
+		e := event(shop, name, "Pod", "demo-worker-abc-xyz")
+		e.Reason, e.Count = reason, count
+		e.FirstTimestamp, e.LastTimestamp = metav1.NewTime(first), metav1.NewTime(last)
+		return e
+	}
+	// Aggregating for three days, last seen a minute ago.
+	old := ev("old", "BackOff", ago(72*time.Hour), ago(time.Minute), 5000)
+	// Began a second before the window.
+	justBefore := ev("justbefore", "Unhealthy", win.Start.Add(-time.Second), ago(time.Minute), 40)
+	// Began with the window, and inside it.
+	atStart := ev("atstart", "Killing", win.Start, ago(time.Minute), 6)
+	inside := ev("inside", "BackOff", ago(10*time.Minute), ago(time.Minute), 8)
+	// An events.k8s.io series: eventTime is its first occurrence.
+	oldSeries := event(shop, "oldseries", "Pod", "demo-worker-abc-xyz")
+	oldSeries.Reason, oldSeries.EventTime = "FailedScheduling", metav1.NewMicroTime(ago(48*time.Hour))
+	oldSeries.Series = &corev1.EventSeries{Count: 900, LastObservedTime: metav1.NewMicroTime(ago(time.Minute))}
+	newSeries := event(shop, "newseries", "Pod", "demo-worker-abc-xyz")
+	newSeries.Reason, newSeries.EventTime = "FailedMount", metav1.NewMicroTime(ago(5*time.Minute))
+	newSeries.Series = &corev1.EventSeries{Count: 12, LastObservedTime: metav1.NewMicroTime(ago(time.Minute))}
+
+	c := fakeClient(workload("demo-worker"), old, justBefore, atStart, inside, oldSeries, newSeries)
+	wantRows(t, "events", collect(t, c, evidence.ReadEventsByReason), false,
+		row("FailedMount", 12), row("BackOff", 9), row("Killing", 6), row("FailedScheduling", 1), row("Unhealthy", 1))
 }
 
 // TestEventsByReasonCountsPastTheTimelinesCut: the timeline shows the newest
