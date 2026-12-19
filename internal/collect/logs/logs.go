@@ -30,7 +30,7 @@ const (
 	MaxExcerpts = 2          // containers read per investigation
 	MaxPatterns = 5          // patterns kept per excerpt
 	MaxSample   = 200        // bytes of a pattern's sample
-	MaxBytes    = 256 * 1024 // bytes read per container
+	MaxBytes    = 256 * 1024 // bytes kept of a container's log tail
 )
 
 const (
@@ -38,7 +38,8 @@ const (
 	// is not set.
 	defaultTailLines = 200
 	// readTimeout bounds finding the containers, and then each container's
-	// read (both attempts, when the previous log is tried first).
+	// read (every attempt: the previous log and then the current one, and a
+	// tail too large asked for again with fewer lines).
 	readTimeout = 5 * time.Second
 	// listLimit is the page size of the pod list; maxPages bounds how many
 	// pages are followed (2,000 pods).
@@ -68,7 +69,7 @@ type Excerpt struct {
 	ErrorClass string // when State is StateError: unreachable, timeout, forbidden or bad_response
 	Detail     string // error text, for the log only
 	Lines      int
-	Truncated  bool
+	Truncated  bool // the tail was larger than MaxBytes: Lines are its newest
 	Patterns   []Pattern
 }
 
@@ -96,8 +97,12 @@ type Source struct {
 // restart, which is most of a crash loop's back-off): the kubelet has then
 // discarded the instance before it. If the API server has no previous log,
 // or the kubelet says in its place that it has none (gonePrefix), the
-// current one is read instead. A container without a log, or with only blank
-// lines in it, is an Excerpt in StateMissing.
+// current one is read instead. A container without a log, with only blank
+// lines in it, or with the kubelet's line in place of the log last asked
+// for, is an Excerpt in StateMissing.
+//
+// A tail of more than MaxBytes is cut to its newest lines and marked
+// Truncated: see tail.
 //
 // It never fails: an unreadable log is an Excerpt in StateError. When the
 // containers themselves cannot be found (the Deployment or the pod list
@@ -206,7 +211,6 @@ func (s *Source) pick(ctx context.Context, t evidence.Target) (picked []containe
 
 // read reads and reduces the log tail of one container.
 func (s *Source) read(ctx context.Context, namespace string, c container) Excerpt {
-	e := Excerpt{Pod: c.pod, Container: c.name, Previous: c.restarts > 0 && !c.ended}
 	lines := int64(s.TailLines)
 	if lines <= 0 {
 		lines = defaultTailLines
@@ -214,22 +218,59 @@ func (s *Source) read(ctx context.Context, namespace string, c container) Excerp
 	ctx, cancel := context.WithTimeout(ctx, s.readTimeout())
 	defer cancel()
 
-	// One byte more than is kept is asked for: it tells a log that ends at
-	// the limit from one that was cut there.
-	stream, err := s.Logs.Tail(ctx, namespace, c.pod, c.name, e.Previous, lines, MaxBytes+1)
-	if e.Previous && apierrors.IsBadRequest(err) {
+	previous := c.restarts > 0 && !c.ended
+	e, refused := s.tail(ctx, namespace, c, previous, lines)
+	if previous && (refused || kubeletLine(e)) {
 		// The kubelet no longer has the previous instance's log.
-		e.Previous = false
-		stream, err = s.Logs.Tail(ctx, namespace, c.pod, c.name, false, lines, MaxBytes+1)
+		e, _ = s.tail(ctx, namespace, c, false, lines)
 	}
-	e = reduced(ctx, e, stream, err)
-	if e.Previous && e.State == evidence.StateAvailable && e.Lines == 1 && strings.HasPrefix(e.Patterns[0].Sample, gonePrefix) {
-		// The kubelet's own line in place of a log it has discarded.
-		e = Excerpt{Pod: c.pod, Container: c.name}
-		stream, err = s.Logs.Tail(ctx, namespace, c.pod, c.name, false, lines, MaxBytes+1)
-		e = reduced(ctx, e, stream, err)
+	if kubeletLine(e) {
+		// Whichever instance was asked for, the kubelet's own line is not a
+		// log of the workload.
+		e = Excerpt{Pod: c.pod, Container: c.name, Previous: e.Previous, State: evidence.StateMissing}
 	}
 	return e
+}
+
+// kubeletLine reports whether e holds, in place of a log, the one line a
+// kubelet answers with for an instance it has discarded (gonePrefix).
+func kubeletLine(e Excerpt) bool {
+	return e.State == evidence.StateAvailable && e.Lines == 1 && strings.HasPrefix(e.Patterns[0].Sample, gonePrefix)
+}
+
+// tail reads and reduces the last lines of one instance of a container. The
+// kubelet sends the tail from its oldest line on and stops at the byte
+// limit, so a tail larger than MaxBytes arrives without its newest lines,
+// the ones that say why the container ended. Such a tail is asked for again
+// with half as many lines, until it fits or is one line; the Excerpt is then
+// Truncated and holds the newest lines. A read that fails on the way is the
+// Excerpt's error; one that finds no line keeps what the read before it
+// showed.
+//
+// refused is set, and e is not for use, when the API server refuses the
+// previous instance's log as a bad request: it has none.
+func (s *Source) tail(ctx context.Context, namespace string, c container, previous bool, lines int64) (e Excerpt, refused bool) {
+	var larger Excerpt // what the read before, of more lines, showed
+	for halved := false; ; halved, lines = true, lines/2 {
+		// One byte more than is kept is asked for: it tells a log that ends
+		// at the limit from one that was cut there.
+		stream, err := s.Logs.Tail(ctx, namespace, c.pod, c.name, previous, lines, MaxBytes+1)
+		if previous && apierrors.IsBadRequest(err) {
+			return Excerpt{}, true
+		}
+		e = reduced(ctx, Excerpt{Pod: c.pod, Container: c.name, Previous: previous}, stream, err)
+		switch {
+		case halved && e.State == evidence.StateMissing:
+			// The fewer lines are all blank (or the log has gone since): the
+			// container has a log, and what was read of it is kept.
+			return larger, false
+		case e.Truncated && lines > 1:
+			larger = e
+			continue
+		}
+		e.Truncated = e.Truncated || (halved && e.State == evidence.StateAvailable)
+		return e, false
+	}
 }
 
 // reduced turns the answer to one Tail call into e's state and patterns, and

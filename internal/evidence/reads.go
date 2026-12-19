@@ -82,7 +82,9 @@ const (
 	ReadPodsRestartsByPod = "pods.restartsByPod"
 	// ReadEventsByReason: event reason → how often it occurred, for the
 	// events about the target inside the window (the events the timeline
-	// is built from). Needs list on events.
+	// is built from). An event first seen inside the window counts as often
+	// as it says it occurred; one first seen before the window counts once,
+	// since its count is of all its occurrences. Needs list on events.
 	ReadEventsByReason = "events.byReason"
 )
 

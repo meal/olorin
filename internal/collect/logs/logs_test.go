@@ -509,6 +509,30 @@ func TestExcerptsOfTheLastInstanceThatEnded(t *testing.T) {
 			wantReads: []bool{true, false},
 		},
 		{
+			name: "terminated now, the kubelet has discarded this instance too: no log", restarts: 3, state: terminated,
+			logs:      map[string]opener{"web-a/app/previous": text("never read\n"), "web-a/app": text(gone + "\n")},
+			want:      excerpt(false, 0),
+			wantReads: []bool{false},
+		},
+		{
+			name: "not restarted, the kubelet cannot retrieve the log: no log", restarts: 0, state: running,
+			logs:      map[string]opener{"web-a/app": text(gone)},
+			want:      excerpt(false, 0),
+			wantReads: []bool{false},
+		},
+		{
+			name: "the kubelet has discarded both instances: no log", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app/previous": text(gone), "web-a/app": text(gone)},
+			want:      excerpt(false, 0),
+			wantReads: []bool{true, false},
+		},
+		{
+			name: "no previous log, and the kubelet cannot retrieve the current one: no log", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app": text(gone)},
+			want:      excerpt(false, 0),
+			wantReads: []bool{true, false},
+		},
+		{
 			name: "a workload that logs those words among others is shown", restarts: 3, state: running,
 			logs:      map[string]opener{"web-a/app/previous": text("unable to retrieve container logs for the audit\nexiting\n"), "web-a/app": text("starting\n")},
 			want:      excerpt(true, 2, Pattern{1, "exiting"}, Pattern{1, "unable to retrieve container logs for the audit"}),
@@ -747,69 +771,169 @@ func TestExcerptsPages(t *testing.T) {
 }
 
 // Reading stops at MaxBytes, whatever the Tailer sends.
+// lineTailer answers every Tail call with what open returns for the number
+// of lines asked for. It does not apply limitBytes itself, so a read past the
+// limit shows in the bytes counted.
+type lineTailer struct {
+	open  func(lines int64) io.Reader
+	asked []int64
+	reads []*countingReader
+}
+
+func (l *lineTailer) Tail(_ context.Context, _, _, _ string, _ bool, lines, _ int64) (io.ReadCloser, error) {
+	cr := &countingReader{r: l.open(lines)}
+	l.asked, l.reads = append(l.asked, lines), append(l.reads, cr)
+	return io.NopCloser(cr), nil
+}
+
+// lastLines is what a kubelet sends of log for tailLines=n: its last n lines.
+func lastLines(log string, n int64) string {
+	lines := strings.SplitAfter(log, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines[max(0, len(lines)-int(n)):], "")
+}
+
+// A tail larger than MaxBytes is read again with half as many lines until it
+// fits: the kubelet cuts at the end, and the end is what is wanted.
 func TestExcerptsByteLimit(t *testing.T) {
 	const line = "0123456789abcde\n" // 16 bytes: MaxBytes is a whole number of them
 	full := MaxBytes / len(line)
-	one := func(t *testing.T, r io.Reader) (Excerpt, *countingReader) {
+	// one reads the one container's log; without tailLines the default is
+	// asked for.
+	one := func(t *testing.T, tailLines int, open func(lines int64) io.Reader) (Excerpt, *lineTailer) {
 		t.Helper()
-		cr := &countingReader{r: r}
-		src := &Source{Pods: reader(deployment("web"), pod("web-a", "app=0")), Logs: tailers(map[string]opener{"web-a/app": stream(cr)})}
+		tl := &lineTailer{open: open}
+		src := &Source{Pods: reader(deployment("web"), pod("web-a", "app=0")), Logs: tl, TailLines: tailLines}
 		got := src.Excerpts(context.Background(), target)
 		if len(got) != 1 || got[0].State != evidence.StateAvailable {
 			t.Fatalf("got %+v", got)
 		}
-		return got[0], cr
+		for i, cr := range tl.reads {
+			if cr.n > MaxBytes+1 {
+				t.Errorf("read %d of %d lines took %d bytes, want no more than the limit and the byte that shows it", i+1, tl.asked[i], cr.n)
+			}
+		}
+		return got[0], tl
+	}
+	// kubelet serves the last lines of log, as many as are asked for.
+	kubelet := func(log string) func(int64) io.Reader {
+		return func(lines int64) io.Reader { return strings.NewReader(lastLines(log, lines)) }
 	}
 	t.Run("a log that ends at the limit is whole", func(t *testing.T) {
-		e, _ := one(t, strings.NewReader(strings.Repeat(line, full)))
+		e, tl := one(t, full, kubelet(strings.Repeat(line, full)))
 		if e.Truncated || e.Lines != full || !reflect.DeepEqual(e.Patterns, []Pattern{{full, "0123456789abcde"}}) {
 			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
 		}
+		if len(tl.asked) != 1 {
+			t.Errorf("asked for %v lines, want one read", tl.asked)
+		}
 	})
 	t.Run("a log that ends at the limit without a newline is whole", func(t *testing.T) {
-		e, _ := one(t, strings.NewReader(strings.Repeat(line, full-1)+"the last line 16"))
+		e, _ := one(t, full, kubelet(strings.Repeat(line, full-1)+"the last line 16"))
 		want := []Pattern{{full - 1, "0123456789abcde"}, {1, "the last line 16"}}
 		if e.Truncated || e.Lines != full || !reflect.DeepEqual(e.Patterns, want) {
 			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
 		}
 	})
-	t.Run("one byte more is cut", func(t *testing.T) {
-		e, cr := one(t, strings.NewReader(strings.Repeat(line, full)+"x"))
-		if !e.Truncated || e.Lines != full || len(e.Patterns) != 1 {
+	t.Run("one byte more: half as many lines, the newest", func(t *testing.T) {
+		e, tl := one(t, full+1, kubelet(strings.Repeat(line, full)+"x"))
+		half := (full + 1) / 2
+		want := []Pattern{{half - 1, "0123456789abcde"}, {1, "x"}}
+		if !e.Truncated || e.Lines != half || !reflect.DeepEqual(e.Patterns, want) {
 			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
 		}
-		if cr.n != MaxBytes+1 {
-			t.Errorf("read %d bytes", cr.n)
+		if want := []int64{int64(full + 1), int64(half)}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
 		}
 	})
-	t.Run("the line the limit cuts is left out", func(t *testing.T) {
-		// 15 bytes of other text first, so the limit falls inside a line: the
-		// piece "0" would be a line, and a group, of its own.
-		e, cr := one(t, strings.NewReader("an opening line\n"[1:]+strings.Repeat(line, 2*full)))
-		want := []Pattern{{full - 1, "0123456789abcde"}, {1, "n opening line"}}
-		if !e.Truncated || e.Lines != full || !reflect.DeepEqual(e.Patterns, want) {
+	t.Run("the newest lines are kept, not the oldest", func(t *testing.T) {
+		// What ordinary JSON logs look like: 999 lines of some 330 bytes and
+		// then the line that says why the container died.
+		info := `{"level":"info","msg":"request served","path":"/api/v1/orders","pad":"` + strings.Repeat("x", 260) + `"}` + "\n"
+		const panicked = "panic: runtime error: invalid memory address or nil pointer dereference"
+		e, tl := one(t, 1000, kubelet("the opening line\n"+strings.Repeat(info, 998)+panicked+"\n"))
+		want := []Pattern{{499, cut(strings.TrimSpace(info), MaxSample)}, {1, panicked}}
+		if !e.Truncated || e.Lines != 500 || !reflect.DeepEqual(e.Patterns, want) {
 			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
 		}
-		if cr.n != MaxBytes+1 {
-			t.Errorf("read %d bytes, want no more than the limit and the byte that shows it", cr.n)
+		if want := []int64{1000, 500}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
+		}
+	})
+	t.Run("halved until it fits", func(t *testing.T) {
+		long := strings.Repeat("y", 100*1024-1) + "\n" // 100 KiB a line: two fit
+		e, tl := one(t, 0, kubelet(strings.Repeat(long, 300)+"the closing line\n"))
+		want := []Pattern{{2, strings.Repeat("y", MaxSample)}, {1, "the closing line"}}
+		if !e.Truncated || e.Lines != 3 || !reflect.DeepEqual(e.Patterns, want) {
+			t.Errorf("got %d lines, truncated %v, %d patterns", e.Lines, e.Truncated, len(e.Patterns))
+		}
+		if want := []int64{200, 100, 50, 25, 12, 6, 3}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
+		}
+	})
+	t.Run("a blank newest line does not make a large log no log", func(t *testing.T) {
+		// The last three lines are over the limit, and the last one alone
+		// is blank: what the larger read showed is kept, which is the first
+		// line (the limit cuts the second).
+		long := strings.Repeat("y", 200*1024-1) + "\n"
+		e, tl := one(t, 3, kubelet(long+long+"\n"))
+		if !e.Truncated || e.Lines != 1 || !reflect.DeepEqual(e.Patterns, []Pattern{{1, strings.Repeat("y", MaxSample)}}) {
+			t.Errorf("got %d lines, truncated %v, %d patterns", e.Lines, e.Truncated, len(e.Patterns))
+		}
+		if want := []int64{3, 1}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
 		}
 	})
 	t.Run("one 10 MiB line", func(t *testing.T) {
-		e, cr := one(t, newRepeat('x', 10<<20))
+		e, tl := one(t, 0, func(int64) io.Reader { return newRepeat('x', 10<<20) })
 		if !e.Truncated || e.Lines != 1 || !reflect.DeepEqual(e.Patterns, []Pattern{{1, strings.Repeat("x", MaxSample)}}) {
 			t.Errorf("got %d lines, truncated %v, %d patterns", e.Lines, e.Truncated, len(e.Patterns))
 		}
-		if cr.n != MaxBytes+1 {
-			t.Errorf("read %d bytes", cr.n)
+		// The last read asks for one line; less cannot be asked for.
+		if want := []int64{200, 100, 50, 25, 12, 6, 3, 1}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
+		}
+		if n := tl.reads[len(tl.reads)-1].n; n != MaxBytes+1 {
+			t.Errorf("the last read took %d bytes", n)
+		}
+	})
+	// A server that sends more than the one line asked for is cut at the
+	// limit; the piece the cut leaves is not a line of the log.
+	t.Run("the line the limit cuts is left out", func(t *testing.T) {
+		// 15 bytes of other text first, so the limit falls inside a line: the
+		// piece "0" would be a line, and a group, of its own.
+		e, _ := one(t, 0, func(int64) io.Reader {
+			return strings.NewReader("an opening line\n"[1:] + strings.Repeat(line, 2*full))
+		})
+		want := []Pattern{{full - 1, "0123456789abcde"}, {1, "n opening line"}}
+		if !e.Truncated || e.Lines != full || !reflect.DeepEqual(e.Patterns, want) {
+			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
 		}
 	})
 	t.Run("a secret the limit cuts is not kept", func(t *testing.T) {
 		// The token starts 14 bytes before the limit: that piece alone is
 		// too short to be taken for a token.
 		head := strings.Repeat(line, full-1)
-		e, _ := one(t, strings.NewReader(head+"k "+strings.Repeat("a1", 40)+"\n"))
+		e, _ := one(t, 0, func(int64) io.Reader { return strings.NewReader(head + "k " + strings.Repeat("a1", 40) + "\n") })
 		if !e.Truncated || e.Lines != full-1 || !reflect.DeepEqual(e.Patterns, []Pattern{{full - 1, "0123456789abcde"}}) {
 			t.Errorf("got %d lines, truncated %v, %+v", e.Lines, e.Truncated, e.Patterns)
+		}
+	})
+	t.Run("a read that fails after the first is an error, not the oldest lines", func(t *testing.T) {
+		tl := &lineTailer{}
+		tl.open = func(int64) io.Reader {
+			if len(tl.asked) == 0 {
+				return strings.NewReader(strings.Repeat(line, full+1))
+			}
+			return iotest.ErrReader(timeoutError{})
+		}
+		src := &Source{Pods: reader(deployment("web"), pod("web-a", "app=0")), Logs: tl}
+		got := strip(src.Excerpts(context.Background(), target))
+		want := []Excerpt{{ID: "L1", Pod: "web-a", Container: "app", State: evidence.StateError, ErrorClass: evidence.ClassTimeout}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got  %+v\nwant %+v", got, want)
 		}
 	})
 }
