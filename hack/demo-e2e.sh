@@ -1199,6 +1199,8 @@ SCEN=E
 # firing when it looks at the crasher.
 RESOLVED=$((RESOLVED + 1))
 resolve "$(phases "$RESOLVED" | cut -d, -f2-)"
+# Its message is closed now, by the Slack process the upgrade below replaces.
+slack_closed "$INC_LAST"
 # What the scenarios before left stopped: demo-advisor after D, Prometheus
 # after C when D was skipped.
 kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=1
@@ -1282,7 +1284,6 @@ grep -qF -- "$LOG_WORDS" "$WORK/brief-logs.out" ||
   fail "the brief shows no log line with '$LOG_WORDS' under the log excerpt heading: $(cat "$WORK/brief.out")"
 brief_lacks 'Proposed change'
 ok "the brief shows the workload findings, the agent's assessment and the log excerpt under its heading; no change proposed"
-slack_closed "$INC_LAST"
 slack_message "with the findings and the agent's assessment, and no log text" slack_e
 
 # `olorin report`: Markdown with the findings and, under the heading that
@@ -1325,7 +1326,10 @@ ok "olorin ask prints an answer labelled as not verified$([ -n "$LIVE" ] || echo
 mcp_exchange
 
 # `olorin reinvestigate`: the operator investigates again, replaces the
-# stored investigation and the agent assesses the new one.
+# stored investigation and the agent assesses the new one. The container is
+# started again once per back-off and runs for a moment; the request is made
+# while it is in the back-off, as the alert was.
+wait_for "the container of $CRASHER to be in the restart back-off" 120 crash_looping
 kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin reinvestigate "$INC" >"$WORK/reinvestigate.out" 2>"$WORK/reinvestigate.err" ||
   fail "olorin reinvestigate exited non-zero: $(cat "$WORK/reinvestigate.err")"
 second_run() { [ "$(investigation .run)" = 2 ]; }
