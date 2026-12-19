@@ -406,6 +406,67 @@ func TestTerminationsInTheWindow(t *testing.T) {
 	}
 }
 
+// restarting sets the pod's restart policy, which the API server always
+// holds for a stored pod.
+func restarting(policy corev1.RestartPolicy) podOpt {
+	return func(p *corev1.Pod) { p.Spec.RestartPolicy = policy }
+}
+
+// exited is a container that is terminated now with the given exit code.
+func exited(code, restarts int32) corev1.ContainerStatus {
+	cs := stopped("Error", ago(time.Minute), restarts)
+	if code == 0 {
+		cs.State.Terminated.Reason = "Completed"
+	}
+	cs.State.Terminated.ExitCode = code
+	return cs
+}
+
+// TestBackOffBetweenCrashAndRestart: the kubelet (seen with 1.37) leaves a
+// container that crashed again as terminated for the length of its back-off
+// and writes "waiting, CrashLoopBackOff" only when the back-off ends or its
+// periodic resync comes by. A container that has been restarted before, is
+// terminated now and will be started again is in that back-off all the
+// same, so it counts as waiting for it. One that will not be started again
+// does not.
+func TestBackOffBetweenCrashAndRestart(t *testing.T) {
+	always, onFailure, never := restarting(corev1.RestartPolicyAlways), restarting(corev1.RestartPolicyOnFailure), restarting(corev1.RestartPolicyNever)
+	deleted := func(p *corev1.Pod) {
+		at := metav1.NewTime(ago(time.Second))
+		p.DeletionTimestamp, p.Finalizers = &at, []string{"example.com/hold"}
+	}
+	cases := []struct {
+		name    string
+		pod     *corev1.Pod
+		looping bool
+	}{
+		{"crashed again, to be restarted", pod("p", always, notReady, regular(exited(1, 3))), true},
+		{"the status the kubelet writes later", pod("p", always, notReady, regular(waiting("CrashLoopBackOff", 3))), true},
+		{"exited cleanly again, restarted always", pod("p", always, notReady, regular(exited(0, 2))), true},
+		{"failed again, restarted on failure", pod("p", onFailure, notReady, regular(exited(2, 1))), true},
+		{"a failing init container", pod("p", always, inPhase(corev1.PodPending), notReady, initial(exited(1, 4))), true},
+		{"the first crash: restarted at once, no back-off yet", pod("p", always, notReady, regular(exited(1, 0))), false},
+		{"running again", pod("p", always, regular(after("Error", ago(time.Minute), running(3)))), false},
+		{"completed, restarted on failure only", pod("p", onFailure, notReady, regular(exited(0, 2))), false},
+		{"never restarted", pod("p", never, notReady, regular(exited(1, 2))), false},
+		{"an init container that has done its work", pod("p", always, initial(exited(0, 1)), regular(running(0))), false},
+		{"a pod that is being deleted", pod("p", always, deleted, notReady, regular(exited(1, 3))), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fakeClient(workload("demo-worker"), tc.pod)
+			table := collect(t, c, evidence.ReadPodsWaitingByReason)
+			if !tc.looping {
+				wantValue(t, "crashLooping", collect(t, c, evidence.ReadPodsCrashLooping), 0)
+				wantMissing(t, "waitingByReason", table)
+				return
+			}
+			wantValue(t, "crashLooping", collect(t, c, evidence.ReadPodsCrashLooping), 1)
+			wantRows(t, "waitingByReason", table, false, row("CrashLoopBackOff", 1))
+		})
+	}
+}
+
 // TestInitContainersCount: a pod stuck in its init containers is as much in
 // trouble as one whose main container fails.
 func TestInitContainersCount(t *testing.T) {

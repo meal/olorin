@@ -135,7 +135,8 @@ type podState struct {
 	name                          string
 	ready, pending, unschedulable bool
 	restarts                      float64
-	// waiting holds the reasons the pod's containers are waiting for;
+	// waiting holds the reasons the pod's containers are waiting for, a
+	// container between a crash and its restart included (awaitingRestart);
 	// terminated the reasons of their last and current terminations that
 	// finished inside the window. Init containers count like regular ones;
 	// ephemeral containers are not part of the workload.
@@ -260,12 +261,15 @@ func summary(p *corev1.Pod, w evidence.Window) podState {
 			out.unschedulable = c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
 		}
 	}
-	for _, statuses := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+	for n, statuses := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
 		for i := range statuses {
 			c := &statuses[i]
 			out.restarts += float64(c.RestartCount)
-			if c.State.Waiting != nil {
+			switch {
+			case c.State.Waiting != nil:
 				out.waiting = append(out.waiting, c.State.Waiting.Reason)
+			case awaitingRestart(p, c, n == 0):
+				out.waiting = append(out.waiting, reasonCrashLoop)
 			}
 			for _, end := range []*corev1.ContainerStateTerminated{c.State.Terminated, c.LastTerminationState.Terminated} {
 				if end != nil && inWindow(end.FinishedAt.Time, w) {
@@ -275,6 +279,34 @@ func summary(p *corev1.Pod, w evidence.Window) podState {
 		}
 	}
 	return out
+}
+
+// awaitingRestart reports whether c is between a crash and its restart: it
+// is terminated now, the kubelet has restarted it before and will start it
+// again. Such a container is in the kubelet's restart back-off, and
+// "waiting, CrashLoopBackOff" is what the kubelet calls that. But the kubelet
+// writes that status late: seen with 1.37, the container stays "terminated"
+// for the whole back-off and turns "waiting" only as it ends, or when the
+// periodic resync comes by, about a minute in. A read made in between would
+// find a crash loop only by luck, so the container is counted as waiting for
+// the back-off from the moment it is in it.
+//
+// The first exit of a container is not counted: the kubelet restarts it at
+// once. Neither is a container that will not be started again: one of a pod
+// that is being deleted, one the restart policy leaves as it is, and an init
+// container that has done its work.
+func awaitingRestart(p *corev1.Pod, c *corev1.ContainerStatus, init bool) bool {
+	end := c.State.Terminated
+	if end == nil || c.RestartCount == 0 || p.DeletionTimestamp != nil {
+		return false
+	}
+	switch p.Spec.RestartPolicy {
+	case corev1.RestartPolicyAlways:
+		return !init || end.ExitCode != 0
+	case corev1.RestartPolicyOnFailure:
+		return end.ExitCode != 0
+	}
+	return false
 }
 
 // revisions returns when each ReplicaSet of the target was created. A
