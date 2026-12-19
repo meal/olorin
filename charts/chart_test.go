@@ -3099,3 +3099,37 @@ func TestEverythingOnIsAccepted(t *testing.T) {
 		t.Errorf("%d objects sent to the API server, want %d", created, want)
 	}
 }
+
+// TestOperatorMayAnnotateIncidents: `olorin reinvestigate`, run in the
+// operator pod, sets an annotation on an Incident with a merge patch, so the
+// operator's own Role must allow that verb on Incidents in the release
+// namespace, and on nothing else there that the command does not touch.
+func TestOperatorMayAnnotateIncidents(t *testing.T) {
+	requireHelm(t)
+	_, _, admin := testenv.Start(t)
+	ctx := context.Background()
+	ns, target := testenv.Namespace(t, admin), testenv.Namespace(t, admin)
+	objs := renderWith(t, ns, append([]string{"-f", valuesFile(t, []string{target})}, knowledgeArgs(testKnowledge)...)...)
+	for _, kind := range []string{"ServiceAccount", "Role", "RoleBinding"} {
+		o := inNamespace(objs, kind, ns)
+		if o == nil {
+			t.Fatalf("chart renders no %s in the release namespace", kind)
+		}
+		if err := admin.Create(ctx, o); err != nil {
+			t.Fatalf("create %s: %v", kind, err)
+		}
+	}
+	for _, verb := range []string{"get", "patch"} {
+		if !allowed(t, admin, ns, release, ns, verb, "olorin.io", "incidents", "") {
+			t.Errorf("the operator's ServiceAccount may not %s Incidents in the release namespace: `olorin reinvestigate` fails in the pod", verb)
+		}
+	}
+	for _, m := range []struct{ group, resource string }{{"", "secrets"}, {"", "configmaps"}, {"", "pods"}, {"apps", "deployments"}} {
+		if allowed(t, admin, ns, release, ns, "patch", m.group, m.resource, "") {
+			t.Errorf("the operator's ServiceAccount may patch %s in the release namespace", m.resource)
+		}
+	}
+	if allowed(t, admin, ns, release, target, "patch", "olorin.io", "incidents", "") {
+		t.Error("the operator's ServiceAccount may patch Incidents in a service namespace")
+	}
+}
