@@ -1,5 +1,13 @@
 # Triage, agent and incident tooling (Stage 5) Implementation Plan
 
+> **Status, 2026-12-19:** carried out on branch `agentic-operator`. The unit
+> and envtest suites pass; `make e2e` and `make demo-e2e` (five scenarios
+> and the Slack restart check) passed on that date, before the fixes that
+> followed a review. This plan is kept as written: where the code differs
+> from it (the log tail's retry, how `events.byReason` counts, the
+> crash-loop rule, the old-CRD handling, `patch` on `incidents`), the spec
+> and the README describe the code.
+
 > **For agentic workers:** each task below is implemented by one agent in its
 > own git worktree, test-first, and reviewed by a second agent before it is
 > merged. Read the spec first, then your task. Steps use checkbox (`- [ ]`)

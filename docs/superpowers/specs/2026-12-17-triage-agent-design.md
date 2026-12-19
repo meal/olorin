@@ -1,6 +1,6 @@
 # Triage, an investigating agent and incident tooling (Stage 5) — design
 
-Status: implemented on branch `agentic-operator`; unit and envtest suites pass. The cluster runs (`make e2e`, `make demo-e2e` with scenario E) had not been run to completion on 2026-12-19, because the development host could not run kind. Where the code differs from this document, the README describes the code.
+Status: implemented on branch `agentic-operator`; unit and envtest suites pass. On 2026-12-19 the cluster runs (`make e2e`, and `make demo-e2e` with all five scenarios and the Slack restart check) passed on the code as it was before the fixes that followed a review; those fixes are covered by the unit and envtest suites. Where the code differs from this document, the README describes the code.
 
 ## Intent
 
@@ -35,12 +35,20 @@ to investigate, without giving up any of the earlier promises:
 - An incident with no playbook still gets a brief that says something true
   and useful about the workload, every number traceable to a stored record.
 - Everything new is off by default and additive: an installation that changes
-  nothing behaves exactly as 0.3.0, with the same permissions.
+  nothing behaves as 0.3.0, with the same permissions but for one verb. The
+  operator's Role in its own namespace also allows `patch` on `incidents`,
+  whatever is switched on: `olorin reinvestigate`, run in the operator pod,
+  sets its annotation with a merge patch. It allows no write that `update`
+  did not.
 - The model still only chooses among IDs the operator offers. Nothing it
   returns becomes a query, an address, a credential or a resource name.
 - New permissions are exact verbs in the service namespaces, rendered only
   when the feature that needs them is on. Still no ClusterRole.
-- CRD changes are optional fields only; an old CRD is detected as today.
+- CRD changes are optional fields and one raised limit (`advice.reads` takes
+  13 items, not 5); an old CRD is detected as today: by reading back what
+  was stored, by a dry run before a stored investigation or a mode-less
+  agent's assessment is replaced, and, for an agent's assessment with more
+  than 5 reads, by the API server's refusal that names `advice.reads`.
 - The demo and CI run without a model server, GPU or account. Model answers
   used in tests are unedited recordings of a real model.
 
@@ -100,6 +108,23 @@ Rules:
   largest rows (ties: label order) and sets `Truncated` when more existed. A
   table without rows is `missing`.
 - `ObservedAt` is the time of the read. The aggregate does not apply.
+- The crash-loop rule. A container counts as waiting in `CrashLoopBackOff`
+  when the kubelet says so, and also while it is in the kubelet's restart
+  back-off without being named so yet: the pod is not being deleted, the
+  container is terminated now, has been restarted before and will be
+  started again (restart policy `Always`, or `OnFailure` after a non-zero
+  exit; an init container only after a non-zero exit). The kubelet writes
+  the waiting status only late in the back-off, so a read that waited for
+  it would find a crash loop only by luck. `pods.crashLooping` and the
+  `CrashLoopBackOff` row of `pods.waitingByReason` follow this rule, each
+  pod counted once; the termination is still counted by
+  `pods.terminatedByReason`.
+- `events.byReason` counts the events about the target in the window, the
+  ones the timeline is built from. An event whose first occurrence (the
+  earliest of `eventTime`, `firstTimestamp`, `lastTimestamp` and
+  `series.lastObservedTime` that is set) lies in the window counts with its
+  series count, else its count, else one; an event first seen before the
+  window counts once, since its count is of all its occurrences.
 - Lists are paged (200 per page, at most 10 pages); more is an error of class
   `bad_response` (never a silently wrong count).
 - `CheckLive` accepts the new reads; a table read needs `shape: table` and
@@ -128,7 +153,9 @@ triage:
 
 With `triage.enabled`, every investigation with a known target (outcomes
 `Complete`, `Partial` and `NoProcedure`) also reads the built-in set, after
-the playbook's evidence and inside the same 30 s deadline, with the same
+the playbook's evidence and the event timeline (the events are listed
+before triage's reads and the logs, so that those cannot use up the
+deadline before them) and inside the same 30 s deadline, with the same
 per-source "down" rule and 5 s per read:
 
 | ID | Query ID | Source / read | Unit |
@@ -180,18 +207,32 @@ Findings, by fixed rules over available records, stored in this order:
 With `triage.logs.enabled` (permission: `get` on `pods/log` in the service
 namespaces, rendered only then), and only when the triage records show
 trouble (`T3 > 0`, or `T2 < T1`), the operator reads at most two containers,
-the most restarted first (ties: pod name, container name): the previous
-instance's log when the container has restarted, else the current one. Per
-container at most `tailLines` lines and 256 KiB, 5 s.
+the most restarted first (ties: pod name, container name). Of each it reads
+the log of the last instance that ended: the previous instance while the
+container has restarted and runs or waits, the current one while it is
+terminated or has never restarted. Where the API server has no previous
+log, or the kubelet answers in its place that it cannot retrieve it, the
+current log is read instead; the kubelet's own "unable to retrieve
+container logs" line is never kept as a log, the excerpt is then `missing`.
+Per container at most `tailLines` lines and 256 KiB, 5 s for all its reads.
+The kubelet sends a tail from its oldest line on and stops at the byte
+limit, so a tail larger than 256 KiB is asked for again with half as many
+lines until it fits or is one line: the newest lines are kept and the
+excerpt is marked truncated. A read that fails on the way makes the excerpt
+an error; a halved read that holds only blank lines keeps what the larger
+read showed.
 
 Reduction (`logs.Reduce`):
 
-1. each line: invalid UTF-8 removed, control characters to spaces, a leading
-   timestamp dropped, trimmed; an empty line is skipped;
-2. redaction: any run of 24 or more characters from `[A-Za-z0-9+/=_-]` that
-   holds both a letter and a digit becomes `[redacted]`; the value after
-   `password=`, `token=`, `secret=`, `authorization:` and `bearer`
-   (case-insensitive) becomes `[redacted]`;
+1. each line: invalid UTF-8 removed, non-printable characters to spaces, a
+   leading timestamp dropped, trimmed; an empty line is skipped;
+2. redaction, best effort, to `[redacted]`: the value of an `Authorization`
+   header and the token after `bearer`; the value after `password=`,
+   `token=` and `secret=` (also as the end of a longer key, and as a quoted
+   key with a colon; case-insensitive); the password of a URL up to the last
+   `@` before the next `/` or space (one that holds a `/` is not
+   recognised); any run of 24 or more characters from `[A-Za-z0-9+/=_-]`
+   that holds both a letter and a digit;
 3. the line's shape is the line with every run of digits, and every hex or
    UUID-like token, replaced by `#`;
 4. lines are grouped by shape; the five largest groups are kept (ties: the
@@ -201,7 +242,14 @@ Reduction (`logs.Reduce`):
 Log text is untrusted and may hold personal data or secrets the redaction
 misses. It is stored in the Incident, printed by `olorin brief` and
 `olorin report` under a heading that says it is unverified, never sent to
-Slack, and sent to the model only with `advisor.agent.logs: true`.
+Slack, and sent to the model only with `advisor.agent.logs: true`. "Never
+sent to Slack" covers the excerpts and verbatim runs of them: a text of the
+agent that repeats five or more consecutive words of a stored log sample
+(`advisor.EchoWords`; words are runs of letters compared without case,
+digits and punctuation separate them) is dropped before it is stored, and a
+stored agent's assessment that holds one is withheld from the brief and
+from Slack. A shorter phrase or a paraphrase can still appear in the
+model's text under the unverified label when the model is shown logs.
 
 ## 3. Agent
 
@@ -231,11 +279,17 @@ instead of the two steps:
    or the reads are used up.
 3. **Conclude**: `{"hypotheses": [{text, evidence, confidence}], "ruledOut":
    [{text, evidence}]}`, one to three hypotheses, zero to three ruled out,
-   `confidence` one of `low`, `medium`, `high`. Each is checked exactly like
-   a two-step hypothesis (IDs offered and available, none twice, at most 16,
+   `confidence` one of `low`, `medium`, `high`. Each is checked like a
+   two-step hypothesis (IDs offered and available, none twice, at most 16,
    printable text of at most 300 characters, no number once cited row labels
-   are removed); a hypothesis also needs a known confidence. What fails is
-   dropped and counted.
+   are removed), with these differences: an ID its text names (`E…`, `T…` or
+   `L…`, in either case) must be one it cites, where the two-step rule
+   knows only `E…`; and its text may not repeat five or more consecutive
+   words of a stored log sample, shown to the model or not. A hypothesis
+   also needs a known confidence. What fails is dropped and counted. The
+   schemas carry no `maxItems` or `uniqueItems` on the cited records (nor
+   `uniqueItems` on a plan's reads): the checks enforce those limits, and a
+   schema change would need the recordings captured again.
 
 Stored in `status.investigation.advice` with `mode: agent`, `rounds`,
 `reads` (at most 13), `hypotheses[].confidence` and `ruledOut`;
@@ -260,7 +314,12 @@ allowed) logs, no new reads. The question is cleaned and cut to 500
 characters. The answer (`{"answer", "evidence"}`) is checked like a
 hypothesis (it may cite nothing; at most 600 characters) and printed with
 the "not verified" label and the cited records' measured values beneath it.
-An answer that fails the checks is not shown and the command exits non-zero.
+An answer that fails the checks (the agent's, the five-word rule included)
+is not shown and the command exits non-zero. Before the model is asked the
+command refuses a stored record that `olorin brief` refuses, a record whose
+ID is not `E` and a number or occurs twice, and an investigation read with
+another catalogue revision than the loaded one. A model server's HTTP error
+is reported with its status code, never its body.
 It needs the `advisor` block; it is meant to be run in the operator pod
 (`kubectl exec deploy/olorin -- /olorin ask …`).
 
@@ -282,7 +341,16 @@ it and are made again). `status.investigation.run` counts (absent = 1);
 - The advice controller writes an assessment only into the investigation it
   assessed: it compares `startedAt` and `run` under an optimistic lock and
   drops an assessment whose investigation has been replaced.
-- `olorin reinvestigate <incident>` sets the annotation to `r<unix seconds>`.
+- A re-investigation whose status write conflicts with another writer does
+  not repeat its reads: the Incident is read again and, if it still asks
+  for the same request, the finished run is written into that copy under
+  the optimistic lock (an assessment stored meanwhile goes with the
+  investigation it belonged to). After three conflicts in one reconcile the
+  write fails and the retry, with backoff, reads again. If the Incident now
+  asks for something else, the run is dropped and decided again.
+- `olorin reinvestigate <incident>` sets the annotation to `r<unix seconds>`
+  with a merge patch, which is why the operator's Role allows `patch` on
+  `incidents`.
 - Slack needs no change: the message is edited when what it shows changes.
 
 ## 5. Report, MCP
@@ -351,7 +419,10 @@ the caller's kubeconfig and needs `get`/`list` on Incidents only.
 - Agent recordings are captured from a real model with
   `cmd/demo advisor-capture --agent-only` and committed unedited: Qwen3.8
   27B, reasoning `low`, for the scenario file `e-crashloop.json`.
-- Not yet done: the two cluster runs above had not been run to completion on
-  2026-12-19 (kind could not run on the development host). The monitoring
-  objects are checked by rendering only, and the agent is recorded for one
-  situation, in which the model chose no further read.
+- Both cluster runs above passed on 2026-12-19 (`make demo-e2e`: all five
+  scenarios and the Slack restart check), on the code before the fixes that
+  followed a review; those fixes are covered by the unit and envtest
+  suites.
+- Not done: the monitoring objects are checked by rendering only, and the
+  agent is recorded for one situation, in which the model chose no further
+  read.

@@ -103,8 +103,9 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   a live workload, Prometheus, recorded model answers and a fake of Slack's
   API, then a restart of the Slack process. It needs what `make e2e` needs,
   and `jq`.
-- The cluster runs of this stage had not been run to completion when this
-  was written; see the dated note under [Demo](#demo).
+- Both cluster runs passed on 2026-12-19, on the code as it was before the
+  fixes that followed a review; see the dated note under [Demo](#demo) for
+  what that covers and what changed afterwards.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
   generated files are current, `make chart-lint`, `make test-envtest`,
   `make replay`, `make e2e` and `make demo-e2e` on every push to `main` and
@@ -232,11 +233,12 @@ each investigation back, and when it is missing logs an error naming that
 command and retries; the Slack process posts nothing at all until the CRD
 stores `status.delivery` (see [Slack](#slack-optional)).
 
-This stage adds optional fields to the CRD and changes none:
+This stage adds optional fields to the CRD and raises one limit: it adds
 `status.investigation.triage`, `.run` and `.request`, and in
 `status.investigation.advice` the fields `mode`, `rounds`, `ruledOut` and a
-hypothesis' `confidence`. Apply the CRD before you switch on triage or the
-agent or ask for a re-investigation. On a CRD without them:
+hypothesis' `confidence`; and `status.investigation.advice.reads` now takes
+13 items where it took 5. Apply the CRD before you switch on triage or the
+agent or ask for a re-investigation. On the CRD of 0.3.0:
 
 - a first investigation is still stored, without its triage; the operator
   logs an error that names the dropped field and the command above, and makes
@@ -245,9 +247,29 @@ agent or ask for a re-investigation. On a CRD without them:
 - a re-investigation replaces nothing: before a stored investigation is
   replaced, the operator asks the API server with a dry run whether the new
   fields would be kept, and fails with the same error if not;
-- an agent's assessment would be stored without its `mode` and so read as a
-  two-step one; the operator reports the old CRD and writes it again on every
-  retry until the CRD is replaced.
+- an agent's assessment with at most five reads is stored without its `mode`
+  and so reads as a two-step one; the operator reports the old CRD and writes
+  it again on every retry until the CRD is replaced. After a restart it
+  still reports the old CRD, recognising the assessment by its prompt
+  revision, and does not ask the model; once the CRD keeps `mode` it
+  assesses the incident again, so the model is asked a second time for that
+  investigation;
+- an agent's assessment with more than five reads (the default `maxReads` is
+  6, and the playbook's read comes on top) is refused by the API server and
+  not stored at all; the operator logs an error that names
+  `status.investigation.advice.reads` and the command above, keeps the
+  assessment in memory and stores it once the CRD is replaced. If the
+  operator restarts first, the incident is assessed again;
+- in both cases the assessment is counted in
+  `olorin_advice_assessments_total` only once it is stored, so the old CRD
+  shows as a reconcile error in the operator's log and not through the
+  `OlorinAssessmentsFailing` alert.
+
+An installation that changes no value keeps the permissions of 0.3.0 with
+one exception: the operator's Role in the release namespace also allows
+`patch` on `incidents`, which `olorin reinvestigate` uses to set its one
+annotation and which lets the operator write nothing that `update` did not
+already.
 
 `helm uninstall` leaves
 the CRD and every `Incident` in place; to remove them as well, run
@@ -471,7 +493,7 @@ read first; without it every read is `missing`.
 | `pods.waitingByReason` | Table: container waiting reason, and the number of pods with a container waiting for it. A pod counts once per reason. |
 | `pods.terminatedByReason` | Table: reason of a container's last or current termination that finished in the window, and the number of pods. |
 | `pods.restartsByPod` | Table: pod name and its restarts, for the pods that have any. |
-| `events.byReason` | Table: event reason and how often it occurred, for the events about the target in the window (the events the timeline is built from). |
+| `events.byReason` | Table: event reason and how often it occurred, for the events about the target in the window (the events the timeline is built from). An event first seen in the window counts as often as it says it occurred; one first seen before the window counts once, because its count covers every occurrence since the first. |
 
 - **The crash loop rule.** A container counts as waiting in
   `CrashLoopBackOff` when the kubelet says so, and also while it is in the
@@ -668,7 +690,9 @@ loader, so they stay true to this version of the code.
   those and the cut is counted in `olorin_investigation_event_list_truncations_total`.
   A failed list leaves the timeline empty and is counted in
   `olorin_investigation_event_list_failures_total`; the investigation still
-  completes. When the run's deadline has passed before the events are read,
+  completes. The events are listed right after the playbook's evidence and
+  before triage's reads and the logs, so slow triage reads cannot cost the
+  timeline. When the run's deadline has passed before the events are read,
   they are not read at all (and no failure is counted). `timelineState`
   records which of these happened, and the brief says so under its timeline
   heading: an unreadable timeline is never shown as "none".
@@ -755,8 +779,8 @@ runs outside the operator and is not counted.
 With `triage.enabled: true` every investigation with a known target (outcome
 `Complete`, `Partial` or `NoProcedure`, not `NoTarget`) also reads a built-in
 set of 13 measurements of the target workload, with or without a playbook
-and without a model. They are read after the playbook's evidence, inside the
-same 30 s deadline, each with the same 5 s and under the same rule for a
+and without a model. They are read after the playbook's evidence and the
+event timeline, inside the same 30 s deadline, each with the same 5 s and under the same rule for a
 source that is down, and stored as `status.investigation.triage.records`:
 
 | ID | Query ID | Source and read | Unit |
@@ -842,21 +866,31 @@ days ago is enough.
 **What.** At most two containers of the target's pods (init and regular
 containers that have a status), the most restarted first; ties go by pod
 name, then container name. Of each, the log of the last instance that ended:
-the previous instance while the container runs or waits for its next start,
-the current one while the container is terminated (between a crash and its
-restart, which is most of a crash loop's back-off). Where the API server has
+the previous instance while a container that has restarted runs or waits
+for its next start, the current one while the container is terminated
+(between a crash and its restart, which is most of a crash loop's back-off)
+or has never restarted. Where the API server has
 no previous log, or the kubelet answers in its place that it cannot retrieve
-it, the current log is read instead. Per container at most `tailLines` lines
-and 256 KiB, in 5 s; a single line is held up to 64 KiB. Finding the
-containers costs one more `get` of the Deployment and one more list of its
-pods.
+it, the current log is read instead. If the kubelet answers that it cannot
+retrieve the log last asked for, the container counts as having no log. Per
+container at most `tailLines` lines and 256 KiB, in 5 s; a single line is
+held up to 64 KiB. The kubelet sends a tail from its oldest line on, so a
+tail larger than 256 KiB would arrive without its newest lines: it is asked
+for again with half as many lines until it fits or is one line, so the
+newest lines are the ones kept. Fewer lines than would fit may then be kept,
+and more than 256 KiB may be read in total, still within the 5 s. If one of
+these reads fails, the excerpt is an error; if the fewer lines turn out to
+be all blank, what the larger read showed is kept. Finding the containers
+costs one more `get` of the Deployment and one more list of its pods.
 
 **Reduction.** The log is not stored as it is:
 
 1. Each line: invalid UTF-8 removed, every non-printable character (control
    characters, line separators, bidi overrides, zero-width characters) made a
    space, a leading timestamp dropped, the ends trimmed. An empty line is
-   skipped. A last line that the size limit cut short is left out.
+   skipped. Where a read that the size limit cut is the one kept, the piece
+   of a line that the limit left at its end is left out, unless that line
+   is itself longer than 64 KiB: it is then kept, cut like any such line.
 2. Redaction, see below.
 3. The line's shape is the line with every UUID, hexadecimal number and run
    of digits replaced by `#`. Lines of one shape make one group.
@@ -871,13 +905,15 @@ pods.
 - the value after `password=`, `token=` and `secret=`, also where that is
   the end of a longer key (`db_password=`) and where the key is quoted and
   followed by a colon (`"password": "…"`), in any letter case;
-- the password of a URL (`scheme://user:password@host`);
+- the password of a URL (`scheme://user:password@host`), up to the last `@`
+  before the next `/` or space;
 - any run of 24 or more characters of `A-Z a-z 0-9 + / = _ -` that holds
   both a letter and a digit.
 
 **It is best effort.** A secret that looks like none of these stays: a short
 password in running text, a key under another name (`apikey=…`), a long
-token of letters only, a `password: …` whose key is not quoted. Personal data is not looked for at all: names, email
+token of letters only, a `password: …` whose key is not quoted, a URL
+password that holds a `/`. Personal data is not looked for at all: names, email
 and IP addresses, account numbers and whatever else the workload prints are
 kept as printed.
 
@@ -885,15 +921,25 @@ kept as printed.
 
 - Into the Incident, as `status.investigation.triage.logs`: at most two
   excerpts `L1`, `L2`, each with pod, container, whether it is the previous
-  instance, the lines read, whether the size limit cut the tail, and at most
-  five patterns. Everyone who may read Incidents in the operator's namespace
+  instance, the lines read, whether the tail was larger than the size limit
+  (so that not all the lines asked for were read; the brief then says `the
+  tail was cut at the size limit`), and at most five patterns. Everyone who may read Incidents in the operator's namespace
   reads it, and it stays until the Incident is deleted (`retention` after it
   resolves).
 - `olorin brief` prints it under `Log excerpts (text from the workload;
   untrusted, not verified):`, `olorin report` under `Log excerpts (untrusted
   output of the workload, not verified)`, and `olorin mcp` returns it inside
   briefs, reports and the stored record.
-- It is never sent to Slack.
+- The excerpts are never sent to Slack. That is a statement about the
+  excerpts and about verbatim runs of them, not about every word: where a
+  text of the agent (a hypothesis, a ruled-out explanation, an answer of
+  `olorin ask`) repeats five or more consecutive words of a stored log line
+  (compared without case, punctuation or numbers), that text is dropped, and
+  a stored agent's assessment that holds such a text is withheld from the
+  brief and from Slack. A shorter phrase or a paraphrase of a log line can
+  still appear in the model's text, and so in the Slack message, under its
+  "not verified, may be wrong" label, once the model is shown the excerpts
+  (`advisor.agent.logs: true`).
 - It is sent to the model only with `advisor.agent.logs: true`, then also by
   `olorin ask`.
 - An excerpt that could not be read is stored as `missing` (no log, a
@@ -945,6 +991,15 @@ it shows has changed.
 - An assessment belongs to the investigation it read. One that finishes
   after its investigation was replaced is dropped, and the investigation now
   stored is assessed.
+- A write to the Incident while a re-investigation is reading (a webhook
+  delivery, for example) does not by itself make the reads again: the
+  finished investigation is written into the Incident as it is then, and an
+  assessment stored meanwhile is removed with the investigation it belonged
+  to. The write is tried three times; if the Incident changed during each,
+  the attempt fails and is retried with backoff, and that retry reads
+  again. When the Incident meanwhile asks for something else (another
+  request, it resolved or was superseded, or its stored investigation was
+  replaced), the finished run is dropped and the operator decides again.
 
 `olorin reinvestigate <incident>` sets the annotation to `r` and the time in
 Unix seconds, with a merge patch that holds that one annotation, and prints
@@ -1036,7 +1091,8 @@ and holds the same statements as the brief, in sections:
   beneath it;
 - `Measurements`: every record (`E…`, the reads made for the assessment,
   `T…`) with ID, description, value or rows, unit, state and when it was
-  observed;
+  observed; a record is named by its description with its query ID in
+  brackets, for example `Desired replicas (triage.replicas_desired)`;
 - `Decision and next step`;
 - `Hypotheses`: the playbook's, then the model's under its "not verified,
   may be wrong" label; `Ruled out` (the agent's, under the same label);
@@ -1071,6 +1127,8 @@ records, findings or logs:
 - The model then writes one to three hypotheses, each citing the available
   records it rests on. The operator checks every answer: only IDs it offered,
   only available records cited, each at most once and at most 16 of them,
+  a record ID named in the text (`E…`, in either case) only when the
+  hypothesis cites it,
   printable text of at most 300 characters, and no standalone number in the
   text once the row labels of the tables it cites are removed (so a
   hypothesis may name a row `worker-2`, but not say `3 workers` or `1_000`).
@@ -1164,10 +1222,20 @@ instead of the two steps. `advisor.reasoning` is then not used.
    rests on and a `confidence` of `low`, `medium` or `high`, and zero to
    three explanations the evidence speaks against (`ruledOut`), each with
    the records that speak against it. Each is checked like a two-step
-   hypothesis (see above); it may cite available `E…` and `T…` records and,
-   only when the model was shown logs, the `L…` excerpts it was shown. A
-   hypothesis without a known confidence is dropped. What fails is dropped
-   and counted.
+   hypothesis (see above), with these differences: it may cite available
+   `E…` and `T…` records and, only when the model was shown logs, the `L…`
+   excerpts it was shown; an ID its text names (`E…`, `T…` or `L…`, in
+   either case) must be one it cites; and it is dropped when its text
+   repeats five or more consecutive words of a stored log excerpt, whether
+   or not the model was shown it. A hypothesis without a known confidence
+   is dropped. What fails is dropped and counted. The schema of this call
+   limits the number of hypotheses and explanations and the length of a
+   text, but not how many records one of them cites or that each is cited
+   once (its `evidence` arrays carry no `maxItems` and no `uniqueItems`,
+   and neither does the plan call's `reads` say that an ID may come only
+   once): those rules are enforced by the operator's checks after the
+   answer, not by the model server. Changing a schema changes the agent's
+   prompt revision and would need the recordings captured again.
 
 It is stored in `status.investigation.advice` with `mode: agent`, `rounds`
 (how often the model was asked for reads), `reads` (at most 13: the
@@ -1216,14 +1284,20 @@ a log line says, the model can only choose among the IDs the operator
 offered, nothing it returns becomes a query, an address, a credential or a
 resource name, its text is stored only after the checks (printable, at most
 300 characters, no number of its own, only offered and available records
-cited), it changes no decision, and it is always labelled "not verified, may
-be wrong".
+cited, an ID named in the text only when it is cited, no five or more
+consecutive words of a stored log excerpt, whether or not the model was
+shown it), it changes no decision, and it is always labelled "not verified,
+may be wrong". The five-word rule stops a log line from being carried
+verbatim into the assessment; it cannot stop a shorter phrase or a
+paraphrase.
 
-**Verified against recordings.** The agent's requests, checks and storage
-are tested with unedited recordings of a real model (Qwen3.8 27B, reasoning
-`low`) for one situation, the [demo](#demo)'s scenario E, in which the model
-chose no further read. Rounds with reads are covered by tests with a
-scripted server, which is called scripted and is no recording.
+**Verified against recordings.** The agent's requests and checks are tested
+with unedited recordings of a real model (Qwen3.8 27B, reasoning `low`) for
+one situation, the [demo](#demo)'s scenario E, in which the model chose no
+further read: the test fails if the checks drop any recorded explanation.
+Storing an agent's assessment, and rounds with reads, are tested with a
+scripted server, which is called scripted and is no recording; storing the
+recorded one is checked by `make demo-e2e`.
 
 #### `olorin ask`
 
@@ -1247,11 +1321,27 @@ excerpts) and the question; nothing is read anew and nothing is stored.
   with `-` must be quoted or follow `--`, after which nothing is a flag.
 - It is one call with the whole `budget`, with `advisor.agent.reasoning`
   when the agent is enabled.
-- The answer is checked like a hypothesis, except that it may cite no
-  record and may be 600 characters long. An answer that fails is not shown,
-  not in part either: the command prints `olorin: no answer: the model gave
-  no answer that passes the checks; nothing of it is shown (bad_response)`
-  and exits 1.
+- It exits 1 without asking the model when `olorin brief` would refuse the
+  stored record (a triage record, finding or decision that fails its
+  checks), when a stored record's ID is not `E` and a number or occurs
+  twice, or when the investigation was read with another catalogue than the
+  one loaded now: `olorin: incident <name>: the investigation was read with
+  catalogue sha256:…, the loaded one is sha256:…`. Run it with the knowledge
+  the operator used.
+- The answer is checked like a hypothesis of the agent, except that it may
+  cite no record and may be 600 characters long; so an answer that repeats
+  five or more consecutive words of a stored log excerpt fails too. An
+  answer that fails is not shown, not in part either: the command prints
+  `olorin: no answer: the model gave no answer that passes the checks;
+  nothing of it is shown (bad_response)` and exits 1.
+- The other failures have their own line, and exit 1 as well. A model
+  server that answers with an HTTP error is reported with the status code
+  and never the body: `olorin: no answer: the model server answered HTTP 404
+  (bad_response)` (for example a wrong model name or URL path); HTTP 401 and
+  403 read `the model server refused the request (forbidden)`. No answer in
+  time reads `the model did not answer within <budget> (timeout)`, and no
+  connection `the model server could not be reached (unreachable): …` with
+  the cause.
 
 ```
 Question: why is it unavailable
@@ -1408,6 +1498,11 @@ helm upgrade olorin charts/olorin --namespace olorin-system --reuse-values \
   --set config.slack.channel=C0123456789 --set config.slack.tokenFile=/etc/olorin/slack/token
 ```
 
+`--reuse-values` keeps the values of the installed release and takes none of
+the new chart's defaults. On a release installed from 0.3.0 the values that
+are new in this chart (`caBundle`, `metrics`) are then absent, which the
+chart treats as empty and off until you set them.
+
 `slack.enabled` needs the knowledge (the Slack process renders each brief
 with it) and `config.slack`; without them `helm template` fails with a
 message. The Slack process runs as a Deployment of its own, one replica with
@@ -1434,8 +1529,12 @@ IDs, the hypotheses of the playbook and the model (an agent's also with its
 confidences and the explanations it rules out), the IDs,
 query names and states of missing evidence, the next step (for a proposed
 change, its target Deployment and replica counts), the procedure's name and
-version and the incident's name. Not sent: the timeline (event text), the log excerpts (no log text is ever
-sent to Slack), the triage records and their values, the
+version and the incident's name. Not sent: the timeline (event text), the
+log excerpts (the excerpts are never sent; a text of the agent that repeats
+five or more consecutive words of a log line is dropped before it is stored
+and withheld when read back, so only a short phrase or a paraphrase of a
+log line can appear in the assessment, and only when the agent is shown
+logs), the triage records and their values, the
 evidence table with its source references, the alert's labels and
 annotations, any address (Prometheus, the model), any other token, and error
 text. Every text object is `plain_text`, never `mrkdwn`; in text that comes
@@ -1541,6 +1640,10 @@ helm upgrade olorin charts/olorin --namespace olorin-system --reuse-values \
   --set config.evidence.prometheus.caFile=/etc/olorin/ca/ca.crt
 ```
 
+With `--reuse-values` on a release installed from 0.3.0, `caBundle.key` and
+`metrics` are absent from the release's values: the chart then uses the key
+`ca.crt` and renders no monitoring object.
+
 The chart mounts the one key (`caBundle.key`, default `ca.crt`) read-only as
 `/etc/olorin/ca/ca.crt` in the operator pod only; the Slack process does not
 get it. Name that file in `config.evidence.prometheus.caFile`,
@@ -1610,11 +1713,33 @@ excerpts, re-investigations).
   earlier episode that `retention` has deleted is not counted, and
   "the same cluster and environment" are the names the sources are
   configured with.
+- `events.byReason` (`T11`) counts an event that was first seen before the
+  window once, however often it recurred inside the window: an event carries
+  one count for all its occurrences since the first.
 - Log excerpts are read only through the API server's `pods/log`: what the
   kubelet still holds of the current and the previous instance, the tail
   only, of at most two containers. No log store (Loki and the like) is read.
+  A tail larger than 256 KiB is read again with half as many lines, so
+  fewer lines than would fit may be kept.
 - The redaction of log text is best effort and does not look for personal
-  data at all (see [Log excerpts](#log-excerpts-optional)).
+  data at all (see [Log excerpts](#log-excerpts-optional)); among what it
+  misses is a URL password that holds a `/`.
+- Log text is kept out of Slack as excerpts and as verbatim runs of five or
+  more words in the agent's text. A shorter phrase or a paraphrase of a log
+  line can appear in the agent's assessment, and so in the Slack message,
+  under the "not verified" label when `advisor.agent.logs` is on; no filter
+  can prevent a paraphrase.
+- A two-step hypothesis must cite an `E…` ID it names, but a `T…` or `L…`
+  token in its text is not taken for an ID, as in 0.3.0 (the two-step model
+  is never offered such records).
+- The agent's schemas do not limit how many records an explanation cites or
+  forbid a repeated ID; the operator's checks do, after the answer.
+- On the controller's path a stored investigation is checked before the
+  agent is asked (triage records, findings, IDs, catalogue revision), but
+  not for whether its stored decision follows from its evidence; `olorin
+  brief` and `olorin ask` check that too. `olorin brief` prints a stored
+  `E…` ID that is not `E` and a number as long as it holds no control
+  character; `olorin ask` refuses such a record.
 - A CA bundle is read once; a rotated bundle needs a restart of the
   operator. `olorin validate --prometheus` takes no CA bundle, so it cannot
   read an https Prometheus signed by a private authority.
@@ -1628,8 +1753,16 @@ excerpts, re-investigations).
   [What the operator reads, and where](#what-the-operator-reads-and-where)).
 - What the operator refused or lost to an old CRD is remembered in memory
   only: after a restart a refused re-investigation request is logged and
-  counted again, and an investigation stored without its triage is not made
-  again.
+  counted again, an investigation stored without its triage is not made
+  again, and an agent's assessment that the old CRD refused for its reads is
+  made again (the model is asked a second time). An agent's assessment
+  stored without its `mode` is the exception: it is recognised from what is
+  stored. An assessment the old CRD keeps from being stored is not counted
+  in `olorin_advice_assessments_total`, so no alert of the chart fires for
+  it.
+- This stage raises one limit of the CRD (`advice.reads`, 5 to 13 items) and
+  adds one verb to the operator's Role (`patch` on `incidents`); everything
+  else it adds is optional and off by default.
 - Prometheus writes a staleness marker when a target stops, so a series then
   simply ends. Where no marker was written (for example Prometheus itself was
   down and came back), it carries the last sample for up to its look-back
@@ -1773,16 +1906,22 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
   `C0123456789`, which keeps the messages it receives in memory;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
-> **State of the cluster runs, 2026-12-19.** `make e2e` with this stage's
-> checks and `make demo-e2e` with scenario E had not yet been run to
-> completion when this was written: the development host could not run kind
-> (kernel modules missing until a reboot). What this section says about
-> scenario E, and what [Tests](#tests) says `make e2e` checks, describes what
-> the scripts do, not a run that passed. The unit suite (`make test`) and the
-> envtest suite (`make test-envtest`) pass. The recordings of scenario E were
-> made from records that an operator in a kind cluster stored at an earlier
-> point of the work (see below). The time given further down is of the four
-> scenarios before this stage; no time was measured with scenario E.
+> **State of the cluster runs, 2026-12-19.** On that date `make e2e` passed
+> with this stage's checks (those listed under [Tests](#tests)), and
+> `make demo-e2e` passed all five scenarios and the restart check of the
+> Slack process, with the recorded model answers and the fake of Slack's
+> API. Both runs were made before the fixes that followed a review of this
+> stage. Those fixes changed, among other things, how a log tail larger than
+> the size limit is
+> read, how `events.byReason` counts, what the operator does on an old CRD
+> and when a re-investigation's write conflicts, the check that keeps log
+> text out of the agent's text, the refusals of `olorin ask`, and how the
+> chart renders with the values of a 0.3.0 release. They are covered by the
+> unit suite (`make test`) and the envtest suite (`make test-envtest`),
+> which pass; this note does not claim a cluster run of the code after
+> them. The recordings of scenario E were made from records that an
+> operator in a kind cluster stored at an earlier point of the work (see
+> below).
 
 It installs the chart with the demo knowledge (`examples/demo/knowledge/`),
 `evidence.prometheus.url` pointing at that Prometheus, the Advisor
@@ -1904,13 +2043,14 @@ make demo-e2e                  # builds both images, runs all five scenarios
 KEEP_CLUSTER=1 make demo-e2e   # the same, and keeps the cluster for a look
 ```
 
-Before this stage, once the images were built, a run of the four scenarios
-A to D and the restart of the Slack process took about three to three and a
-half minutes on a laptop, most of it waiting for scenario A's symptom.
-Scenario E adds a Helm upgrade, the wait for three restarts of the crasher
-and a second investigation; how
-long the whole run takes now has not been measured (see the note above). The
-first run also downloads the kind node image and Prometheus.
+Measured once, on 2026-12-19, on a laptop-class machine with both images
+already built: the whole run took 245 s from the creation of the cluster,
+of which scenario A took 93 s, B 13 s,
+C 4 s, D 19 s, E 59 s and the restart of the Slack process 12 s. The total
+also counts what lies outside those timers, the set-up of the cluster and
+the workload among it. Scenario E holds a Helm upgrade, the wait
+for three restarts of the crasher and a second investigation. The first run
+also downloads the kind node image and Prometheus.
 
 With `KEEP_CLUSTER=1` the cluster is kept, also after a failure. The run
 then scales Prometheus and `demo-advisor` back to one replica and

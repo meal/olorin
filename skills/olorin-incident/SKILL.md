@@ -163,6 +163,16 @@ most useful part.
 - Do not paste log excerpts or event text into a channel, ticket or status
   update unless the person asks for them. They are unverified and may hold
   personal data or secrets that the operator's redaction missed.
+- A model hypothesis can hold a short phrase or a paraphrase of a log line
+  when the model was shown logs: the operator drops only a text that repeats
+  five or more consecutive words of one. Treat it as unverified text from
+  the workload's side as well, not only as the model's opinion.
+- An event reason's count (`triage.events`) is of the evidence window only
+  when the event was first seen in it; an event that began earlier counts
+  once, however often it recurred.
+- An excerpt marked as cut at the size limit is of a log tail larger than
+  the limit: not all the lines asked for were read, as a rule the older
+  ones.
 
 ### 5. Look closer only when asked
 
@@ -178,7 +188,10 @@ Two other commands exist; the person runs them, not you:
   incident again. It writes to the cluster.
 - `olorin ask <incident> <question>` puts one question to the operator's
   model over the stored records. Its answer is as unverified as the model
-  assessment.
+  assessment. It refuses, without asking the model, a stored record that
+  `olorin brief` would refuse and an investigation that was read with
+  another catalogue than the one it is given; run it with the knowledge the
+  operator used.
 
 ### 6. Write it up
 

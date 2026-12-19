@@ -89,7 +89,7 @@ missing.
 | `pods.waitingByReason` | Table: waiting reason, and the pods with a container waiting for it. A container in the restart back-off counts under `CrashLoopBackOff` (see below). |
 | `pods.terminatedByReason` | Table: termination reason, and the pods with a container that ended for it in the window. |
 | `pods.restartsByPod` | Table: pod name, and its restarts, for the pods that have any. |
-| `events.byReason` | Table: event reason, and how often it occurred, for the events about the Deployment, its ReplicaSets and its pods in the window. |
+| `events.byReason` | Table: event reason, and how often it occurred, for the events about the Deployment, its ReplicaSets and its pods in the window. An event first seen in the window counts as often as it says it occurred; one first seen before the window counts once, because its count covers every occurrence since the first. |
 
 A count of nothing is a measured zero. What cannot be counted is missing: a
 table without rows, the `hpa.` reads without an autoscaler. Several
