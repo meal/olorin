@@ -244,11 +244,13 @@ func kubeletLine(e Excerpt) bool {
 // the ones that say why the container ended. Such a tail is asked for again
 // with half as many lines, until it fits or is one line; the Excerpt is then
 // Truncated and holds the newest lines. A read that fails on the way is the
-// Excerpt's error.
+// Excerpt's error; one that finds no line keeps what the read before it
+// showed.
 //
 // refused is set, and e is not for use, when the API server refuses the
 // previous instance's log as a bad request: it has none.
 func (s *Source) tail(ctx context.Context, namespace string, c container, previous bool, lines int64) (e Excerpt, refused bool) {
+	var larger Excerpt // what the read before, of more lines, showed
 	for halved := false; ; halved, lines = true, lines/2 {
 		// One byte more than is kept is asked for: it tells a log that ends
 		// at the limit from one that was cut there.
@@ -257,10 +259,17 @@ func (s *Source) tail(ctx context.Context, namespace string, c container, previo
 			return Excerpt{}, true
 		}
 		e = reduced(ctx, Excerpt{Pod: c.pod, Container: c.name, Previous: previous}, stream, err)
-		if !e.Truncated || lines <= 1 {
-			e.Truncated = e.Truncated || (halved && e.State == evidence.StateAvailable)
-			return e, false
+		switch {
+		case halved && e.State == evidence.StateMissing:
+			// The fewer lines are all blank (or the log has gone since): the
+			// container has a log, and what was read of it is kept.
+			return larger, false
+		case e.Truncated && lines > 1:
+			larger = e
+			continue
 		}
+		e.Truncated = e.Truncated || (halved && e.State == evidence.StateAvailable)
+		return e, false
 	}
 }
 

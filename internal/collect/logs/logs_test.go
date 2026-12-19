@@ -873,6 +873,19 @@ func TestExcerptsByteLimit(t *testing.T) {
 			t.Errorf("asked for %v lines, want %v", tl.asked, want)
 		}
 	})
+	t.Run("a blank newest line does not make a large log no log", func(t *testing.T) {
+		// The last three lines are over the limit, and the last one alone
+		// is blank: what the larger read showed is kept, which is the first
+		// line (the limit cuts the second).
+		long := strings.Repeat("y", 200*1024-1) + "\n"
+		e, tl := one(t, 3, kubelet(long+long+"\n"))
+		if !e.Truncated || e.Lines != 1 || !reflect.DeepEqual(e.Patterns, []Pattern{{1, strings.Repeat("y", MaxSample)}}) {
+			t.Errorf("got %d lines, truncated %v, %d patterns", e.Lines, e.Truncated, len(e.Patterns))
+		}
+		if want := []int64{3, 1}; !reflect.DeepEqual(tl.asked, want) {
+			t.Errorf("asked for %v lines, want %v", tl.asked, want)
+		}
+	})
 	t.Run("one 10 MiB line", func(t *testing.T) {
 		e, tl := one(t, 0, func(int64) io.Reader { return newRepeat('x', 10<<20) })
 		if !e.Truncated || e.Lines != 1 || !reflect.DeepEqual(e.Patterns, []Pattern{{1, strings.Repeat("x", MaxSample)}}) {
