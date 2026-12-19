@@ -16,6 +16,20 @@
 # values (B's Slack message is checked for the 19 connections the reporting
 # job is configured to hold).
 #
+# Triage and its log excerpts are switched on from the start, so A to D also
+# show that they change no outcome, decision or assessment. A fifth scenario
+# has no playbook and is what triage and the agent are for:
+#   E  a bad rollout, no playbook      -> NoProcedure; triage finds the crash
+#      loop and the rollout and keeps a log excerpt; the agent assesses
+# For E the release is upgraded with config.advisor.agent (three rounds, six
+# reads, logs shown to the model), demo-crasher is rolled out with a setting
+# missing, the script waits until its container is in the kubelet's restart
+# back-off after three restarts, and posts ServiceUnavailable for demo-crasher. It checks the
+# stored triage findings and log excerpt, the agent's assessment (replayed
+# from recordings of a real model), the brief, the Slack message (findings,
+# no log text), `olorin report`, `olorin ask`, a second investigation asked
+# for with `olorin reinvestigate`, and `olorin mcp` over stdin and stdout.
+#
 # The chart also runs the Slack process (`olorin slack`) against demo-slack, a
 # fake of Slack's API in the cluster that keeps what it receives in memory.
 # Each scenario checks, by polling, the message the fake holds for its
@@ -30,11 +44,12 @@
 # closed once resolved); the restart check is skipped.
 #
 # With ADVISOR_URL and ADVISOR_MODEL set (and optionally
-# ADVISOR_REASONING_READS and ADVISOR_REASONING_HYPOTHESES) the Advisor uses
-# that OpenAI-compatible server instead; it must be reachable from inside the
-# kind node. Then only states, cited records and that a Complete assessment
-# holds a hypothesis are asserted, never the model's text or the number of
-# its hypotheses, and scenario D is skipped.
+# ADVISOR_REASONING_READS, ADVISOR_REASONING_HYPOTHESES and, for E's agent,
+# ADVISOR_REASONING_AGENT) the Advisor uses that OpenAI-compatible server
+# instead; it must be reachable from inside the kind node. Then only states,
+# cited records and that a Complete assessment holds a hypothesis are
+# asserted, never the model's text or the number of its hypotheses, and
+# scenario D is skipped.
 #
 # The cluster is deleted on exit, also on failure and on Ctrl-C; with
 # KEEP_CLUSTER=1 it is kept and the commands to use and delete it are printed.
@@ -42,7 +57,9 @@
 # must fail; DEMO_E2E_BREAK=advice starts demo-advisor with no recordings, so
 # A must fail on the assessment; DEMO_E2E_BREAK=slack starts demo-slack with
 # another token than the Slack process holds, so A must fail on
-# status.delivery.state (all three prove the checks can fail).
+# status.delivery.state; DEMO_E2E_BREAK=triage leaves demo-crasher healthy, so
+# A to D pass and E must fail on the triage findings (all four prove the
+# checks can fail).
 # DEMO_E2E_THEN names a program that is run once every scenario has passed,
 # with the cluster's kubeconfig and before the cluster is deleted
 # (`make demo-video` records the README's terminal recording with it).
@@ -62,7 +79,20 @@ TOKEN=demo-token-$RANDOM$RANDOM
 IMAGE=olorin:dev
 DEMO_IMAGE=olorin-demo:dev
 PLAYBOOK=demo.worker-capacity.yaml
+# The series the next alert belongs to: scenarios A to D post the playbook's
+# alert for the worker; E sets these to its own.
+ALERT_NAME=OldestMessageAgeHigh
+ALERT_SERVICE=$SERVICE
+ALERT_RULE=demo-age
 FINGERPRINT=d3e0a5c0ffee0001
+# Scenario E: the workload a bad rollout breaks, and its alert, which no
+# playbook matches.
+CRASHER=demo-crasher
+CRASHER_ALERT=ServiceUnavailable
+CRASHER_RULE="demo-unavailable"
+CRASHER_FINGERPRINT=d3e0a5c0ffee0002
+CRASHER_RECORDING="e-crashloop"
+QUESTION="why is it unavailable"
 KIND_VERSION=v0.33.0
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -84,8 +114,8 @@ BREAK="${DEMO_E2E_BREAK:-}"
 install_cleanup
 
 case "$BREAK" in
-"" | action | advice | slack) ;;
-*) echo "$NAME: DEMO_E2E_BREAK must be empty, 'action', 'advice' or 'slack', got '$BREAK'" >&2; exit 2 ;;
+"" | action | advice | slack | triage) ;;
+*) echo "$NAME: DEMO_E2E_BREAK must be empty, 'action', 'advice', 'slack' or 'triage', got '$BREAK'" >&2; exit 2 ;;
 esac
 
 # Slack: demo-slack, or a real workspace. The channel's value is never
@@ -133,6 +163,8 @@ on_keep() {
   kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-advisor --replicas=1 --request-timeout=20s >/dev/null 2>&1 ||
     echo "$NAME: could not scale demo-advisor back to 1" >&2
   echo "$NAME: Prometheus and demo-advisor are scaled back to 1 and demo-reporting to 0."
+  echo "$CRASHER is left as scenario E rolled it out (in a crash loop, unless E did not run). Make it healthy again with:"
+  printf '  KUBECONFIG=%q kubectl -n %q set env deployment/%q DEMO_FAIL-\n' "$KUBECONFIG" "$DEMO_NAMESPACE" "$CRASHER"
   echo "List the Incidents with:"
   printf '  KUBECONFIG=%q kubectl -n %q get incidents.olorin.io\n' "$KUBECONFIG" "$NAMESPACE"
   echo "Print the brief of one with:"
@@ -170,13 +202,20 @@ diagnostics_all() {
   kubectl -n "$NAMESPACE" get lease "$SLACK_LEASE" -o jsonpath='{.spec.holderIdentity}{"\n"}' >&2 || true
   echo "-- advice --" >&2
   kubectl -n "$NAMESPACE" get incidents.olorin.io -o json 2>/dev/null |
-    jq -r '.items[] | "\(.metadata.name): \(.status.investigation.advice // {} | {state, errorClass,
+    jq -r '.items[] | "\(.metadata.name): \(.status.investigation.advice // {} | {state, errorClass, mode, rounds,
       reads: [.reads[]? | {id, queryID, state, errorClass, requestedBy}], hypotheses: ([.hypotheses[]?] | length), dropped} | tojson)"' >&2 || true
+  echo "-- triage --" >&2
+  kubectl -n "$NAMESPACE" get incidents.olorin.io -o json 2>/dev/null |
+    jq -r '.items[] | "\(.metadata.name) run \(.status.investigation.run // 1): \(.status.investigation.triage // {} | {
+      records: [.records[]? | "\(.id) \(.state)"], findings: [.findings[]? | .kind],
+      logs: [.logs[]? | "\(.id) \(.state) \(.patterns // [] | length) patterns"]} | tojson)"' >&2 || true
   kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
   kubectl -n "$NAMESPACE" describe pods >&2 || true
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/name=olorin --tail=200 >&2 || true
   kubectl -n "$DEMO_NAMESPACE" get deployments,pods,events -o wide >&2 || true
   kubectl -n "$DEMO_NAMESPACE" logs deploy/demo-backend --tail=50 >&2 || true
+  kubectl -n "$DEMO_NAMESPACE" get pods -l "app=$CRASHER" -o json 2>/dev/null |
+    jq -c '.items[] | {pod: .metadata.name, containers: [.status.containerStatuses[]? | {restartCount, state}]}' >&2 || true
   kubectl -n "$DEMO_NAMESPACE" logs -l app=demo-advisor --tail=50 >&2 || true
   kubectl -n "$DEMO_NAMESPACE" logs -l app=demo-advisor --tail=50 --previous >&2 2>/dev/null || true
   kubectl -n "$MONITORING_NAMESPACE" get deployments,pods,events -o wide >&2 || true
@@ -259,35 +298,36 @@ wait_symptoms() {
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # alert STATUS STARTS_AT [ENDS_AT]: posts one Grafana-shaped delivery (the
-# structure of testdata/grafana/firing.json) for the demo alert's series and
-# expects 200.
+# structure of testdata/grafana/firing.json) for the current series
+# (ALERT_NAME, ALERT_SERVICE, ALERT_RULE, FINGERPRINT) and expects 200.
 alert() {
   local status=$1 starts=$2 ends=${3:-0001-01-01T00:00:00Z}
-  local file="$WORK/alert-$status-${starts//:/}.json"
+  local file="$WORK/alert-$ALERT_NAME-$status-${starts//:/}.json"
   jq -n --arg status "$status" --arg starts "$starts" --arg ends "$ends" \
-    --arg fp "$FINGERPRINT" --arg service "$SERVICE" '
-    {alertname: "OldestMessageAgeHigh", service: $service, environment: "staging"} as $labels
+    --arg fp "$FINGERPRINT" --arg service "$ALERT_SERVICE" --arg name "$ALERT_NAME" --arg rule "$ALERT_RULE" '
+    {alertname: $name, service: $service, environment: "staging"} as $labels
     | {
         receiver: "olorin", status: $status,
         alerts: [{
           status: $status, labels: $labels,
           annotations: {summary: "demo acceptance run"},
           startsAt: $starts, endsAt: $ends,
-          generatorURL: "http://localhost:3000/alerting/grafana/demo-age/view?orgId=1",
+          generatorURL: "http://localhost:3000/alerting/grafana/\($rule)/view?orgId=1",
           fingerprint: $fp, silenceURL: "", dashboardURL: "", panelURL: "",
-          ruleUID: "demo-age", values: {A: 1, C: 1}, valueString: "", orgId: 1
+          ruleUID: $rule, values: {A: 1, C: 1}, valueString: "", orgId: 1
         }],
-        groupLabels: {alertname: "OldestMessageAgeHigh"},
+        groupLabels: {alertname: $name},
         commonLabels: $labels, commonAnnotations: {summary: "demo acceptance run"},
         externalURL: "http://localhost:3000/", appVersion: "13.3.2", version: "1",
-        groupKey: "{}:{alertname=\"OldestMessageAgeHigh\"}", truncatedAlerts: 0,
-        orgId: 1, title: "OldestMessageAgeHigh", state: "alerting", message: ""
+        groupKey: "{}:{alertname=\"\($name)\"}", truncatedAlerts: 0,
+        orgId: 1, title: $name, state: "alerting", message: ""
       }' >"$file"
   kill -0 "$PF_PID" 2>/dev/null || start_pf
   expect_post "$file" "$TOKEN" 200
 }
 
-# firing_incident prints the name of the one Firing Incident of the series.
+# firing_incident prints the name of the one Firing Incident of the current
+# series.
 firing_incident() {
   kubectl -n "$NAMESPACE" get incidents.olorin.io \
     -l "olorin.io/fingerprint=$FINGERPRINT" \
@@ -375,13 +415,14 @@ advice_state() {
   fail "scenario $SCEN: want advice state $*, have $(advice_summary)"
 }
 
-# cited_available: every record a hypothesis cites is an available record of
-# the investigation or of the assessment's own reads.
+# cited_available: every record a hypothesis, or an explanation an agent
+# rules out, cites is an available record of the investigation, of triage or
+# of the assessment's own reads, or an available log excerpt.
 cited_available() {
   local bad
-  bad="$(inv '([.evidence[]?, .advice.reads[]?] | map(select(.state == "available") | .id)) as $ok
-    | [.advice.hypotheses[]?.evidence[] | select(. as $id | $ok | any(. == $id) | not)] | unique | join(" ")')"
-  [ -z "$bad" ] || fail "scenario $SCEN: hypotheses cite records that are not available: $bad; $(advice_summary)"
+  bad="$(inv '([.evidence[]?, .triage.records[]?, .triage.logs[]?, .advice.reads[]?] | map(select(.state == "available") | .id)) as $ok
+    | [(.advice.hypotheses[]?, .advice.ruledOut[]?) | .evidence[] | select(. as $id | $ok | any(. == $id) | not)] | unique | join(" ")')"
+  [ -z "$bad" ] || fail "scenario $SCEN: the assessment cites records that are not available: $bad; $(advice_summary)"
   ok "every record the assessment cites is available"
 }
 
@@ -405,15 +446,156 @@ hypothesized() {
   ok "the assessment holds at least one hypothesis"
 }
 
-# assessment_shown: the brief has the assessment's header and every stored
-# hypothesis.
+# assessment_shown [HEADING]: the brief has the assessment's header (HEADING
+# for an agent's) and every stored hypothesis.
 assessment_shown() {
-  grep -qxF "Model assessment ($ADV_MODEL; not verified, may be wrong):" "$WORK/brief.out" ||
+  grep -qxF "${1:-Model assessment ($ADV_MODEL; not verified, may be wrong):}" "$WORK/brief.out" ||
     fail "the brief has no model assessment header: $(cat "$WORK/brief.out")"
   local text
   while IFS= read -r text; do
     grep -qF -- "- $text [" "$WORK/brief.out" || fail "the brief does not show the hypothesis '$text': $(cat "$WORK/brief.out")"
   done < <(inv '.advice.hypotheses[]?.text')
+}
+
+# --- scenario E: triage and the agent -----------------------------------------
+AGENT_HEADING="Model assessment by the agent ($ADV_MODEL; not verified, may be wrong):"
+LOG_HEADING="Log excerpts (text from the workload; untrusted, not verified):"
+# What the crasher logs when its start-up fails (internal/demo): the words
+# every check of the log excerpt looks for.
+LOG_WORDS="cannot start"
+# The sentences of the findings E must show (internal/triage).
+FINDING_SENTENCES=(
+  "Containers are restarting in a crash loop."
+  "Fewer replicas are ready than desired."
+  "A rollout started during the evidence window."
+)
+
+# phases RESOLVED: the incident phases with one Firing and RESOLVED Resolved.
+phases() {
+  local out=Firing i
+  for ((i = 0; i < $1; i++)); do out+=",Resolved"; done
+  printf '%s' "$out"
+}
+
+# read_investigation keeps $INC's stored investigation in
+# $WORK/investigation.json, as await_advice does once the assessment is there.
+read_investigation() {
+  kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" -o json |
+    jq '.status.investigation' >"$WORK/investigation.json" || fail "cannot read the investigation of $INC"
+}
+
+# crash_looping: every pod of the crasher that is not being deleted (at least
+# one) has its container in the kubelet's restart back-off after three
+# restarts or more: the failing rollout has replaced the healthy pod and the
+# container is between a crash and its restart. The kubelet shows that as
+# "terminated" for most of the back-off and as "waiting, CrashLoopBackOff"
+# only late in it; the operator's triage takes both for the crash loop.
+crash_looping() {
+  kubectl -n "$DEMO_NAMESPACE" get pods -l "app=$CRASHER" -o json |
+    jq -e '[.items[] | select(.metadata.deletionTimestamp == null)] | length >= 1 and
+      all(.[]; (.status.containerStatuses // []) | length >= 1 and
+        all(.[]; .restartCount >= 3 and (.state.waiting.reason == "CrashLoopBackOff" or .state.terminated != null)))' >/dev/null
+}
+
+# triage_found: the stored triage findings include the crash loop, the
+# replicas that are not ready and the rollout.
+triage_found() {
+  local kind have
+  have="$(inv '[.triage.findings[]?.kind] | join(" ")')"
+  for kind in CrashLoop ReplicasNotReady RolloutInWindow; do
+    inv -e --arg k "$kind" 'any(.triage.findings[]?; .kind == $k)' >/dev/null ||
+      fail "scenario $SCEN: the triage findings lack $kind, have '$have'; triage records: $(inv -c '[.triage.records[]? | "\(.id) \(.queryID) \(.state)"]')"
+  done
+  ok "the triage findings include CrashLoop, ReplicasNotReady and RolloutInWindow ($have)"
+}
+
+# excerpt_kept: the log excerpt L1 is available and one of its patterns holds
+# the crasher's last words.
+excerpt_kept() {
+  inv -e --arg w "$LOG_WORDS" 'any(.triage.logs[]?; .id == "L1" and .state == "available"
+      and any(.patterns[]?; .sample | contains($w)))' >/dev/null ||
+    fail "scenario $SCEN: no available log excerpt L1 with a pattern containing '$LOG_WORDS': $(inv -c '.triage.logs // []')"
+  ok "the log excerpt L1 is available and holds a pattern containing '$LOG_WORDS'"
+}
+
+# agent_assessed: the stored assessment is an agent's, Complete, and every
+# hypothesis states a confidence.
+agent_assessed() {
+  [ "$(inv '.advice.mode // ""')" = agent ] ||
+    fail "scenario $SCEN: the assessment's mode is '$(inv '.advice.mode // ""')', want agent; $(advice_summary)"
+  advice_state Complete
+  hypothesized
+  inv -e 'all(.advice.hypotheses[]; .confidence == "low" or .confidence == "medium" or .confidence == "high")' >/dev/null ||
+    fail "scenario $SCEN: a hypothesis has no known confidence: $(inv -c '.advice.hypotheses')"
+  ok "the assessment is the agent's, Complete after $(inv '.advice.rounds // 0') round(s), every hypothesis with a confidence"
+}
+
+# recorded_agent RECORDING: with demo-advisor, the agent's stored assessment
+# is the recorded one: the reads the model chose, round by round, and its
+# conclusion (hypotheses with text, cited records and confidence, and what it
+# ruled out). Not checked against a live model.
+recorded_agent() {
+  [ -z "$LIVE" ] || return 0
+  local want got
+  want="$(jq -c -s '[.[].response.choices[0].message.content | fromjson | .reads[]]' "$RECORDINGS/$1".plan-*.json)" ||
+    fail "cannot read the plan recordings of $1 in $RECORDINGS"
+  got="$(jq -c '[.advice.reads[]? | select(.requestedBy == "model") | .queryID]' "$WORK/investigation.json")"
+  [ "$got" = "$want" ] || fail "scenario $SCEN: the model's stored reads are $got, want the recorded $want"
+  want="$(jq -c '.response.choices[0].message.content | fromjson
+    | {hypotheses: (.hypotheses | map({text, evidence, confidence})), ruledOut: (.ruledOut | map({text, evidence}))}' \
+    "$RECORDINGS/$1.conclude.json")" || fail "cannot read $RECORDINGS/$1.conclude.json"
+  got="$(jq -c '.advice | {hypotheses: [.hypotheses[]? | {text, evidence, confidence}], ruledOut: [.ruledOut[]? | {text, evidence}]}' \
+    "$WORK/investigation.json")"
+  [ "$got" = "$want" ] || fail "scenario $SCEN: the stored conclusion is $got, want the recorded $want"
+  ok "the stored reads and conclusion are the recorded answers $1"
+}
+
+# section FILE HEADING: the lines of a Markdown file under the second-level
+# HEADING, up to the next one.
+section() {
+  awk -v h="## $2" '$0 == h { in_section = 1; next } in_section && /^## / { exit } in_section' "$1"
+}
+
+# mcp_exchange: `olorin mcp` in the operator pod answers an initialize and a
+# tools/list request over stdin and stdout and lists its four tools. Stdin is
+# a FIFO held open until the second answer has been read: a server whose
+# stdin ends may stop before it has answered.
+MCP_PID=""
+mcp_answered() { jq -e --argjson id "$1" 'select(.id == $id)' "$WORK/mcp.out" >/dev/null 2>&1; }
+mcp_await() {
+  local deadline=$((SECONDS + 60))
+  until mcp_answered "$1"; do
+    kill -0 "$MCP_PID" 2>/dev/null ||
+      fail "scenario $SCEN: olorin mcp ended before it answered request $1: $(cat "$WORK/mcp.out" "$WORK/mcp.err")"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "scenario $SCEN: olorin mcp did not answer request $1 within 60s: $(cat "$WORK/mcp.out" "$WORK/mcp.err")"
+    sleep 1
+  done
+}
+mcp_exchange() {
+  local tools
+  mkfifo "$WORK/mcp.in"
+  : >"$WORK/mcp.out"
+  kubectl -n "$NAMESPACE" exec -i "deploy/$RELEASE" -- /olorin mcp <"$WORK/mcp.in" >"$WORK/mcp.out" 2>"$WORK/mcp.err" &
+  MCP_PID=$!
+  exec 9>"$WORK/mcp.in"
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo-e2e","version":"0"}}}' >&9
+  mcp_await 1
+  jq -e 'select(.id == 1) | .result.serverInfo.name and .result.capabilities.tools' "$WORK/mcp.out" >/dev/null ||
+    fail "scenario $SCEN: olorin mcp's answer to initialize names no server or no tools capability: $(cat "$WORK/mcp.out")"
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' >&9
+  mcp_await 2
+  exec 9>&-
+  wait "$MCP_PID" 2>/dev/null || true
+  MCP_PID=""
+  tools="$(jq -r 'select(.id == 2) | [.result.tools[].name] | sort | join(" ")' "$WORK/mcp.out")"
+  [ "$tools" = "get_incident get_incident_brief get_incident_report list_incidents" ] ||
+    fail "scenario $SCEN: olorin mcp lists the tools '$tools', want get_incident, get_incident_brief, get_incident_report and list_incidents: $(cat "$WORK/mcp.out")"
+  # Nothing but protocol goes to stdout: every line is a JSON-RPC message.
+  jq -e -s 'length >= 2 and all(.[]; .jsonrpc == "2.0")' "$WORK/mcp.out" >/dev/null ||
+    fail "scenario $SCEN: olorin mcp wrote something that is not JSON-RPC to stdout: $(cat "$WORK/mcp.out")"
+  ok "olorin mcp answers initialize and tools/list over stdin and stdout and lists its four tools"
 }
 
 # playbook_read: the assessment's first read is the operator's read of the
@@ -573,6 +755,27 @@ slack_c() {
   done
 }
 slack_d() { has_line '^Model assessment: not available \('; }
+# E's message shows the findings as sentences and the agent's assessment, and
+# nothing of the log: none of the stored samples, and, with the recorded
+# answers (whose text is known not to quote the log), not its words either.
+slack_e() {
+  has_exact 'Workload findings:' || return 1
+  local sentence all sample
+  for sentence in "${FINDING_SENTENCES[@]}"; do
+    has_line "^- ${sentence//./\\.}" || return 1
+  done
+  has_exact "$AGENT_HEADING" || return 1
+  # Every string of the message, not only the text of its blocks.
+  all="$(msg "$SLACK_TS" '[.. | strings] | join("\n")')"
+  while IFS= read -r sample; do
+    [ -n "$sample" ] || continue
+    ! grep -qF -- "$sample" <<<"$all" || { WHY="it holds the log sample '$sample': $TEXT"; return 1; }
+  done < <(inv '.triage.logs[]?.patterns[]?.sample')
+  if [ -z "$LIVE" ]; then
+    ! grep -qF -- "$LOG_WORDS" <<<"$all" || { WHY="it holds log text ('$LOG_WORDS'): $TEXT"; return 1; }
+  fi
+  ! grep -qF -- "$LOG_HEADING" <<<"$all" || { WHY="it holds the log excerpts' heading: $TEXT"; return 1; }
+}
 
 # slack_settled: the fake's call count is the same on two polls 5 s apart.
 slack_settled() {
@@ -705,11 +908,17 @@ config:
       cluster: demo
       environment: staging
       serviceLabel: service
-      services: [{name: $SERVICE, namespace: $DEMO_NAMESPACE, deployment: $DEPLOYMENT}]
+      services:
+        - {name: $SERVICE, namespace: $DEMO_NAMESPACE, deployment: $DEPLOYMENT}
+        - {name: $CRASHER, namespace: $DEMO_NAMESPACE}
       storedLabels: [alertname, service]
   evidence:
     prometheus:
       url: http://prometheus.$MONITORING_NAMESPACE.svc:9090
+  triage:
+    enabled: true
+    logs:
+      enabled: true
   advisor:
     url: $(jq -n --arg v "$ADV_URL" '$v')
     model: $(jq -n --arg v "$ADV_MODEL" '$v')
@@ -728,14 +937,15 @@ fi
   echo "    tokenFile: /etc/olorin/slack/token"
   [ -n "$SLACK_REAL" ] || echo "    apiURL: http://demo-slack.$DEMO_NAMESPACE.svc:8080"
 } >>"$WORK/values.yaml"
-helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
-  -f "$WORK/values.yaml" \
-  --set-file "knowledge.queries=$KNOWLEDGE/queries.yaml" \
-  --set-file "knowledge.playbooks.${PLAYBOOK//./\\.}=$KNOWLEDGE/playbooks/$PLAYBOOK" \
-  --wait --timeout 180s ||
+# Scenario E upgrades the release with the same arguments and one more file.
+HELM_ARGS=("$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE"
+  -f "$WORK/values.yaml"
+  --set-file "knowledge.queries=$KNOWLEDGE/queries.yaml"
+  --set-file "knowledge.playbooks.${PLAYBOOK//./\\.}=$KNOWLEDGE/playbooks/$PLAYBOOK")
+helm install "${HELM_ARGS[@]}" --wait --timeout 180s ||
   fail "helm install"
 
-DEMO_DEPLOYMENTS="demo-backend demo-worker demo-producer demo-reporting demo-slack"
+DEMO_DEPLOYMENTS="demo-backend demo-worker demo-producer demo-reporting demo-slack $CRASHER"
 [ "$BREAK" = advice ] || DEMO_DEPLOYMENTS+=" demo-advisor"
 for d in $DEMO_DEPLOYMENTS; do
   kubectl -n "$DEMO_NAMESPACE" rollout status "deployment/$d" --timeout=180s ||
@@ -763,6 +973,8 @@ elif [ "$BREAK" = advice ]; then
 else
   ok "the Advisor uses demo-advisor's recorded answers"
 fi
+[ "$BREAK" != triage ] ||
+  echo "DEMO_E2E_BREAK=triage: scenario E will not roll out the failing $CRASHER; E must fail on the triage findings"
 start_pf
 # The catalogue entries the model may choose besides the playbook's.
 wait_symptoms 120 "database.pool_connections_in_use finite" "worker.busy_workers finite"
@@ -926,6 +1138,8 @@ cited_available
 recorded c-prometheus-down
 ok "advice $(inv '.advice.state'); it rests on no record that is not available"
 INC_C=$INC
+INC_LAST=$INC
+RESOLVED=2
 slack_closed "$INC_B"
 slack_message "listing every Prometheus record under Missing evidence" slack_c
 DUR_C=$((SECONDS - T))
@@ -971,9 +1185,163 @@ else
   ok "the brief says the model assessment is not available"
   slack_closed "$INC_C"
   slack_message "saying the model assessment is not available" slack_d
+  INC_LAST=$INC
+  RESOLVED=3
   DUR_D="$((SECONDS - T))s"
 fi
 echo "=== Scenario D: ${DUR_D} ==="
+
+# --- E: a bad rollout, no playbook ---------------------------------------------
+echo "=== Scenario E: a bad rollout, no playbook ==="
+T=$SECONDS
+SCEN=E
+# The worker's episode ends first, so that triage finds no other incident
+# firing when it looks at the crasher.
+RESOLVED=$((RESOLVED + 1))
+resolve "$(phases "$RESOLVED" | cut -d, -f2-)"
+# What the scenarios before left stopped: demo-advisor after D, Prometheus
+# after C when D was skipped.
+kubectl -n "$MONITORING_NAMESPACE" scale deployment/prometheus --replicas=1
+kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus --timeout=180s ||
+  fail "Prometheus did not come back"
+if [ -z "$LIVE" ]; then
+  kubectl -n "$DEMO_NAMESPACE" scale deployment/demo-advisor --replicas=1
+  kubectl -n "$DEMO_NAMESPACE" rollout status deployment/demo-advisor --timeout=120s ||
+    fail "demo-advisor did not come back"
+fi
+# The agent: three rounds, six reads in all, and the log excerpts shown to
+# the model. The upgrade changes the configuration, so both pods roll.
+{
+  echo "config:"
+  echo "  advisor:"
+  echo "    agent:"
+  echo "      enabled: true"
+  echo "      maxRounds: 3"
+  echo "      maxReads: 6"
+  echo "      logs: true"
+  [ -z "${ADVISOR_REASONING_AGENT:-}" ] ||
+    echo "      reasoning: $(jq -n --arg v "$ADVISOR_REASONING_AGENT" '$v')"
+} >"$WORK/values-agent.yaml"
+stop_pf
+helm upgrade "${HELM_ARGS[@]}" -f "$WORK/values-agent.yaml" --wait --timeout 180s ||
+  fail "helm upgrade with config.advisor.agent"
+kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE" --timeout=120s ||
+  fail "the operator did not roll out with the agent enabled"
+kubectl -n "$NAMESPACE" rollout status "deployment/$RELEASE-slack" --timeout=120s ||
+  fail "the Slack process did not roll out again"
+CONFIG="$(kubectl -n "$NAMESPACE" get configmap "$RELEASE" -o jsonpath='{.data.config\.yaml}')" ||
+  fail "cannot read the operator's configuration"
+grep -q '^ *maxRounds: 3$' <<<"$CONFIG" ||
+  fail "the operator's configuration has no agent block after the upgrade: $CONFIG"
+ok "the release is upgraded with config.advisor.agent and the operator is ready again"
+start_pf
+# With logs enabled the ServiceAccount may read a container's log in the
+# service namespace (make e2e checks that it may not without).
+answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i get pods --subresource=log \
+  --as "system:serviceaccount:$NAMESPACE:$RELEASE" || true)"
+[ "$answer" = yes ] || fail "the operator's ServiceAccount cannot get pods/log in $DEMO_NAMESPACE: can-i answered '$answer'"
+# The catalogue entries the agent may read about the namespace must be
+# measured, as when the recorded answers were made; the worker's own two
+# (busy ratio, busy workers) have no series for another service.
+wait_symptoms 300 "queue.oldest_message_age finite" "queue.enqueue_rate finite" "queue.dequeue_rate finite" \
+  "database.connection_wait_p95 finite" "database.connection_headroom finite" "database.pool_connections_in_use finite"
+if [ "$BREAK" = triage ]; then
+  echo "DEMO_E2E_BREAK=triage: $CRASHER stays healthy; E must fail on the triage findings"
+else
+  kubectl -n "$DEMO_NAMESPACE" set env "deployment/$CRASHER" DEMO_FAIL=DATABASE_URL
+  wait_for "the container of $CRASHER to be in the restart back-off after at least 3 restarts" 300 crash_looping
+  ok "$CRASHER is rolled out without DATABASE_URL: its container is in the restart back-off after at least 3 restarts"
+fi
+ALERT_NAME=$CRASHER_ALERT
+ALERT_SERVICE=$CRASHER
+ALERT_RULE=$CRASHER_RULE
+FINGERPRINT=$CRASHER_FINGERPRINT
+fire "$(phases "$RESOLVED")"
+[ "$(investigation .outcome)" = NoProcedure ] ||
+  fail "scenario E: outcome is '$(investigation .outcome)', want NoProcedure; $(decision)"
+[ -z "$RECORDS" ] || fail "scenario E: an investigation without a playbook holds playbook evidence: $RECORDS"
+ok "outcome NoProcedure: no playbook matches $CRASHER_ALERT"
+read_investigation
+triage_found
+excerpt_kept
+await_advice
+agent_assessed
+cited_available
+recorded_agent "$CRASHER_RECORDING"
+brief
+brief_has '^Workload findings:$'
+for sentence in "${FINDING_SENTENCES[@]}"; do
+  grep -qF -- "- $sentence " "$WORK/brief.out" ||
+    fail "the brief does not show the finding '$sentence' with what was measured: $(cat "$WORK/brief.out")"
+done
+assessment_shown "$AGENT_HEADING"
+grep -qxF "$LOG_HEADING" "$WORK/brief.out" ||
+  fail "the brief has no log excerpt heading: $(cat "$WORK/brief.out")"
+awk -v h="$LOG_HEADING" '$0 == h { in_section = 1; next } in_section' "$WORK/brief.out" >"$WORK/brief-logs.out"
+grep -qF -- "$LOG_WORDS" "$WORK/brief-logs.out" ||
+  fail "the brief shows no log line with '$LOG_WORDS' under the log excerpt heading: $(cat "$WORK/brief.out")"
+brief_lacks 'Proposed change'
+ok "the brief shows the workload findings, the agent's assessment and the log excerpt under its heading; no change proposed"
+slack_closed "$INC_LAST"
+slack_message "with the findings and the agent's assessment, and no log text" slack_e
+
+# `olorin report`: Markdown with the findings and, under the heading that
+# says what it is, the log excerpt.
+kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin report "$INC" >"$WORK/report.out" 2>"$WORK/report.err" ||
+  fail "olorin report exited non-zero: $(cat "$WORK/report.err")"
+IFS= read -r TITLE <"$WORK/report.out" || true
+[[ "$TITLE" == "# "?* ]] ||
+  fail "olorin report does not start with a Markdown heading: $(head -n5 "$WORK/report.out")"
+section "$WORK/report.out" "Workload findings" >"$WORK/report-findings.out"
+for sentence in "${FINDING_SENTENCES[@]}"; do
+  grep -qF -- "${sentence%.}" "$WORK/report-findings.out" ||
+    fail "olorin report does not show the finding '$sentence' under Workload findings: $(cat "$WORK/report.out")"
+done
+section "$WORK/report.out" "Log excerpts (untrusted output of the workload, not verified)" >"$WORK/report-logs.out"
+grep -q '^### .*L1' "$WORK/report-logs.out" && grep -qF -- "$LOG_WORDS" "$WORK/report-logs.out" ||
+  fail "olorin report does not show the log excerpt L1 with '$LOG_WORDS' under its untrusted heading: $(cat "$WORK/report.out")"
+sed "s/^/  | /" "$WORK/report.out"
+ok "olorin report prints Markdown with the findings and the log excerpt under its untrusted heading"
+
+# `olorin ask`: one question over the stored investigation. Asked once the
+# assessment is stored, so the model is shown the records it was shown then.
+# The question is passed as the words a person would type.
+# shellcheck disable=SC2086
+kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin ask "$INC" --config /etc/olorin/config/config.yaml \
+  $QUESTION >"$WORK/ask.out" 2>"$WORK/ask.err" ||
+  fail "olorin ask exited non-zero: $(cat "$WORK/ask.err")"
+grep -qxF "Question: $QUESTION" "$WORK/ask.out" &&
+  grep -qxF "Answer ($ADV_MODEL; not verified, may be wrong):" "$WORK/ask.out" ||
+  fail "olorin ask does not print the question and an answer labelled as not verified: $(cat "$WORK/ask.out")"
+if [ -z "$LIVE" ]; then
+  want="$(jq -r '.response.choices[0].message.content | fromjson | .answer' "$RECORDINGS/$CRASHER_RECORDING.answer.json")" &&
+    [ -n "$want" ] || fail "cannot read $RECORDINGS/$CRASHER_RECORDING.answer.json"
+  grep -qF -- "$want" "$WORK/ask.out" ||
+    fail "olorin ask does not print the recorded answer '$want': $(cat "$WORK/ask.out")"
+fi
+sed "s/^/  | /" "$WORK/ask.out"
+ok "olorin ask prints an answer labelled as not verified$([ -n "$LIVE" ] || echo ", the recorded one")"
+
+mcp_exchange
+
+# `olorin reinvestigate`: the operator investigates again, replaces the
+# stored investigation and the agent assesses the new one.
+kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin reinvestigate "$INC" >"$WORK/reinvestigate.out" 2>"$WORK/reinvestigate.err" ||
+  fail "olorin reinvestigate exited non-zero: $(cat "$WORK/reinvestigate.err")"
+second_run() { [ "$(investigation .run)" = 2 ]; }
+wait_for "status.investigation.run 2 on $INC" 90 second_run
+ok "olorin reinvestigate: status.investigation.run is 2"
+read_investigation
+triage_found
+excerpt_kept
+await_advice
+[ "$(inv '.run')" = 2 ] || fail "scenario E: the assessment is stored in run '$(inv '.run')', want 2"
+agent_assessed
+cited_available
+recorded_agent "$CRASHER_RECORDING"
+ok "the second investigation holds the findings, the log excerpt and an agent's assessment again"
+DUR_E=$((SECONDS - T))
+echo "=== Scenario E passed in ${DUR_E}s ==="
 
 
 # --- the Slack process restarts --------------------------------------------------
@@ -988,7 +1356,7 @@ else
 fi
 echo "=== The Slack process restarts: ${DUR_R} ==="
 
-echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, restart ${DUR_R}, total $((SECONDS - RUN_START))s)"
+echo "demo-e2e: passed (A ${DUR_A}s, B ${DUR_B}s, C ${DUR_C}s, D ${DUR_D}, E ${DUR_E}s, restart ${DUR_R}, total $((SECONDS - RUN_START))s)"
 
 if [ -n "${DEMO_E2E_THEN:-}" ]; then
   echo "=== $DEMO_E2E_THEN ==="

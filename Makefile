@@ -44,21 +44,33 @@ chart-lint:
 	helm lint charts/olorin --set tokens.existingSecret=olorin-tokens
 
 # Cluster smoke test: builds the image, creates a throw-away kind cluster with
-# its own kubeconfig, installs the chart and posts the captured payloads.
-# Needs Docker, helm and kubectl; kind runs through `go run`. Not part of
-# `make test`. The cluster is deleted on exit.
+# its own kubeconfig, installs the chart with triage switched on (logs off)
+# and posts the captured payloads. Besides the Incidents and the first one's
+# investigation it checks the stored triage records, `olorin report`, a
+# second investigation asked for with `olorin reinvestigate`, and what the
+# ServiceAccount may do: the lists triage makes in the service namespace, no
+# log, no Secret, nothing cluster-wide. Needs Docker, helm and kubectl; kind
+# runs through `go run`. Not part of `make test`. The cluster is deleted on
+# exit.
 e2e: image
 	hack/e2e.sh
 
 # Acceptance run of the demo: builds both images, creates a throw-away kind
 # cluster with its own kubeconfig, runs the demo workload, Prometheus and the
 # replay of recorded model answers and a fake of Slack's API, installs the
-# chart with the demo knowledge, the Advisor and the Slack process, and checks
-# the operator's conclusion, the model assessment and the Slack message in
-# four scenarios, then that a restart of the Slack process posts nothing
-# again. Needs Docker, helm, kubectl, curl and jq;
-# kind runs through `go run`. The cluster is deleted on exit unless
-# KEEP_CLUSTER=1.
+# chart with the demo knowledge, the Advisor, triage with log excerpts and
+# the Slack process, and checks the operator's conclusion, the model
+# assessment and the Slack message in four scenarios with a playbook (A to
+# D). A fifth (E) has none: the release is upgraded with the agent, a
+# workload is rolled out into a crash loop, and the run checks the triage
+# findings, the log excerpt, the agent's assessment (replayed from recordings
+# of a real model), the brief, the Slack message, `olorin report`,
+# `olorin ask`, a second investigation by `olorin reinvestigate` and
+# `olorin mcp`. Last, a restart of the Slack process must post nothing again.
+# Needs Docker, helm, kubectl, curl and jq; kind runs through `go run`. The
+# cluster is deleted on exit unless KEEP_CLUSTER=1. DEMO_E2E_BREAK=action,
+# advice, slack or triage makes the run fail on purpose (the first three at
+# A, triage at E).
 demo-e2e: image demo-image
 	hack/demo-e2e.sh
 
