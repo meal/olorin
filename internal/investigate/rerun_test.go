@@ -339,8 +339,9 @@ func TestReinvestigateNotFiring(t *testing.T) {
 
 // TestReinvestigateRacesTheAssessment: the advice controller writes the
 // assessment of run one while run two's reads are under way. The re-run's
-// write is refused as a conflict, the run is made again, and the stored
-// second investigation carries no assessment of the first.
+// write is refused as a conflict and offered again, without making the reads
+// again, into the Incident as it is now; the stored second investigation
+// carries no assessment of the first.
 func TestReinvestigateRacesTheAssessment(t *testing.T) {
 	h := newHarness(t)
 	var mu sync.Mutex
@@ -394,8 +395,8 @@ func TestReinvestigateRacesTheAssessment(t *testing.T) {
 	if patches != 2 {
 		t.Errorf("re-run status patches = %d, want 2 (a conflict, then the write)", patches)
 	}
-	if got := h.kube.callCount() - calls; got != 2 {
-		t.Errorf("kubernetes calls for the re-run = %d, want 2 (the run was made again)", got)
+	if got := h.kube.callCount() - calls; got != 1 {
+		t.Errorf("kubernetes calls for the re-run = %d, want 1 (the reads are not made again)", got)
 	}
 	eventually(t, "the re-run's metrics", func() string {
 		if got := h.reruns(rerunStarted); got != 1 {
@@ -651,6 +652,164 @@ func TestOldCRDDropsNewFields(t *testing.T) {
 		}
 		if got := testutil.ToFloat64(plain.Metrics.reruns.WithLabelValues(rerunStarted)); got != 2 {
 			t.Errorf("reruns{started} = %v, want 2", got)
+		}
+	})
+}
+
+// meanwhile makes the investigation controller's client run during before
+// each of its real status writes of a re-run (a dry run is no write), with
+// the number of that write: another writer getting in between the
+// controller's read and its write. It returns the number of such writes.
+func (h *harness) meanwhile(during func(write int, name string)) func() int {
+	var mu sync.Mutex
+	writes := 0
+	h.client = func(c client.WithWatch) client.Client {
+		return interceptor.NewClient(c, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+				inc := obj.(*v1alpha1.Incident)
+				var o client.SubResourcePatchOptions
+				o.ApplyOptions(opts)
+				if len(o.DryRun) == 0 && inc.Status.Investigation != nil && inc.Status.Investigation.Run > 1 {
+					mu.Lock()
+					writes++
+					n := writes
+					mu.Unlock()
+					during(n, inc.Name)
+				}
+				return c.SubResource(sub).Patch(ctx, obj, p, opts...)
+			},
+		})
+	}
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return writes
+	}
+}
+
+// settle waits until the lifecycle controller has answered the last spec
+// change of the named incident with its own status write, so that a test
+// knows how many writes got in front of the investigation controller's.
+func (h *harness) settle(name string) {
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if inc := h.get(name); inc.Status.ObservedGeneration == inc.Generation {
+			return
+		}
+	}
+	h.t.Errorf("the lifecycle controller did not observe the spec change of %s", name)
+}
+
+// TestRerunConflictKeepsTheRun: a write to the Incident while a re-run reads
+// (a webhook delivery updates spec.lastReceivedAt on every one) makes the
+// re-run's write a conflict. The finished run is then written into the
+// Incident as it is now; its reads are not made again, however many
+// deliveries arrive. A reconcile gives up after replaceWrites conflicts in a
+// row and is retried with backoff.
+func TestRerunConflictKeepsTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		conflicts int // how many of the first writes another writer gets in front of
+		runs      int // how often the reads are made
+	}{
+		{"one delivery", 1, 1},
+		{"a delivery before every write but the last of the reconcile", replaceWrites - 1, 1},
+		{"more deliveries than one reconcile offers writes", replaceWrites + 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			writes := h.meanwhile(func(n int, name string) {
+				if n <= tc.conflicts {
+					at := metav1.NewTime(clockStart.Add(time.Duration(n) * time.Second))
+					h.updateSpec(name, func(s *v1alpha1.IncidentSpec) { s.LastReceivedAt = at })
+					h.settle(name)
+				}
+			})
+			h.start()
+			h.create("inc-delivered")
+			h.await("inc-delivered")
+			perRun := h.prom.callCount() + h.kube.callCount()
+			h.annotate("inc-delivered", "r1")
+			h.awaitRun("inc-delivered", 2, "r1")
+
+			if got := h.prom.callCount() + h.kube.callCount() - perRun; got != tc.runs*perRun {
+				t.Errorf("reads for the re-run = %d, want %d (%d runs of %d)", got, tc.runs*perRun, tc.runs, perRun)
+			}
+			if got := writes(); got != tc.conflicts+1 {
+				t.Errorf("re-run status patches = %d, want %d conflicts and the write", got, tc.conflicts)
+			}
+			eventually(t, "the re-run's metrics", func() string {
+				if got := h.reruns(rerunStarted); got != 1 {
+					return fmt.Sprintf("reruns{started} = %v, want 1", got)
+				}
+				return ""
+			})
+			if got := h.written(); got != 2 {
+				t.Errorf("investigations counted = %v, want 2 (a refused write is not one)", got)
+			}
+		})
+	}
+}
+
+// TestRerunConflictDropsARunNobodyWants: the conflicting write changed what
+// the Incident asks for. The finished run is not written: another request is
+// answered by a run of its own, and a resolved Incident keeps the
+// investigation it has.
+func TestRerunConflictDropsARunNobodyWants(t *testing.T) {
+	t.Run("another request", func(t *testing.T) {
+		h := newHarness(t)
+		writes := h.meanwhile(func(n int, name string) {
+			if n == 1 {
+				h.annotate(name, "r2")
+			}
+		})
+		h.start()
+		h.create("inc-asked-again")
+		h.await("inc-asked-again")
+		calls := h.kube.callCount()
+		h.annotate("inc-asked-again", "r1")
+		h.awaitRun("inc-asked-again", 2, "r2")
+		if got := h.kube.callCount() - calls; got != 2 {
+			t.Errorf("kubernetes calls for the re-runs = %d, want 2 (one run for each request)", got)
+		}
+		if got := writes(); got != 2 {
+			t.Errorf("re-run status patches = %d, want 2 (a conflict, then the write)", got)
+		}
+		// The metric follows the write.
+		eventually(t, "the re-run's metrics", func() string {
+			if got := h.written(); got != 2 {
+				return fmt.Sprintf("investigations counted = %v, want 2", got)
+			}
+			return ""
+		})
+	})
+	t.Run("resolved", func(t *testing.T) {
+		h := newHarness(t)
+		writes := h.meanwhile(func(_ int, name string) {
+			h.resolve(name)
+			h.settle(name)
+		})
+		h.start()
+		h.create("inc-resolved-meanwhile")
+		h.await("inc-resolved-meanwhile")
+		calls := h.kube.callCount()
+		h.annotate("inc-resolved-meanwhile", "r1")
+		eventually(t, "the refused write", func() string {
+			if writes() == 0 {
+				return "no re-run was offered yet"
+			}
+			return ""
+		})
+		steady(t, time.Second, func() string {
+			if inv := h.get("inc-resolved-meanwhile").Status.Investigation; RunOf(inv) != 1 || inv.Request != "" {
+				return fmt.Sprintf("stored run %d, request %q; want the first investigation", RunOf(inv), inv.Request)
+			}
+			return ""
+		})
+		if got := writes(); got != 1 {
+			t.Errorf("re-run status patches = %d, want 1", got)
+		}
+		if got := h.kube.callCount() - calls; got != 1 {
+			t.Errorf("kubernetes calls for the re-run = %d, want 1", got)
 		}
 	})
 }

@@ -72,7 +72,9 @@ type AdviceReconciler struct {
 	model *advisor.Client // Advisor, reporting token usage to Metrics
 
 	// kept holds finished assessments whose write is not confirmed, so that a
-	// retry only writes: the model is never asked twice for one investigation.
+	// retry only writes: within one process the model is asked once for one
+	// investigation. (After a restart it is asked again for an agent's
+	// assessment that an old CRD stored without its mode; see lostMode.)
 	// unusable holds each investigation found not assessable, so that it is
 	// logged once. Both lose an entry when its Incident is gone.
 	mu       sync.Mutex
@@ -90,6 +92,9 @@ type assessed struct {
 type keptAdvice struct {
 	assessed
 	advice *v1alpha1.Advice
+	// repairs: the assessment was made to replace a stored one that an old
+	// CRD left without its mode (lostMode), and may overwrite that.
+	repairs bool
 }
 
 // run identifies one investigation of an Incident: its number and the time
@@ -179,9 +184,46 @@ func adviceDue(inc *v1alpha1.Incident) bool {
 	return false
 }
 
+// lostMode reports whether adv is an agent's assessment that an old CRD
+// stored without its mode: it carries the agent's prompt revision, which no
+// two-step assessment does, and no mode, which every agent's has. What is
+// stored tells this, so a restart need not remember it.
+func lostMode(adv *v1alpha1.Advice) bool {
+	return adv != nil && adv.Mode == "" && adv.PromptRevision == advisor.AgentPromptRevision()
+}
+
+// repairDue reports whether inc holds such an assessment and this operator
+// would make an agent's again: the agent is configured and the Incident is
+// firing and not superseded. The assessment is made again, not mended: the
+// rounds, what was ruled out and the confidences are gone with the mode.
+func (r *AdviceReconciler) repairDue(inc *v1alpha1.Incident) bool {
+	return r.agent() != nil && investigable(inc) && inc.Status.Investigation != nil &&
+		lostMode(inc.Status.Investigation.Advice)
+}
+
+// probeMode asks the API server, with a dry run that stores nothing, whether
+// it would keep the mode of an agent's assessment in inc. It returns
+// ErrOldCRD while the Incident CRD would drop it: nothing is assessed and
+// nothing replaced on such a CRD, since the result would lose its mode again.
+func (r *AdviceReconciler) probeMode(ctx context.Context, inc *v1alpha1.Incident) error {
+	trial := inc.DeepCopy()
+	trial.Status.Investigation.Advice.Mode = v1alpha1.AdviceModeAgent
+	if err := r.Client.Status().Patch(ctx, trial, client.MergeFrom(inc.DeepCopy()), client.DryRunAll); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil // the read that follows finds the same
+		}
+		return fmt.Errorf("ask whether the Incident CRD stores an agent's assessment: %w", err)
+	}
+	if inv := trial.Status.Investigation; inv == nil || inv.Advice == nil || inv.Advice.Mode != v1alpha1.AdviceModeAgent {
+		return fmt.Errorf("status.investigation.advice.mode would be dropped, so the stored assessment, "+
+			"an agent's that lost its mode, is not made again: %w", ErrOldCRD)
+	}
+	return nil
+}
+
 // Reconcile writes the assessment kept from an earlier attempt whose write
 // failed, whatever the Incident's state, or assesses the Incident if it is
-// due.
+// due, or again if what is stored is an agent's assessment without its mode.
 func (r *AdviceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	r.once.Do(r.defaults)
 	key := req.NamespacedName
@@ -193,7 +235,7 @@ func (r *AdviceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !r.hasKept(key) {
-		if !adviceDue(&inc) {
+		if !adviceDue(&inc) && !r.repairDue(&inc) {
 			return ctrl.Result{}, nil
 		}
 		// Known not to be assessable: not read again, not logged again.
@@ -226,7 +268,8 @@ func (r *AdviceReconciler) attempt(ctx context.Context, key types.NamespacedName
 	}
 	k, ok := r.keptFor(key, inc.UID)
 	if !ok {
-		if !adviceDue(inc) {
+		repairs := r.repairDue(inc)
+		if !adviceDue(inc) && !repairs {
 			return ctrl.Result{}, false, nil
 		}
 		b, why := r.usable(inc)
@@ -236,7 +279,14 @@ func (r *AdviceReconciler) attempt(ctx context.Context, key types.NamespacedName
 			}
 			return ctrl.Result{}, false, nil
 		}
-		k = keptAdvice{assessed: subject(inc), advice: r.assess(ctx, inc, b)}
+		if repairs {
+			// Before the model is asked: on a CRD that is still old the
+			// answer would be stored without its mode like the one before.
+			if err := r.probeMode(ctx, inc); err != nil {
+				return ctrl.Result{}, false, err
+			}
+		}
+		k = keptAdvice{assessed: subject(inc), advice: r.assess(ctx, inc, b), repairs: repairs}
 		r.keep(key, k)
 		// The assessment took its time: the Incident is read again, so that
 		// the write goes into what is stored now.
@@ -257,7 +307,8 @@ func (r *AdviceReconciler) attempt(ctx context.Context, key types.NamespacedName
 		// The run guard: the assessment is of an investigation that is gone.
 		r.dropReplaced(ctx, key, k.run, inv)
 		return ctrl.Result{}, true, nil
-	case inv.Advice != nil && !pruned(inv.Advice, k.advice):
+	case inv.Advice != nil && !pruned(inv.Advice, k.advice) && (!k.repairs || !lostMode(inv.Advice)):
+		// Someone else's assessment, or this one already stored.
 		r.forget(key)
 		return ctrl.Result{}, false, nil
 	}
@@ -275,7 +326,8 @@ func (r *AdviceReconciler) dropReplaced(ctx context.Context, key types.Namespace
 // pruned reports whether stored is what an old CRD left of kept: this
 // controller's own write of it, without the mode. It is then written again,
 // which reports the old CRD each time and stores the whole assessment once
-// the CRD has been replaced.
+// the CRD has been replaced. It needs the kept assessment; without one, after
+// a restart, lostMode recognises what is stored.
 func pruned(stored, kept *v1alpha1.Advice) bool {
 	return stored.Mode != kept.Mode && stored.Model == kept.Model && stored.State == kept.State &&
 		stored.StartedAt.Truncate(time.Second).Equal(kept.StartedAt.Truncate(time.Second))
@@ -381,6 +433,12 @@ func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, 
 			return ctrl.Result{}, false, nil
 		case apierrors.IsConflict(err):
 			return ctrl.Result{RequeueAfter: conflictRetry}, false, nil
+		case adv.Mode == v1alpha1.AdviceModeAgent && len(adv.Reads) > v1alpha1.MaxAdviceReads && refusesReads(err):
+			// The CRD from before the agent takes MaxAdviceReads reads and
+			// refuses the write as a whole. The assessment stays kept and is
+			// stored once the CRD has been replaced.
+			return ctrl.Result{}, false, fmt.Errorf("%s holds the agent's %d reads and was refused (%s): %w",
+				adviceReadsField, len(adv.Reads), err.Error(), ErrOldCRD)
 		}
 		return ctrl.Result{}, false, fmt.Errorf("write advice: %w", err)
 	}
@@ -414,6 +472,25 @@ func (r *AdviceReconciler) write(ctx context.Context, key types.NamespacedName, 
 	ctrl.LoggerFrom(ctx).Info("advice written", "state", adv.State, "mode", adv.Mode, "rounds", adv.Rounds,
 		"reads", len(adv.Reads), "hypotheses", len(adv.Hypotheses), "dropped", adv.Dropped)
 	return ctrl.Result{}, false, nil
+}
+
+// adviceReadsField is the field whose limit grew with the agent, as the API
+// server names it when it refuses a write.
+const adviceReadsField = "status.investigation.advice.reads"
+
+// refusesReads reports whether err is the API server refusing a write as
+// invalid because of adviceReadsField: the installed CRD takes fewer reads.
+func refusesReads(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsInvalid(err) || !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	for _, cause := range status.Status().Details.Causes {
+		if cause.Field == adviceReadsField {
+			return true
+		}
+	}
+	return false
 }
 
 // assess makes the playbook's read, asks the model which reads to add, makes
