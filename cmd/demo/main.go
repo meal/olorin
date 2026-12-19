@@ -74,6 +74,12 @@ flags of advisor-capture:
   --token-file <path>    file holding a bearer token (optional)
   --reasoning-reads <level>       reasoning_effort for choosing reads (optional)
   --reasoning-hypotheses <level>  reasoning_effort for hypotheses (optional)
+  --reasoning-agent <level>       reasoning_effort for the calls of a scenario
+                         with an agent block (optional)
+  --agent-only           record only the scenarios with an agent block, and
+                         so write no <scenario>.reads.json and
+                         <scenario>.hypotheses.json: the way to add to a
+                         directory of committed recordings
   --scenarios <dir>      directory of scenario files
   --out <dir>            directory to write <scenario>.<step>.json into
 
@@ -121,6 +127,7 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		rate                float64
 		capture             advisor.Client
 		scenarios, out      string
+		agentOnly           bool
 		recordings          string
 		token, channel      string
 		fail                string
@@ -146,6 +153,8 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		fs.StringVar(&capture.TokenFile, "token-file", "", "")
 		fs.StringVar(&capture.Reasoning.Reads, "reasoning-reads", "", "")
 		fs.StringVar(&capture.Reasoning.Hypotheses, "reasoning-hypotheses", "", "")
+		fs.StringVar(&capture.Reasoning.Agent, "reasoning-agent", "", "")
+		fs.BoolVar(&agentOnly, "agent-only", false, "")
 		fs.StringVar(&scenarios, "scenarios", "", "")
 		fs.StringVar(&out, "out", "", "")
 	case "advisor-replay":
@@ -167,7 +176,7 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 		return usageError(stderr, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
 	}
 	if role == "advisor-capture" {
-		return runCapture(ctx, &capture, scenarios, out, stderr)
+		return runCapture(ctx, &capture, scenarios, out, agentOnly, stderr)
 	}
 	if role == "advisor-replay" {
 		return runReplay(ctx, listen, recordings, stderr)
@@ -218,9 +227,11 @@ func runContext(ctx context.Context, args []string, stderr io.Writer) int {
 	return 0
 }
 
-// runCapture checks the advisor-capture flags and runs the capture. The
-// server's address is never printed.
-func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, stderr io.Writer) int {
+// runCapture checks the advisor-capture flags and runs the capture: of every
+// scenario, or with agentOnly of those with an agent block alone, which
+// leaves the two-step recordings in out untouched. The server's address is
+// never printed.
+func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, agentOnly bool, stderr io.Writer) int {
 	if err := config.CheckURL("--url", c.URL); err != nil {
 		return usageError(stderr, err.Error())
 	}
@@ -233,10 +244,17 @@ func runCapture(ctx context.Context, c *advisor.Client, scenarios, out string, s
 	if err := config.CheckReasoning("--reasoning-hypotheses", c.Reasoning.Hypotheses); err != nil {
 		return usageError(stderr, err.Error())
 	}
+	if err := config.CheckReasoning("--reasoning-agent", c.Reasoning.Agent); err != nil {
+		return usageError(stderr, err.Error())
+	}
 	if scenarios == "" || out == "" {
 		return usageError(stderr, "--scenarios and --out are required")
 	}
-	if err := advisor.Capture(ctx, c, scenarios, out, stderr); err != nil {
+	run := advisor.Capture
+	if agentOnly {
+		run = advisor.CaptureAgent
+	}
+	if err := run(ctx, c, scenarios, out, stderr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "demo: advisor-capture: %v\n", err)
 		return 1
 	}

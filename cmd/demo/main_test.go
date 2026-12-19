@@ -59,6 +59,7 @@ func TestRunUsageErrors(t *testing.T) {
 		{"capture without scenarios", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--out", "o"}, "--scenarios and --out are required"},
 		{"capture without out", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s"}, "--scenarios and --out are required"},
 		{"capture with a bad reasoning level", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s", "--out", "o", "--reasoning-reads", "Low"}, "--reasoning-reads"},
+		{"capture with a bad agent reasoning level", []string{"advisor-capture", "--url", "http://m", "--model", "m", "--scenarios", "s", "--out", "o", "--reasoning-agent", "Low"}, "--reasoning-agent"},
 		{"replay without recordings", []string{"advisor-replay"}, "--recordings is required"},
 		{"flag of replay on backend", []string{"backend", "--recordings", "r"}, "flag provided but not defined: -recordings"},
 		{"flag of capture on replay", []string{"advisor-replay", "--model", "m"}, "flag provided but not defined: -model"},
@@ -225,6 +226,131 @@ func TestAdvisorCapture(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"reasoning_effort": "low"`) || !strings.Contains(string(data), `"model": "some-model"`) {
 		t.Errorf("a-scale.reads.json lacks the configured model or reasoning:\n%s", data)
+	}
+}
+
+// TestAdvisorCaptureAgentOnly: with --agent-only the role records the calls
+// of the scenarios that have an agent block, with --reasoning-agent as their
+// reasoning effort, and leaves the two-step recordings in --out as they are.
+func TestAdvisorCaptureAgentOnly(t *testing.T) {
+	// The committed scenarios and one with an agent block.
+	scenarios := t.TempDir()
+	paths, err := filepath.Glob("../../testdata/advisor/scenarios/*.json")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("scenarios: %v, %v", paths, err)
+	}
+	paths = append(paths, "../../internal/advisor/testdata/agent-scenarios/crashloop.json")
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scenarios, filepath.Base(p)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// --out already holds the committed recordings.
+	out := t.TempDir()
+	committed := map[string][]byte{}
+	recorded, err := os.ReadDir("../../testdata/advisor/recordings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range recorded {
+		if !strings.HasSuffix(e.Name(), ".reads.json") && !strings.HasSuffix(e.Name(), ".hypotheses.json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("../../testdata/advisor/recordings", e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		committed[e.Name()] = data
+		if err := os.WriteFile(filepath.Join(out, e.Name()), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(committed) != 8 {
+		t.Fatalf("%d committed two-step recordings, want 8", len(committed))
+	}
+
+	// The server answers the agent's three requests and fails any other.
+	var twoStep atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ResponseFormat struct {
+				JSONSchema struct {
+					Schema struct {
+						Properties map[string]json.RawMessage `json:"properties"`
+					} `json:"schema"`
+				} `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		props := req.ResponseFormat.JSONSchema.Schema.Properties
+		var content string
+		switch {
+		case props["done"] != nil:
+			content = `{"reads":[],"done":true}`
+		case props["ruledOut"] != nil:
+			content = `{"hypotheses":[{"text":"The workers crash when they start.","evidence":["T4"],"confidence":"medium"}],"ruledOut":[]}`
+		case props["answer"] != nil:
+			content = `{"answer":"They exit when they start.","evidence":["L1"]}`
+		default:
+			twoStep.Add(1)
+			http.Error(w, "a two-step request", http.StatusTeapot)
+			return
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	var stderr bytes.Buffer
+	code := runContext(context.Background(), []string{"advisor-capture", "--url", srv.URL + "/v1", "--model", "some-model",
+		"--agent-only", "--reasoning-agent", "low", "--reasoning-reads", "high",
+		"--scenarios", scenarios, "--out", out}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d; stderr:\n%s", code, stderr.String())
+	}
+	if n := twoStep.Load(); n != 0 {
+		t.Errorf("%d two-step calls were made with --agent-only", n)
+	}
+	wantReport := "crashloop plan-1: chose none, done\ncrashloop conclude: kept 1, ruled out 0, dropped 0\n" +
+		"crashloop answer: answered, citing L1\n"
+	if !strings.HasPrefix(stderr.String(), wantReport) || strings.Contains(stderr.String(), "a-scale") {
+		t.Errorf("stderr:\n%s\nwant it to start with:\n%s", stderr.String(), wantReport)
+	}
+	entries, _ := os.ReadDir(out)
+	var added []string
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(out, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		was, ok := committed[e.Name()]
+		if !ok {
+			added = append(added, e.Name())
+			if !strings.Contains(string(data), `"reasoning_effort": "low"`) {
+				t.Errorf("%s was not sent with the agent's reasoning effort:\n%s", e.Name(), data)
+			}
+			continue
+		}
+		if !bytes.Equal(data, was) {
+			t.Errorf("%s was rewritten", e.Name())
+		}
+	}
+	want := []string{"crashloop.answer.json", "crashloop.conclude.json", "crashloop.plan-1.json"}
+	if !slices.Equal(added, want) {
+		t.Errorf("new files = %v, want %v", added, want)
+	}
+	// What the directory now holds is served as one set of recordings.
+	if _, err := advisor.LoadRecordings(out); err != nil {
+		t.Errorf("LoadRecordings: %v", err)
 	}
 }
 
