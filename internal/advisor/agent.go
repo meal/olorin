@@ -54,6 +54,11 @@ type AgentInput struct {
 	Findings []Finding
 	// Logs is empty unless the configuration lets the model see excerpts.
 	Logs []LogExcerpt
+	// LogsNotShown are the stored excerpts the model is not shown. No
+	// request is built from them and none can be cited; they are here only
+	// so that a text of the model which repeats a line of one is dropped
+	// like one that repeats a line it was shown (CheckConclusion).
+	LogsNotShown []LogExcerpt
 	// Round is the 1-based round of Plan; MaxRounds the last one.
 	Round, MaxRounds int
 }
@@ -166,7 +171,7 @@ func (c *Client) conclude(ctx context.Context, in AgentInput) (Conclusion, *exch
 	for i, h := range *out.Hypotheses {
 		rated[i] = Rated{Hypothesis: Hypothesis{Text: h.Text, Evidence: h.Evidence}, Confidence: h.Confidence}
 	}
-	return CheckConclusion(rated, *out.RuledOut, in.Evidence, logIDs(in.Logs)), ex, nil
+	return CheckConclusion(rated, *out.RuledOut, in.Evidence, in.Logs, in.LogsNotShown), ex, nil
 }
 
 func (c *Client) answer(ctx context.Context, in AgentInput, question string) (Answer, *exchange, *Error) {
@@ -186,7 +191,7 @@ func (c *Client) answer(ctx context.Context, in AgentInput, question string) (An
 		return Answer{}, nil, fail(evidence.ClassBadResponse, "the answer lacks answer or evidence")
 	}
 	a := Answer{Text: *out.Answer, Evidence: append([]string(nil), *out.Evidence...)}
-	if err := CheckAnswer(a, in.Evidence, logIDs(in.Logs)); err != nil {
+	if err := CheckAnswer(a, in.Evidence, in.Logs, in.LogsNotShown); err != nil {
 		return Answer{}, nil, fail(evidence.ClassBadResponse, "%v", err)
 	}
 	return a, ex, nil

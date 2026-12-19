@@ -74,13 +74,13 @@ func CheckHypotheses(got []Hypothesis, ev []evidence.Evidence) (kept []Hypothesi
 }
 
 func passes(h Hypothesis, byID map[string]evidence.Evidence) bool {
-	return twoStepText.check(h, byID, nil) == nil
+	return twoStepText.check(h, byID, nil, nil) == nil
 }
 
 // textRule is where the checks of the model's texts differ: which tokens are
 // record IDs, how many records a text must cite and how long it may be.
 type textRule struct {
-	ids      *regexp.Regexp // a record ID standing as its own token in text
+	ids      *regexp.Regexp // a record ID standing as its own token in text, in either case
 	minCited int
 	maxText  int // characters
 }
@@ -91,9 +91,12 @@ var twoStepText = textRule{ids: mentionedID, minCited: 1, maxText: MaxText}
 // check says why h fails, nil when it passes. byID holds the records h may
 // cite when they are available; also lists IDs that may be cited without
 // being a record (log excerpts). A record of byID is never citeable through
-// also. The reason names IDs and limits, never the model's text; an ID the
+// also. logs are the excerpts h may cite; h must not repeat their text, nor
+// that of unshown, which it may not cite (echoes). The two-step rule has
+// neither. The reason names IDs and limits, never the model's text; an ID the
 // model made up is shown cut.
-func (r textRule) check(h Hypothesis, byID map[string]evidence.Evidence, also []string) error {
+func (r textRule) check(h Hypothesis, byID map[string]evidence.Evidence, logs, unshown []LogExcerpt) error {
+	also := logIDs(logs)
 	if n := len(h.Evidence); n < r.minCited || n > MaxCitations {
 		return fmt.Errorf("%d records cited, want %d to %d", n, r.minCited, MaxCitations)
 	}
@@ -113,7 +116,7 @@ func (r textRule) check(h Hypothesis, byID map[string]evidence.Evidence, also []
 	}
 	t := h.Text
 	for _, id := range r.ids.FindAllString(t, -1) {
-		if !slices.Contains(h.Evidence, id) {
+		if !slices.Contains(h.Evidence, strings.ToUpper(id)) {
 			return fmt.Errorf("the text names %s, which it does not cite", cut([]byte(id)))
 		}
 	}
@@ -131,11 +134,16 @@ func (r textRule) check(h Hypothesis, byID map[string]evidence.Evidence, also []
 	if !brief.FreeOfNumbers(brief.StripLabels(t, cited)) {
 		return errors.New("the text states a number")
 	}
+	if echoes(t, logs) || echoes(t, unshown) {
+		return fmt.Errorf("the text repeats %d or more words in a row of a log excerpt", EchoWords)
+	}
 	return nil
 }
 
-// mentionedID matches an evidence ID standing as its own token in text.
-var mentionedID = regexp.MustCompile(`\bE[0-9]+\b`)
+// mentionedID matches an evidence ID standing as its own token in text, in
+// either case: "e9" names E9 as "E9" does, and a text may name a record only
+// when it cites it. The ID is compared in upper case.
+var mentionedID = regexp.MustCompile(`(?i)\bE[0-9]+\b`)
 
 // NextID returns "E<n+1>" for the highest E<n> among ev, "E1" when there is
 // none. Capture and the advice controller both number new records with it,
