@@ -5,8 +5,11 @@ ServiceMonitor, which selects them by their component label; the webhook
 Service has none and is never scraped. Each sends to the metrics port of its
 own pods only. Metrics are served as plain HTTP at /metrics. Their names
 are cut to fit the 63 characters of a Service name.
+Absent values are off: `helm upgrade --reuse-values` from a chart that had no
+metrics value renders this one without the defaults of values.yaml.
 */ -}}
-{{- if .Values.metrics.serviceMonitor.enabled }}
+{{- $monitor := (.Values.metrics | default dict).serviceMonitor | default dict }}
+{{- if $monitor.enabled }}
 apiVersion: v1
 kind: Service
 metadata:

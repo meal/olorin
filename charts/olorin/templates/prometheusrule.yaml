@@ -11,8 +11,11 @@ the window has passed without one. A counter with labels has no series until
 it is first counted, and increase() does not see the step from nothing to its
 first value: an alert on such a counter can miss the first failure after a
 restart.
+Absent values are off: `helm upgrade --reuse-values` from a chart that had no
+metrics value renders this one without the defaults of values.yaml.
 */ -}}
-{{- if .Values.metrics.prometheusRule.enabled }}
+{{- $rule := (.Values.metrics | default dict).prometheusRule | default dict }}
+{{- if $rule.enabled }}
 {{- $ns := printf "namespace=%s" (.Release.Namespace | quote) }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -20,7 +23,7 @@ metadata:
   name: {{ include "olorin.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "olorin.monitoringLabels" (dict "root" . "extra" .Values.metrics.prometheusRule.labels "what" "metrics.prometheusRule.labels") | trim | nindent 4 }}
+    {{- include "olorin.monitoringLabels" (dict "root" . "extra" $rule.labels "what" "metrics.prometheusRule.labels") | trim | nindent 4 }}
 spec:
   groups:
     - name: olorin.operator

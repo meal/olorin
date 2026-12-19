@@ -120,6 +120,6 @@ spec:
           configMap:
             name: {{ $ca | quote }}
             items:
-              - key: {{ .Values.caBundle.key | default "ca.crt" | quote }}
+              - key: {{ (.Values.caBundle | default dict).key | default "ca.crt" | quote }}
                 path: ca.crt
         {{- end }}
