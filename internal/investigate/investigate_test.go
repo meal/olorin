@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1082,6 +1083,42 @@ func TestTimelineNotReadAfterDeadline(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(h.metrics.eventListFailures); got != 0 {
 		t.Errorf("event list failures = %v, want 0", got)
+	}
+}
+
+// TestTimelineBeforeTriage: the event timeline is read before triage's own
+// reads, as it was before triage existed. Slow reads that use the run's
+// deadline up cost triage records, never the timeline.
+func TestTimelineBeforeTriage(t *testing.T) {
+	h := newHarness(t)
+	h.withTriage(nil, nil)
+	h.kube.delay = 40 * time.Millisecond
+	h.deadline = 400 * time.Millisecond
+	var listed atomic.Int32
+	h.timeline = func(context.Context, evidence.Target, evidence.Window) ([]kube.Event, error) {
+		listed.Add(1)
+		return []kube.Event{{Time: clockStart.Add(-time.Minute), Type: "Warning", Object: "Pod/demo-worker-x", Reason: "BackOff", Message: "m"}}, nil
+	}
+	h.start()
+	h.create("inc-timeline-first")
+	inv := h.await("inc-timeline-first").Status.Investigation
+
+	if got := listed.Load(); got != 1 {
+		t.Errorf("event list called %d times, want 1", got)
+	}
+	if inv.TimelineState != v1alpha1.TimelineComplete || len(inv.Timeline) != 1 {
+		t.Errorf("timeline %+v, state %q; want one event, Complete", inv.Timeline, inv.TimelineState)
+	}
+	unsent := 0
+	if inv.Triage != nil {
+		for _, r := range inv.Triage.Records {
+			if r.ErrorClass == evidence.ClassNotAttempted {
+				unsent++
+			}
+		}
+	}
+	if unsent == 0 {
+		t.Error("test setup: every triage read was made, so the deadline was not used up")
 	}
 }
 
