@@ -395,10 +395,10 @@ func TestMeasurements(t *testing.T) {
 			`| E4 | Share of workers busy (worker.busy\_ratio) | 0.97 | ratio | available | 2026-01-15T10:05:00Z |`,
 			`| E6 | Database pool connections by client (database.pool\_connections\_by\_client); read because the playbook asked | worker-2 31, api 0.5 (more not shown) | connections | available | 2026-01-15T10:05:20Z |`,
 			`| E7 | worker.cpu\_throttling; requested by the model | – | ratio | error (timeout) | – |`,
-			`| T4 | triage.pods\_waiting | CrashLoopBackOff 1 | pods | available | 2026-01-15T10:05:30Z |`,
-			`| T6 | triage.pods\_unschedulable | 0 | pods | available | 2026-01-15T10:05:30Z |`,
-			`| T9 | triage.hpa\_desired | – | replicas | missing | – |`,
-			`| T13 | triage.firing\_elsewhere | – | incidents | error (forbidden) | – |`,
+			`| T4 | Pods waiting, by reason (triage.pods\_waiting) | CrashLoopBackOff 1 | pods | available | 2026-01-15T10:05:30Z |`,
+			`| T6 | Pods that cannot be scheduled (triage.pods\_unschedulable) | 0 | pods | available | 2026-01-15T10:05:30Z |`,
+			`| T9 | Replicas the autoscaler wants (triage.hpa\_desired) | – | replicas | missing | – |`,
+			`| T13 | Other incidents firing in this environment (triage.firing\_elsewhere) | – | incidents | error (forbidden) | – |`,
 		)
 		b := fullBrief()
 		if rows, want := strings.Count(got, "\n| ")-1, len(b.Evidence)+len(b.Triage); rows != want {
@@ -413,7 +413,7 @@ func TestMeasurements(t *testing.T) {
 		b.Triage[8].Value = 7 // T9, missing: whatever the field holds was not measured
 		b.Triage[8].Rows = []evidence.Row{{Label: "left-over", Value: 9}}
 		b.Triage[8].ObservedAt = clock(10, 5, 0)
-		mustContain(t, section(t, render(t, fullIncident(), b), "Measurements"), `| T9 | triage.hpa\_desired | – | replicas | missing | – |`)
+		mustContain(t, section(t, render(t, fullIncident(), b), "Measurements"), `| T9 | Replicas the autoscaler wants (triage.hpa\_desired) | – | replicas | missing | – |`)
 	})
 	t.Run("records with windows of their own", func(t *testing.T) {
 		b := fullBrief()
@@ -455,16 +455,16 @@ func TestWorkloadFindings(t *testing.T) {
 		got := section(t, render(t, fullIncident(), fullBrief()), "Workload findings")
 		want := `
 - Containers are restarting in a crash loop. \[T4, T3\]
-  - T4 triage.pods\_waiting: CrashLoopBackOff 1 pods
-  - T3 triage.pods\_restarts: 14 restarts
+  - T4 Pods waiting, by reason: CrashLoopBackOff 1 pods
+  - T3 Container restarts: 14 restarts
 - Fewer replicas are ready than desired. \[T1, T2\]
-  - T1 triage.replicas\_desired: 2 replicas
-  - T2 triage.replicas\_ready: 1 replicas
+  - T1 Desired replicas: 2 replicas
+  - T2 Ready replicas: 1 replicas
 - A rollout started during the evidence window. \[T8, T7\]
-  - T8 triage.rollout\_revisions: 1 revisions
-  - T7 triage.rollout\_age: 438 s
+  - T8 Rollouts started in the window: 1 revisions
+  - T7 Age of the newest rollout: 438 s
 - This alert has fired for this service before. \[T12\]
-  - T12 triage.earlier\_episodes: 2 episodes
+  - T12 Earlier episodes of this alert: 2 episodes
 `
 		if got != want {
 			t.Errorf("findings:\n%s\nwant:\n%s", got, want)
@@ -480,7 +480,7 @@ func TestWorkloadFindings(t *testing.T) {
 	t.Run("a cited record that is not available shows its state, not a value", func(t *testing.T) {
 		b := fullBrief()
 		b.Findings[0].EvidenceRefs = []string{"T4", "T13"}
-		mustContain(t, section(t, render(t, fullIncident(), b), "Workload findings"), `  - T13 triage.firing\_elsewhere: error (forbidden)`+"\n")
+		mustContain(t, section(t, render(t, fullIncident(), b), "Workload findings"), `  - T13 Other incidents firing in this environment: error (forbidden)`+"\n")
 	})
 	t.Run("a finding without a sentence is named by its kind", func(t *testing.T) {
 		b := fullBrief()
@@ -580,7 +580,7 @@ func TestWorkloadFindings(t *testing.T) {
 		b.Findings = triageFindings()[3:]
 		want := `
 - This alert has fired for this service before. \[T12\]
-  - T12 triage.earlier\_episodes: 2 episodes
+  - T12 Earlier episodes of this alert: 2 episodes
 
 This list is not complete: triage could not read the workload. Not available: T1 (missing), T2 (missing).
 `

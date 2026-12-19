@@ -486,8 +486,12 @@ func checkAgentRecordings(t *testing.T, scenarios, recordings string, rec []Exch
 	srv := httptest.NewServer(NewReplay(rec))
 	defer srv.Close()
 	again := t.TempDir()
-	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarios, again, io.Discard); err != nil {
+	var report bytes.Buffer
+	if err := Capture(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarios, again, &report); err != nil {
 		t.Fatalf("capturing the scenarios again from the recordings: %v", err)
+	}
+	for _, problem := range droppedFromRecordings(rec, report.String()) {
+		t.Error(problem)
 	}
 	seen := 0
 	for _, n := range fileNames(t, recordings) {
@@ -515,6 +519,72 @@ func checkAgentRecordings(t *testing.T, scenarios, recordings string, rec []Exch
 	}
 	if seen != agent {
 		t.Errorf("%d recordings of the agent in %d files", agent, seen)
+	}
+}
+
+// droppedFromRecordings says what the checks make of the recorded
+// conclusions in rec, given the report of capturing them again from a replay:
+// one line for every conclusion of which not every explanation the model gave
+// is kept. A check that came to drop a recorded hypothesis would otherwise go
+// unnoticed, since a conclusion of which nothing is kept is no error.
+func droppedFromRecordings(rec []Exchange, report string) []string {
+	var problems []string
+	for _, ex := range rec {
+		if ex.Step != StepConclude {
+			continue
+		}
+		var cr completionResponse
+		var given struct {
+			Hypotheses []json.RawMessage `json:"hypotheses"`
+			RuledOut   []json.RawMessage `json:"ruledOut"`
+		}
+		if err := json.Unmarshal(ex.Response, &cr); err != nil || len(cr.Choices) == 0 || cr.Choices[0].Message.Content == nil ||
+			json.Unmarshal([]byte(*cr.Choices[0].Message.Content), &given) != nil || len(given.Hypotheses) == 0 {
+			problems = append(problems, fmt.Sprintf("%s %s: the recorded answer holds no hypothesis", ex.Scenario, ex.Step))
+			continue
+		}
+		want := fmt.Sprintf("%s %s: kept %d, ruled out %d, dropped 0\n", ex.Scenario, StepConclude, len(given.Hypotheses), len(given.RuledOut))
+		if !strings.Contains(report, want) {
+			problems = append(problems, fmt.Sprintf("the checks do not keep every recorded explanation: want the line %q in the report:\n%s", want, report))
+		}
+	}
+	return problems
+}
+
+// A recorded conclusion of which the checks drop an explanation is reported.
+// The recordings are copied and one text is given a digit; nothing committed
+// is changed.
+func TestRecordingsCheckWhatTheChecksKeep(t *testing.T) {
+	rec := loadRecordingsT(t)
+	capture := func(rec []Exchange) string {
+		srv := httptest.NewServer(NewReplay(rec))
+		defer srv.Close()
+		var report bytes.Buffer
+		if err := CaptureAgent(context.Background(), &Client{URL: srv.URL, Model: "m"}, scenarioDir, t.TempDir(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report.String()
+	}
+	if problems := droppedFromRecordings(rec, capture(rec)); len(problems) != 0 {
+		t.Fatalf("the committed recordings: %v", problems)
+	}
+	changed := 0
+	for i, ex := range rec {
+		if ex.Step != StepConclude {
+			continue
+		}
+		with := strings.Replace(string(ex.Response), "The new revision", "The 2 new revisions", 1)
+		if with == string(ex.Response) {
+			t.Fatalf("%s: the recorded conclusion no longer begins as this test expects", ex.Scenario)
+		}
+		rec[i].Response = json.RawMessage(with)
+		changed++
+	}
+	if changed == 0 {
+		t.Fatal("no recorded conclusion")
+	}
+	if problems := droppedFromRecordings(rec, capture(rec)); len(problems) != changed {
+		t.Errorf("a recorded hypothesis the checks drop went unnoticed: %v", problems)
 	}
 }
 

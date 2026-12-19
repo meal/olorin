@@ -15,6 +15,7 @@ import (
 	"github.com/meal/olorin/internal/brief"
 	"github.com/meal/olorin/internal/evidence"
 	"github.com/meal/olorin/internal/playbook"
+	"github.com/meal/olorin/internal/triage"
 )
 
 // stamp is how the report prints a time, always in UTC.
@@ -586,9 +587,14 @@ func byID(rs []evidence.Evidence, id string) evidence.Evidence {
 }
 
 // describe names a record: the label of the brief's fact about it, which is
-// the catalogue's description, or else its query ID.
+// the catalogue's description; for a triage record, of which the brief holds
+// no fact, the fixed description of its built-in query, as the brief's
+// findings name it; or else its query ID.
 func describe(b *brief.Brief, e evidence.Evidence) string {
 	name := e.QueryID
+	if d, ok := triage.Describe(e.QueryID); ok {
+		name = d
+	}
 	for _, f := range b.Facts {
 		if len(f.EvidenceRefs) == 1 && f.EvidenceRefs[0] == e.ID && esc(f.Label) != "" {
 			name = f.Label

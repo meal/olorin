@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/meal/olorin/internal/advisor"
+	"github.com/meal/olorin/internal/brief"
 	"github.com/meal/olorin/internal/collect/kube"
 	"github.com/meal/olorin/internal/config"
 	"github.com/meal/olorin/internal/evidence"
@@ -22,6 +23,9 @@ import (
 // triage findings and, only with advisor.agent.logs, the log excerpts) and
 // nothing is read anew. Its answer is advice: it is printed only when it
 // passes the checks of a hypothesis, and nothing reaches stdout otherwise.
+// A stored record that `olorin brief` refuses, or one that was read with
+// another catalogue than the loaded one, is not put to the model at all: the
+// command says why in one line and exits 1.
 // Without --config, or without an advisor block in it, the command says so
 // in one line and exits 2: there is no model to ask.
 func runAsk(args []string, stdout, stderr io.Writer) int {
@@ -72,6 +76,14 @@ func runAsk(args []string, stdout, stderr io.Writer) int {
 	}
 	// The model sees log text only where the operator's own assessment would.
 	in, err := investigate.AgentBasis(inc, s.know, a.Agent != nil && a.Agent.Logs)
+	if err == nil {
+		// A stored record `olorin brief` refuses to print is not put to the
+		// model either: what it holds would be told as the operator's own.
+		var b brief.Brief
+		if b, err = investigate.Brief(inc, s.know); err == nil {
+			err = brief.Validate(b)
+		}
+	}
 	if err != nil {
 		return fail(s.worded(name, fmt.Errorf("incident %s: %w", name, err)))
 	}
@@ -95,7 +107,8 @@ func runAsk(args []string, stdout, stderr io.Writer) int {
 // The model's text and the server's are never repeated: an answer that fails
 // the checks is not shown, and a server's error body is outside text. Only a
 // transport error adds its cause, which the client has already stripped of
-// the address.
+// the address, and a server that answered with an HTTP error its status
+// code: a wrong model name or path is no answer that failed the checks.
 func noAnswer(err *advisor.Error, a *config.Advisor) string {
 	switch err.Class {
 	case evidence.ClassTimeout:
@@ -104,6 +117,9 @@ func noAnswer(err *advisor.Error, a *config.Advisor) string {
 		return fmt.Sprintf("the model server could not be reached (%s): %s", err.Class, oneLine(err.Detail))
 	case evidence.ClassForbidden:
 		return fmt.Sprintf("the model server refused the request (%s)", err.Class)
+	}
+	if err.Status != 0 {
+		return fmt.Sprintf("the model server answered HTTP %d (%s)", err.Status, err.Class)
 	}
 	// bad_response: the server answered something else than a completion,
 	// or the answer failed the checks. Which of the two is in Detail, with
@@ -118,13 +134,18 @@ func oneLine(s string) string { return strings.Join(strings.Fields(kube.Printabl
 // under the label every model text carries, and each cited record with what
 // was measured, so that the reader can check the answer against the record
 // instead of believing it. The answer has passed advisor.CheckAnswer: it is
-// printable, holds no number of its own and cites only records in in.
+// printable, holds no number of its own and cites only records in in. An ID
+// is a stored value all the same and is printed on one line like any other.
 func answerText(model, question string, a advisor.Answer, in advisor.AgentInput) string {
 	var w strings.Builder
 	fmt.Fprintf(&w, "Question: %s\n\n", question)
 	fmt.Fprintf(&w, "Answer (%s; not verified, may be wrong):\n%s", model, a.Text)
 	if len(a.Evidence) > 0 {
-		fmt.Fprintf(&w, " [%s]", strings.Join(a.Evidence, ", "))
+		ids := make([]string, len(a.Evidence))
+		for i, id := range a.Evidence {
+			ids[i] = oneLine(id)
+		}
+		fmt.Fprintf(&w, " [%s]", strings.Join(ids, ", "))
 	}
 	w.WriteString("\n\n")
 	if len(a.Evidence) == 0 {
@@ -133,7 +154,7 @@ func answerText(model, question string, a advisor.Answer, in advisor.AgentInput)
 	}
 	w.WriteString("Cited records:\n")
 	for _, id := range a.Evidence {
-		fmt.Fprintf(&w, "- %s %s\n", id, cited(id, in))
+		fmt.Fprintf(&w, "- %s %s\n", oneLine(id), cited(id, in))
 	}
 	return w.String()
 }

@@ -48,8 +48,14 @@ type Client struct {
 
 // Error is a failed call. Class is one of the evidence.Class* strings
 // unreachable, timeout, bad_response or forbidden; Detail is for logs only and
-// is never stored or rendered.
-type Error struct{ Class, Detail string }
+// is never stored or rendered. Status is the HTTP status code when the server
+// answered with one outside 2xx, else 0: it tells a server that failed from
+// an answer that failed the checks, which share the class bad_response. The
+// code is the server's, but a number only, so it may be shown.
+type Error struct {
+	Class, Detail string
+	Status        int
+}
 
 func (e *Error) Error() string { return "advisor " + e.Class + ": " + e.Detail }
 
@@ -191,9 +197,13 @@ func (c *Client) call(ctx context.Context, step string, body []byte, out any) (*
 	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return nil, fail(evidence.ClassForbidden, "HTTP %s: %s", resp.Status, cut(raw))
+		e := fail(evidence.ClassForbidden, "HTTP %s: %s", resp.Status, cut(raw))
+		e.Status = resp.StatusCode
+		return nil, e
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return nil, fail(evidence.ClassBadResponse, "HTTP %s: %s", resp.Status, cut(raw))
+		e := fail(evidence.ClassBadResponse, "HTTP %s: %s", resp.Status, cut(raw))
+		e.Status = resp.StatusCode
+		return nil, e
 	case len(raw) > maxBody:
 		return nil, fail(evidence.ClassBadResponse, "response body is larger than %d bytes", maxBody)
 	}
