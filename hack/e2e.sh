@@ -5,8 +5,12 @@
 # payloads through a port-forward and checks the resulting Incidents and the
 # investigation of the first one: Prometheus is not configured, so it must be
 # Partial, with the Deployment's ready replicas measured and no change
-# proposed. The cluster is deleted on exit, also on failure and on Ctrl-C.
-# ~/.kube/config is never read or written.
+# proposed. Triage is switched on (without logs): the investigation must hold
+# the triage records, `olorin report` must print Markdown, `olorin
+# reinvestigate` must lead to a second run, and the ServiceAccount must be
+# allowed the lists triage makes in the service namespace and nothing more:
+# no log, no Secret, nothing cluster-wide. The cluster is deleted on exit,
+# also on failure and on Ctrl-C. ~/.kube/config is never read or written.
 set -euo pipefail
 
 NAME=e2e
@@ -86,6 +90,8 @@ config:
       serviceLabel: service
       services: [{name: $DEMO_DEPLOYMENT, namespace: $DEMO_NAMESPACE}]
       storedLabels: [alertname, service]
+  triage:
+    enabled: true
 VALUES
 helm install "$RELEASE" "$ROOT/charts/olorin" --namespace "$NAMESPACE" \
   -f "$WORK/values.yaml" \
@@ -148,6 +154,17 @@ printf '%s\n' "$TIMELINE" | grep -qxF "Deployment/$DEMO_DEPLOYMENT|ScalingReplic
   fail "the timeline has no ScalingReplicaSet event about Deployment/$DEMO_DEPLOYMENT: $TIMELINE"
 ok "timelineState is Complete and the timeline holds the Deployment's ScalingReplicaSet event"
 
+# 2b. Triage is on: the investigation holds the built-in reads of the
+# workload, the first two of them (desired and ready replicas) measured.
+TRIAGE="$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" \
+  -o jsonpath='{range .status.investigation.triage.records[*]}{.id}|{.queryID}|{.state}{"\n"}{end}')" ||
+  fail "cannot read the triage records"
+for rec in 'T1|triage.replicas_desired|available' 'T2|triage.replicas_ready|available'; do
+  grep -qxF "$rec" <<<"$TRIAGE" ||
+    fail "status.investigation.triage.records lacks '$rec'; records: $TRIAGE"
+done
+ok "status.investigation.triage.records holds T1 and T2, both available ($(grep -c . <<<"$TRIAGE") triage records)"
+
 # `olorin brief` runs in the operator pod, where the knowledge is mounted. The
 # files arrive unchanged, so no "procedure changed" notice may be printed.
 kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin brief "$INC" >"$WORK/brief.out" 2>"$WORK/brief.err" ||
@@ -175,6 +192,31 @@ if grep -q '^Notice:' "$WORK/brief.out"; then
 fi
 sed "s/^/  | /" "$WORK/brief.out"
 ok "olorin brief shows the ready replicas, lists every Prometheus record under Missing evidence, shows the timeline, proposes no change and prints no notice"
+
+# `olorin report` prints Markdown: its first line is the title.
+kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin report "$INC" >"$WORK/report.out" 2>"$WORK/report.err" ||
+  fail "olorin report exited non-zero: $(cat "$WORK/report.err")"
+IFS= read -r TITLE <"$WORK/report.out" || true
+[[ "$TITLE" == "# "?* ]] ||
+  fail "olorin report does not start with a Markdown heading: $(head -n5 "$WORK/report.out")"
+grep -q '^## Workload findings$' "$WORK/report.out" ||
+  fail "olorin report has no section 'Workload findings': $(cat "$WORK/report.out")"
+ok "olorin report prints Markdown that starts with a heading: $TITLE"
+
+# `olorin reinvestigate` sets the annotation with the operator's own
+# permissions; the controller then investigates again and counts the run. The
+# incident is still firing here, which a second investigation needs.
+run_of() { [ "$(investigation .run)" = "$1" ]; }
+[ -z "$(investigation .run)" ] || fail "the first investigation has run '$(investigation .run)', want none (absent means the first)"
+kubectl -n "$NAMESPACE" exec "deploy/$RELEASE" -- /olorin reinvestigate "$INC" >"$WORK/reinvestigate.out" 2>"$WORK/reinvestigate.err" ||
+  fail "olorin reinvestigate exited non-zero: $(cat "$WORK/reinvestigate.err")"
+wait_for "status.investigation.run 2 on $INC" 90 run_of 2
+[ "$(investigation .outcome)" = Partial ] ||
+  fail "the second investigation's outcome is '$(investigation .outcome)', want Partial"
+REQUEST="$(kubectl -n "$NAMESPACE" get incidents.olorin.io "$INC" -o jsonpath='{.metadata.annotations.olorin\.io/reinvestigate}')"
+[ -n "$REQUEST" ] && [ "$(investigation .request)" = "$REQUEST" ] ||
+  fail "status.investigation.request is '$(investigation .request)', the annotation olorin.io/reinvestigate is '$REQUEST'"
+ok "olorin reinvestigate leads to status.investigation.run 2, answering request $REQUEST"
 
 # An alert rule whose name is free text (a space) is stored, not skipped.
 # Constructed from firing.json: another alert name and fingerprint.
@@ -238,6 +280,43 @@ answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i list deployments.apps --as "$S
 [ "$answer" = no ] || fail "ServiceAccount can list Deployments in $DEMO_NAMESPACE: can-i answered '$answer'"
 answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i get "deployments.apps/$DEMO_DEPLOYMENT" --as "$SA" || true)"
 [ "$answer" = yes ] || fail "ServiceAccount cannot get the Deployment in $DEMO_NAMESPACE: can-i answered '$answer'"
-ok "ServiceAccount reads Secrets nowhere and may only get the Deployment (and list events) in $DEMO_NAMESPACE"
+answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i list secrets --as "$SA" || true)"
+[ "$answer" = no ] || fail "ServiceAccount can list Secrets in $DEMO_NAMESPACE: can-i answered '$answer'"
+ok "ServiceAccount reads Secrets nowhere and may get, not list, the Deployment in $DEMO_NAMESPACE"
+
+# 6. Triage is on, logs are off: the ServiceAccount may make the lists triage
+# makes in the service namespace, may not read a container's log, and holds
+# no cluster-wide rule.
+for resource in pods replicasets.apps horizontalpodautoscalers.autoscaling events; do
+  answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i list "$resource" --as "$SA" || true)"
+  [ "$answer" = yes ] || fail "ServiceAccount cannot list $resource in $DEMO_NAMESPACE: can-i answered '$answer'"
+done
+ok "ServiceAccount may list pods, replicasets, horizontalpodautoscalers and events in $DEMO_NAMESPACE"
+# --subresource asks about pods/log itself; "get pods/log" would ask about a
+# Pod named log.
+answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i get pods --subresource=log --as "$SA" || true)"
+[ "$answer" = no ] || fail "ServiceAccount can get pods/log in $DEMO_NAMESPACE although triage.logs is off: can-i answered '$answer'"
+answer="$(kubectl -n "$DEMO_NAMESPACE" auth can-i get pods --as "$SA" || true)"
+[ "$answer" = no ] || fail "ServiceAccount can get Pods in $DEMO_NAMESPACE: can-i answered '$answer'"
+ok "ServiceAccount may not read a container's log (triage.logs is off) and may not get a Pod"
+for resource in pods replicasets.apps horizontalpodautoscalers.autoscaling events deployments.apps incidents.olorin.io; do
+  answer="$(kubectl auth can-i list "$resource" --all-namespaces --as "$SA" || true)"
+  [ "$answer" = no ] || fail "ServiceAccount can list $resource in all namespaces: can-i answered '$answer'"
+done
+answer="$(kubectl -n kube-system auth can-i list pods --as "$SA" || true)"
+[ "$answer" = no ] || fail "ServiceAccount can list Pods in kube-system: can-i answered '$answer'"
+# kubectl warns on stderr that nodes are not namespaced.
+answer="$(kubectl auth can-i list nodes --as "$SA" 2>/dev/null || true)"
+[ "$answer" = no ] || fail "ServiceAccount can list Nodes: can-i answered '$answer'"
+# No ClusterRoleBinding names the ServiceAccount; what a group it is in may do
+# cluster-wide (discovery) is not the chart's.
+BOUND="$(kubectl get clusterrolebindings \
+  -o jsonpath='{range .items[*]}{.metadata.name}{":"}{range .subjects[*]}{" "}{.kind}/{.namespace}/{.name}{end}{"\n"}{end}')" ||
+  fail "cannot list the ClusterRoleBindings"
+[ -n "$BOUND" ] || fail "the cluster has no ClusterRoleBinding at all; the check below would prove nothing"
+if printf '%s\n' "$BOUND" | grep -E " ServiceAccount/$NAMESPACE/$RELEASE( |\$)"; then
+  fail "a ClusterRoleBinding names the ServiceAccount $NAMESPACE/$RELEASE"
+fi
+ok "ServiceAccount has no cluster-wide rule: no ClusterRoleBinding names it and it lists nothing in all namespaces"
 
 echo "e2e: passed"
