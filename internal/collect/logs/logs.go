@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -88,10 +89,15 @@ type Source struct {
 
 // Excerpts picks at most MaxExcerpts containers of the target's pods, the
 // most restarted first (ties: pod name, container name), and reads each
-// one's log tail: the previous instance's when the container has restarted,
-// else the current one's. If the API server has no previous log, the current
-// one is read instead. A container without a log, or with only blank lines
-// in it, is an Excerpt in StateMissing.
+// one's log tail: that of the last instance that ended when the container
+// has restarted, else the current one's. The last instance that ended is the
+// previous one while the container runs or waits for its next start, and the
+// current one while the container is terminated (between a crash and its
+// restart, which is most of a crash loop's back-off): the kubelet has then
+// discarded the instance before it. If the API server has no previous log,
+// or the kubelet says in its place that it has none (gonePrefix), the
+// current one is read instead. A container without a log, or with only blank
+// lines in it, is an Excerpt in StateMissing.
 //
 // It never fails: an unreadable log is an Excerpt in StateError. When the
 // containers themselves cannot be found (the Deployment or the pod list
@@ -117,7 +123,15 @@ func (s *Source) Excerpts(ctx context.Context, t evidence.Target) []Excerpt {
 type container struct {
 	pod, name string
 	restarts  int32
+	// ended is set while the container's current instance is terminated.
+	ended bool
 }
+
+// gonePrefix starts the one line a kubelet (seen with 1.37) answers with,
+// status 200, when it is asked for the log of an instance it has discarded:
+// "unable to retrieve container logs for containerd://<id>". It is the
+// kubelet's text, not the workload's.
+const gonePrefix = "unable to retrieve container logs for "
 
 // pick returns the containers to read, in order. A pod of the target is a
 // pod in the target namespace that the Deployment's selector matches and
@@ -171,7 +185,7 @@ func (s *Source) pick(ctx context.Context, t evidence.Target) (picked []containe
 			}
 			for _, statuses := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
 				for _, cs := range statuses {
-					all = append(all, container{pod: p.Name, name: cs.Name, restarts: cs.RestartCount})
+					all = append(all, container{pod: p.Name, name: cs.Name, restarts: cs.RestartCount, ended: cs.State.Terminated != nil})
 				}
 			}
 		}
@@ -192,11 +206,7 @@ func (s *Source) pick(ctx context.Context, t evidence.Target) (picked []containe
 
 // read reads and reduces the log tail of one container.
 func (s *Source) read(ctx context.Context, namespace string, c container) Excerpt {
-	e := Excerpt{Pod: c.pod, Container: c.name, Previous: c.restarts > 0}
-	fail := func(class, detail string) Excerpt {
-		e.State, e.ErrorClass, e.Detail = evidence.StateError, class, detail
-		return e
-	}
+	e := Excerpt{Pod: c.pod, Container: c.name, Previous: c.restarts > 0 && !c.ended}
 	lines := int64(s.TailLines)
 	if lines <= 0 {
 		lines = defaultTailLines
@@ -211,6 +221,23 @@ func (s *Source) read(ctx context.Context, namespace string, c container) Excerp
 		// The kubelet no longer has the previous instance's log.
 		e.Previous = false
 		stream, err = s.Logs.Tail(ctx, namespace, c.pod, c.name, false, lines, MaxBytes+1)
+	}
+	e = reduced(ctx, e, stream, err)
+	if e.Previous && e.State == evidence.StateAvailable && e.Lines == 1 && strings.HasPrefix(e.Patterns[0].Sample, gonePrefix) {
+		// The kubelet's own line in place of a log it has discarded.
+		e = Excerpt{Pod: c.pod, Container: c.name}
+		stream, err = s.Logs.Tail(ctx, namespace, c.pod, c.name, false, lines, MaxBytes+1)
+		e = reduced(ctx, e, stream, err)
+	}
+	return e
+}
+
+// reduced turns the answer to one Tail call into e's state and patterns, and
+// closes the stream.
+func reduced(ctx context.Context, e Excerpt, stream io.ReadCloser, err error) Excerpt {
+	fail := func(class, detail string) Excerpt {
+		e.State, e.ErrorClass, e.Detail = evidence.StateError, class, detail
+		return e
 	}
 	switch {
 	case apierrors.IsBadRequest(err), apierrors.IsNotFound(err):

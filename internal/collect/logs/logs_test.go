@@ -438,6 +438,102 @@ func TestExcerptsPreviousAndCurrent(t *testing.T) {
 	}
 }
 
+// TestExcerptsOfTheLastInstanceThatEnded: of a container that has restarted,
+// the log to read is that of the last instance that ended. While the
+// container is terminated (between a crash and its restart) that is the
+// current instance, and the kubelet has discarded the one before it: asked
+// for it, a kubelet (seen with 1.37) answers 200 with one line of its own,
+// "unable to retrieve container logs for <runtime>://<id>", which is not a
+// line of the workload and must never be shown as one.
+func TestExcerptsOfTheLastInstanceThatEnded(t *testing.T) {
+	const gone = "unable to retrieve container logs for containerd://7a96f7bcaf02e8201408fc72c5647eb1da5cd199678458c2233fed634c9e25a9"
+	terminated := func(p *corev1.Pod) {
+		p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}
+		p.Status.ContainerStatuses[0].LastTerminationState = p.Status.ContainerStatuses[0].State
+	}
+	running := func(p *corev1.Pod) {
+		p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	}
+	waiting := func(p *corev1.Pod) {
+		p.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	}
+	excerpt := func(previous bool, lines int, patterns ...Pattern) Excerpt {
+		e := Excerpt{ID: "L1", Pod: "web-a", Container: "app", Previous: previous, State: evidence.StateAvailable, Lines: lines, Patterns: patterns}
+		if lines == 0 {
+			e.State = evidence.StateMissing
+		}
+		return e
+	}
+	cases := []struct {
+		name      string
+		restarts  int
+		state     func(*corev1.Pod)
+		logs      map[string]opener
+		want      Excerpt
+		wantReads []bool // previous of each read, in order
+	}{
+		{
+			name: "restarted, terminated now: the current instance's log", restarts: 3, state: terminated,
+			logs:      map[string]opener{"web-a/app/previous": text(gone), "web-a/app": text("cannot start\n")},
+			want:      excerpt(false, 1, Pattern{1, "cannot start"}),
+			wantReads: []bool{false},
+		},
+		{
+			name: "terminated for the first time: the current instance's log", restarts: 0, state: terminated,
+			logs:      map[string]opener{"web-a/app": text("cannot start\n")},
+			want:      excerpt(false, 1, Pattern{1, "cannot start"}),
+			wantReads: []bool{false},
+		},
+		{
+			name: "restarted, waiting for the next start: the previous instance's log", restarts: 3, state: waiting,
+			logs:      map[string]opener{"web-a/app/previous": text("cannot start\n"), "web-a/app": text("never read\n")},
+			want:      excerpt(true, 1, Pattern{1, "cannot start"}),
+			wantReads: []bool{true},
+		},
+		{
+			name: "restarted, running again: the previous instance's log", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app/previous": text("cannot start\n"), "web-a/app": text("starting\n")},
+			want:      excerpt(true, 1, Pattern{1, "cannot start"}),
+			wantReads: []bool{true},
+		},
+		{
+			name: "running again, the kubelet has discarded the previous instance: the current log", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app/previous": text(gone), "web-a/app": text("starting\n")},
+			want:      excerpt(false, 1, Pattern{1, "starting"}),
+			wantReads: []bool{true, false},
+		},
+		{
+			name: "the kubelet has discarded the previous instance and the current one has no log", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app/previous": text(gone + "\n"), "web-a/app": text("")},
+			want:      excerpt(false, 0),
+			wantReads: []bool{true, false},
+		},
+		{
+			name: "a workload that logs those words among others is shown", restarts: 3, state: running,
+			logs:      map[string]opener{"web-a/app/previous": text("unable to retrieve container logs for the audit\nexiting\n"), "web-a/app": text("starting\n")},
+			want:      excerpt(true, 2, Pattern{1, "exiting"}, Pattern{1, "unable to retrieve container logs for the audit"}),
+			wantReads: []bool{true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := tailers(tc.logs)
+			src := &Source{Pods: reader(deployment("web"), with(pod("web-a", "app="+strconv.Itoa(tc.restarts)), tc.state)), Logs: tl}
+			got := strip(src.Excerpts(context.Background(), target))
+			if want := []Excerpt{tc.want}; !reflect.DeepEqual(got, want) {
+				t.Errorf("got  %+v\nwant %+v", got, want)
+			}
+			var reads []bool
+			for _, c := range tl.calls {
+				reads = append(reads, c.Previous)
+			}
+			if !reflect.DeepEqual(reads, tc.wantReads) {
+				t.Errorf("read previous %v, want %v", reads, tc.wantReads)
+			}
+		})
+	}
+}
+
 // Every way a log read fails gets a class; the text of the error goes to
 // Detail only.
 func TestExcerptsErrorClasses(t *testing.T) {
