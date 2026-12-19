@@ -2032,6 +2032,15 @@ func TestTriageRoleIsSufficientAndNoWider(t *testing.T) {
 				}
 			}
 
+			// The API server's authorizer learns of a new Role and RoleBinding
+			// a moment after they are created: wait until the rule every
+			// variant has is honoured before judging the others.
+			for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+				if allowed(t, admin, ns, release, target, "get", "apps", "deployments", "") {
+					break
+				}
+			}
+
 			for _, m := range matrix {
 				want := m.needs == always || (m.needs == withTriage && v.triage) || (m.needs == withLogs && v.logs)
 				what := strings.TrimSuffix(m.verb+" "+strings.TrimPrefix(m.group+"/", "/")+m.resource+"/"+m.subresource, "/")
@@ -3117,6 +3126,12 @@ func TestOperatorMayAnnotateIncidents(t *testing.T) {
 		}
 		if err := admin.Create(ctx, o); err != nil {
 			t.Fatalf("create %s: %v", kind, err)
+		}
+	}
+	// The authorizer learns of the new Role and RoleBinding a moment later.
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if allowed(t, admin, ns, release, ns, "get", "olorin.io", "incidents", "") {
+			break
 		}
 	}
 	for _, verb := range []string{"get", "patch"} {
