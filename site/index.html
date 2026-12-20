@@ -487,11 +487,11 @@ make replay   <span class="c"># print the briefs for both scenarios</span></code
 <section class="sec" aria-labelledby="status">
   <h2 id="status">What is missing</h2>
   <div class="body">
-    <p>The current release is 0.3.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. Triage, log excerpts, the agent, <code>olorin ask</code>, <code>report</code> and <code>mcp</code> are on the main branch and come with the next release; until then they need a build of your own. Before you install, this is what it does not have yet:</p>
+    <p>The current release is 0.4.0. Its Helm chart and its image, for amd64 and arm64, are on GitHub Container Registry, and <a href="https://github.com/meal/olorin#install">installing it</a> is one <code>helm install</code>. New in it are triage, log excerpts, the agent and the commands <code>olorin ask</code>, <code>report</code> and <code>mcp</code>; triage, log excerpts and the agent stay off until you switch them on. Before you install, this is what it does not have yet:</p>
     <ul class="rules">
       <li><b>It never acts.</b> If you want an agent that fixes things on its own, this is not it. A supervised action with approvals is planned, in staging first.</li>
       <li><b>You write the playbooks.</b> They are YAML files next to a catalogue of the queries Olorin may run. Nothing is learned at run time. Since 0.3.0 a skill for Claude Code and Codex drafts them from your alert rules and runbooks, and <code>olorin validate</code> checks them against your Prometheus; every number in them is still yours to review.</li>
-      <li><b>It investigates when the alert fires, not continuously.</b> In 0.3.0 that is once per episode: if a source is down at that moment, the brief stays partial. On the main branch you can ask for another investigation, up to five per episode; none runs on a timer.</li>
+      <li><b>It investigates when the alert fires, not continuously.</b> If a source is down at that moment, the brief stays partial until you ask for another investigation. Since 0.4.0 you can, up to five times per episode; none runs on a timer.</li>
       <li><b>The agent is new.</b> It was checked against one model, in a demo cluster, and in the one recorded situation it chose no further read. Its text is checked and always labelled as not verified.</li>
     </ul>
     <p>The README lists the rest of the <a href="https://github.com/meal/olorin#known-limits">known limits</a>.</p>

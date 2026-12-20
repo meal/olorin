@@ -31,10 +31,9 @@ and hypotheses that cite the evidence, never a change to the decision. Also
 optionally, a second process posts one [Slack](#slack-optional) message per
 investigated incident and keeps it current; it only sends.
 
-New in this stage, and in no release yet: 0.3.0 is the newest and is what
-the [Install](#install) commands install, so to use any of this, run a build
-of your own from a checkout, as described there. Triage, log excerpts, the
-agent, the CA bundle and the monitoring objects are off unless switched on:
+New in 0.4.0, the release the [Install](#install) commands install. Triage,
+log excerpts, the agent, the CA bundle and the monitoring objects are off
+unless switched on:
 
 - [Triage](#triage-optional): with or without a playbook, the operator reads
   the state of the target workload itself (pods, rollout history, autoscaler,
@@ -103,7 +102,7 @@ Replay a single scenario with `go run ./cmd/replay worker-capacity`.
   a live workload, Prometheus, recorded model answers and a fake of Slack's
   API, then a restart of the Slack process. It needs what `make e2e` needs,
   and `jq`.
-- Both cluster runs passed on 2026-12-19 on this stage's final code; see
+- Both cluster runs passed on 2026-12-19 on the final code of 0.4.0; see
   the dated note under [Demo](#demo) for what that covers.
 - CI (`.github/workflows/ci.yml`) runs formatting, vet, lint, a check that
   generated files are current, `make chart-lint`, `make test-envtest`,
@@ -121,14 +120,14 @@ chart:
 kubectl create namespace olorin-system
 kubectl -n olorin-system create secret generic olorin-tokens \
   --from-literal=grafana-example="$(openssl rand -hex 24)"
-helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.3.0 \
+helm install olorin oci://ghcr.io/meal/charts/olorin --version 0.4.0 \
   --namespace olorin-system \
   --set tokens.existingSecret=olorin-tokens
 ```
 
 The other commands in this README name the chart as `charts/olorin`, its path
 in a checkout. With the published chart, write
-`oci://ghcr.io/meal/charts/olorin --version 0.3.0` in its place.
+`oci://ghcr.io/meal/charts/olorin --version 0.4.0` in its place.
 
 To run a build of your own, build the image, load it into the cluster and
 install the chart from the checkout with that image:
@@ -220,7 +219,7 @@ the CRD, apply it yourself, from a checkout with
 chart:
 
 ```sh
-helm show crds oci://ghcr.io/meal/charts/olorin --version 0.3.0 |
+helm show crds oci://ghcr.io/meal/charts/olorin --version 0.4.0 |
   kubectl apply --server-side -f -
 ```
 
@@ -232,7 +231,7 @@ each investigation back, and when it is missing logs an error naming that
 command and retries; the Slack process posts nothing at all until the CRD
 stores `status.delivery` (see [Slack](#slack-optional)).
 
-This stage adds optional fields to the CRD and raises one limit: it adds
+Release 0.4.0 adds optional fields to the CRD and raises one limit: it adds
 `status.investigation.triage`, `.run` and `.request`, and in
 `status.investigation.advice` the fields `mode`, `rounds`, `ruledOut` and a
 hypothesis' `confidence`; and `status.investigation.advice.reads` now takes
@@ -350,7 +349,7 @@ once is kept: a rotated bundle takes effect only when the operator is
 restarted. With the chart, see
 [CA bundle and monitoring objects](#ca-bundle-and-monitoring-objects).
 
-What this stage adds, all of it off or unset by default. A block whose
+What 0.4.0 adds, all of it off or unset by default. A block whose
 `enabled` is not `true` is not used, but its values are still checked:
 
 | Key | Default | Limits |
@@ -369,7 +368,7 @@ What this stage adds, all of it off or unset by default. A block whose
 Triage is part of an investigation, so without knowledge (see
 [Investigations](#investigations)) a `triage` block reads nothing.
 
-The chart's own values of this stage, outside `config`:
+The chart's own values new in 0.4.0, outside `config`:
 
 | Value | Default | Meaning |
 | --- | --- | --- |
@@ -593,9 +592,9 @@ The command is in the binary since 0.3.0. Without an installed binary:
 
 ```sh
 go run ./cmd/olorin validate --knowledge examples/demo/knowledge        # in a checkout
-go run github.com/meal/olorin/cmd/olorin@v0.3.0 validate --knowledge my-knowledge
+go run github.com/meal/olorin/cmd/olorin@v0.4.0 validate --knowledge my-knowledge
 docker run --rm -v "$PWD/my-knowledge:/knowledge:ro" -v "$PWD/my-config.yaml:/config.yaml:ro" \
-  ghcr.io/meal/olorin:0.3.0 validate --knowledge /knowledge --config /config.yaml
+  ghcr.io/meal/olorin:0.4.0 validate --knowledge /knowledge --config /config.yaml
 ```
 
 With Docker the files must be readable by other users: the image does not run
@@ -669,7 +668,7 @@ loader, so they stay true to this version of the code.
 - **Its own namespace**: the operator's Role there allows `get`, `list`,
   `watch`, `create`, `update`, `patch` and `delete` on `incidents`, `get`,
   `update` and `patch` on `incidents/status`, its leader-election Lease and
-  events it records. `patch` on `incidents` is new in this stage and is
+  events it records. `patch` on `incidents` is new in 0.4.0 and is
   granted whatever is switched on: `olorin reinvestigate`, run in the
   operator pod, sets its one annotation with a merge patch. It lets the
   operator write nothing that `update` did not already.
@@ -759,7 +758,7 @@ Metrics, served with the others on the metrics address:
 `olorin_investigation_event_list_failures_total`,
 `olorin_investigation_event_list_truncations_total`,
 `olorin_investigation_playbooks_not_applied_total{reason}` (`target_mismatch` or
-`ambiguous`) and, new in this stage,
+`ambiguous`) and, new in 0.4.0,
 `olorin_investigation_triage_findings_total{kind}`,
 `olorin_investigation_log_excerpts_total{state}` and
 `olorin_investigation_reruns_total{result}` (`started`, `limit` or
@@ -1608,7 +1607,7 @@ answer is no, the Slack process checks with a server-side dry run that the
 field is stored; until it is, nothing is posted and it logs an error naming
 the chart's `crds/` directory.
 
-**Verified against a fake only.** This stage was tested against a fake of
+**Verified against a fake only.** The Slack process was tested against a fake of
 Slack's API (`internal/slack/fake`, also run by the demo as `demo-slack`),
 written from Slack's documentation, not against a real workspace. The fake is
 stricter than Slack on two points: it rejects any `<` in text, and any call
@@ -1690,7 +1689,7 @@ Checked by rendering only: the chart tests run `helm template` and compare
 the objects, and the alert expressions and dashboard queries are compared
 with the metric names the code registers. Nothing was installed into a
 cluster with the Prometheus Operator or loaded into a Grafana. Neither the
-alerts nor the dashboard cover this stage's three new metrics (findings, log
+alerts nor the dashboard cover the three metrics new in 0.4.0 (findings, log
 excerpts, re-investigations).
 
 ### Known limits
@@ -1747,7 +1746,7 @@ excerpts, re-investigations).
 - The agent was recorded with a real model for one situation only, and in it
   the model chose no further read. `olorin ask` stores nothing: neither the
   question nor the answer is kept.
-- The operator's Role gains `patch` on `incidents` with this stage whatever
+- The operator's Role gains `patch` on `incidents` with 0.4.0 whatever
   is switched on (see
   [What the operator reads, and where](#what-the-operator-reads-and-where)).
 - What the operator refused or lost to an old CRD is remembered in memory
@@ -1759,7 +1758,7 @@ excerpts, re-investigations).
   stored. An assessment the old CRD keeps from being stored is not counted
   in `olorin_advice_assessments_total`, so no alert of the chart fires for
   it.
-- This stage raises one limit of the CRD (`advice.reads`, 5 to 13 items) and
+- Release 0.4.0 raises one limit of the CRD (`advice.reads`, 5 to 13 items) and
   adds one verb to the operator's Role (`patch` on `incidents`); everything
   else it adds is optional and off by default.
 - Prometheus writes a staleness marker when a target stops, so a series then
@@ -1905,9 +1904,9 @@ creates a throw-away kind cluster `olorin-demo` and runs, from
   `C0123456789`, which keeps the messages it receives in memory;
 - in `demo-monitoring`: Prometheus v3.16.0, scraping the backend every 5 s.
 
-> **State of the cluster runs, 2026-12-19.** On that date, on this stage's
-> final code (after the fixes that followed its review), `make e2e` passed
-> with this stage's checks (those listed under [Tests](#tests)), and
+> **State of the cluster runs, 2026-12-19.** On that date, on the final code
+> of 0.4.0 (after the fixes that followed its review), `make e2e` passed
+> with the checks new in 0.4.0 (those listed under [Tests](#tests)), and
 > `make demo-e2e` passed all five scenarios and the restart check of the
 > Slack process, with the recorded model answers and the fake of Slack's
 > API. `DEMO_E2E_BREAK=triage make demo-e2e` failed at scenario E, as it
