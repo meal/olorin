@@ -2,7 +2,7 @@
 name: olorin-incident
 description: Help a person with an incident that Olorin recorded - find it, read its brief, explain what was measured, found and decided with the record IDs behind each value, say what is not known, and draft a status update or a post-incident report from the stored records. Use when someone asks about an Olorin incident, about an alert Olorin investigated, what Olorin found or proposes, or wants an incident summary or review. Works through the `olorin mcp` tools (`list_incidents`, `get_incident_brief`, `get_incident_report`, `get_incident`) or the `olorin brief` and `olorin report` commands. It only reads and never carries out a change.
 license: Apache-2.0
-compatibility: The `olorin mcp` tools and `olorin report` need an olorin release after 0.3.0; `olorin brief` alone works with older ones. All of them read Incident objects with the caller's own Kubernetes access, which needs get and list on incidents.olorin.io in the operator's namespace.
+compatibility: The `olorin mcp` tools and `olorin report` need olorin 0.4.0 or later; `olorin brief` alone works with older ones. All of them read Incident objects with the caller's own Kubernetes access, which needs get and list on incidents.olorin.io in the operator's namespace.
 ---
 
 # Helping with an Olorin incident
