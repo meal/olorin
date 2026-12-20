@@ -215,13 +215,18 @@ Inspect the result with `kubectl -n olorin-system get incidents`. The
 The CRD ships in the chart's `crds/` directory. Helm installs it on the first
 `helm install` but never upgrades or deletes it: after an upgrade that changes
 the CRD, apply it yourself, from a checkout with
-`kubectl apply --server-side -f charts/olorin/crds/`, or from the published
-chart:
+`kubectl apply --server-side --force-conflicts -f charts/olorin/crds/`, or
+from the published chart:
 
 ```sh
 helm show crds oci://ghcr.io/meal/charts/olorin --version 0.4.0 |
-  kubectl apply --server-side -f -
+  kubectl apply --server-side --force-conflicts -f -
 ```
+
+`--force-conflicts` is needed where Helm installed the CRD with server-side
+apply, as Helm 4 does: Helm then owns the CRD's fields, and without the flag
+`kubectl` refuses to change them. Helm does not touch the CRD again, so
+taking the fields over loses nothing.
 
 An installation made from a commit before 0.1.0 can hold a CRD without
 `status.investigation` or `status.delivery`: apply the CRD before upgrading
